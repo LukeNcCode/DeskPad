@@ -49,10 +49,11 @@ use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, SIGDN_FILESYSPATH, Shell,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowW, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow,
-    GetWindowLongPtrW, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, PostMessageW, SW_MINIMIZE, SW_RESTORE, SetForegroundWindow,
-    ShowWindowAsync, WS_CAPTION, WS_EX_TOOLWINDOW,
+    EnumWindows, FindWindowExW, FindWindowW, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW,
+    GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW,
+    SW_MINIMIZE, SW_RESTORE, SetForegroundWindow, ShowWindowAsync, WS_CAPTION, WS_EX_APPWINDOW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 #[link(name = "user32")]
@@ -536,28 +537,31 @@ fn call_shell_toggle_desktop() {
     }
 }
 
-fn list_visible_app_windows(own_pid: u32, exclude_hwnds: &[HWND]) -> Vec<HWND> {
-    struct Ctx<'a> {
-        own_pid: u32,
-        exclude: &'a [HWND],
-        out: Vec<HWND>,
-    }
-    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let ctx = &mut *(lparam.0 as *mut Ctx<'_>);
+fn is_visible_app_window(hwnd: HWND, own_pid: u32, exclude_hwnds: &[HWND]) -> bool {
+    unsafe {
         if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
-            return BOOL(1);
+            return false;
         }
-        if ctx.exclude.contains(&hwnd) {
-            return BOOL(1);
+        if exclude_hwnds.contains(&hwnd) {
+            return false;
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == 0 || pid == ctx.own_pid {
-            return BOOL(1);
+        if pid == 0 || pid == own_pid {
+            return false;
         }
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
         if (ex & WS_EX_TOOLWINDOW.0) != 0 {
-            return BOOL(1);
+            return false;
+        }
+        // Skip owned helper popups / floating shadows unless explicitly marked WS_EX_APPWINDOW.
+        let owner = GetWindow(hwnd, GW_OWNER).unwrap_or_default();
+        if !owner.is_invalid() && (ex & WS_EX_APPWINDOW.0) == 0 {
+            return false;
+        }
+        // Skip non-activating desktop gadgets / OSDs unless explicitly marked WS_EX_APPWINDOW.
+        if (ex & WS_EX_NOACTIVATE.0) != 0 && (ex & WS_EX_APPWINDOW.0) == 0 {
+            return false;
         }
         let mut cls_buf = [0u16; 64];
         let len = GetClassNameW(hwnd, &mut cls_buf) as usize;
@@ -572,9 +576,9 @@ fn list_visible_app_windows(own_pid: u32, exclude_hwnds: &[HWND]) -> Vec<HWND> {
                 | "Windows.UI.Core.CoreWindow"
                 | "EdgeUiInputTopWndClass"
         ) {
-            return BOOL(1);
+            return false;
         }
-        // Check non-zero window bounds & not cloaked
+        // Check non-zero window bounds & not cloaked (filters suspended UWP / other virtual desktops)
         let mut cloaked = 0u32;
         let _ = windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(
             hwnd,
@@ -583,10 +587,24 @@ fn list_visible_app_windows(own_pid: u32, exclude_hwnds: &[HWND]) -> Vec<HWND> {
             std::mem::size_of::<u32>() as u32,
         );
         if cloaked != 0 {
-            return BOOL(1);
+            return false;
         }
         let mut rc = RECT::default();
-        if GetWindowRect(hwnd, &mut rc).is_ok() && (rc.right - rc.left) > 80 && (rc.bottom - rc.top) > 60 {
+        GetWindowRect(hwnd, &mut rc).is_ok()
+            && (rc.right - rc.left) > 80
+            && (rc.bottom - rc.top) > 60
+    }
+}
+
+fn list_visible_app_windows(own_pid: u32, exclude_hwnds: &[HWND]) -> Vec<HWND> {
+    struct Ctx<'a> {
+        own_pid: u32,
+        exclude: &'a [HWND],
+        out: Vec<HWND>,
+    }
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut Ctx<'_>);
+        if is_visible_app_window(hwnd, ctx.own_pid, ctx.exclude) {
             ctx.out.push(hwnd);
         }
         BOOL(1)
@@ -603,6 +621,69 @@ fn list_visible_app_windows(own_pid: u32, exclude_hwnds: &[HWND]) -> Vec<HWND> {
     ctx.out
 }
 
+/// Walks top-level windows strictly front-to-back (`EnumWindows` Z-order) and stops upon reaching
+/// the desktop layer (`fg` or the `Progman`/`WorkerW` hosting `SHELLDLL_DefView`).
+/// - Clicking empty wallpaper while Chrome/VS Code/WeChat is open leaves desktop at the BOTTOM of
+///   the Z-order -> returns `true` (an app window sits in front of the desktop!).
+/// - Pressing `Win + D` (Show Desktop) raises `WorkerW`/`Progman` ABOVE all normal app windows ->
+///   returns `false` (desktop is genuinely uncovered!).
+fn has_visible_app_window_above_desktop(fg: HWND, own_pid: u32, exclude_hwnds: &[HWND]) -> bool {
+    struct Ctx<'a> {
+        fg: HWND,
+        own_pid: u32,
+        exclude: &'a [HWND],
+        found_above: bool,
+    }
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut Ctx<'_>);
+        if hwnd == ctx.fg {
+            return BOOL(0);
+        }
+        let mut cls_buf = [0u16; 32];
+        let len = GetClassNameW(hwnd, &mut cls_buf) as usize;
+        let cls = String::from_utf16_lossy(&cls_buf[..len]);
+        if (cls == "Progman" || cls == "WorkerW")
+            && FindWindowExW(hwnd, None, w!("SHELLDLL_DefView"), PCWSTR::null())
+                .map(|h| !h.is_invalid())
+                .unwrap_or(false)
+        {
+            return BOOL(0);
+        }
+        if is_visible_app_window(hwnd, ctx.own_pid, ctx.exclude) {
+            ctx.found_above = true;
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = Ctx {
+        fg,
+        own_pid,
+        exclude: exclude_hwnds,
+        found_above: false,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut Ctx<'_> as isize));
+    }
+    ctx.found_above
+}
+
+fn decide_on_desktop(
+    fg_is_launchpad: bool,
+    fg_is_desktop: bool,
+    has_app_above_desktop: bool,
+    any_visible_app: bool,
+) -> bool {
+    if fg_is_launchpad {
+        return false;
+    }
+    if fg_is_desktop {
+        !has_app_above_desktop
+    } else {
+        !any_visible_app
+    }
+}
+
 /// Returns true when a standard Win32 popup context menu (`#32768`, e.g. from WeChat/Clash/Huorong tray) is open.
 pub fn is_context_menu_open() -> bool {
     unsafe {
@@ -615,24 +696,37 @@ pub fn is_context_menu_open() -> bool {
     }
 }
 
-/// Returns true when the user is currently viewing the Desktop (either Desktop `Progman`/`WorkerW`
-/// is foreground OR all regular application windows are minimized/closed), and DeskPad Launchpad is NOT open.
+/// Returns true ONLY when the user is genuinely viewing an uncovered Desktop (either via `Win+D`
+/// Show Desktop where Desktop `Progman`/`WorkerW` sits ABOVE app windows in Z-order, OR when all
+/// regular app windows are minimized/closed) — and NEVER merely because the user clicked empty
+/// wallpaper while an unminimized app window is still sitting visibly on screen!
 pub fn is_on_desktop(exclude_hwnds: &[HWND]) -> bool {
-    unsafe {
+    let own_pid = std::process::id();
+    let (fg, fg_is_launchpad, fg_is_desktop) = unsafe {
         let fg = GetForegroundWindow();
         if !fg.is_invalid() {
             let mut cls_buf = [0u16; 64];
             let len = GetClassNameW(fg, &mut cls_buf) as usize;
             let cls = String::from_utf16_lossy(&cls_buf[..len]);
-            if cls == "DeskPad_Launchpad_Overlay_v1" {
-                return false;
-            }
-            if cls == "Progman" || cls == "WorkerW" {
-                return true;
-            }
+            (
+                fg,
+                cls == "DeskPad_Launchpad_Overlay_v1",
+                cls == "Progman" || cls == "WorkerW",
+            )
+        } else {
+            (HWND::default(), false, false)
         }
+    };
+    if fg_is_launchpad {
+        return false;
     }
-    list_visible_app_windows(std::process::id(), exclude_hwnds).is_empty()
+    if fg_is_desktop {
+        let app_above = has_visible_app_window_above_desktop(fg, own_pid, exclude_hwnds);
+        decide_on_desktop(false, true, app_above, app_above)
+    } else {
+        let any_visible = !list_visible_app_windows(own_pid, exclude_hwnds).is_empty();
+        decide_on_desktop(false, false, false, any_visible)
+    }
 }
 
 pub fn open_uri(uri: &str) {
@@ -1698,5 +1792,25 @@ mod tests {
             fullscreen_tier_for_monitor(WindowFullscreenTier::GameFullscreen, None, mon2),
             WindowFullscreenTier::GameFullscreen
         );
+    }
+
+    #[test]
+    fn on_desktop_requires_no_visible_app_above_desktop_layer() {
+        // Clicking empty desktop wallpaper while an app window is still visibly on screen
+        // (desktop focused at bottom of Z-order, visible app window above it) -> NOT on desktop!
+        assert!(!decide_on_desktop(false, true, true, true));
+
+        // Pressing Win+D (Show Desktop): desktop raised ABOVE normal apps -> ON desktop!
+        assert!(decide_on_desktop(false, true, false, true));
+
+        // All apps minimized/closed -> ON desktop regardless of foreground shell window!
+        assert!(decide_on_desktop(false, true, false, false));
+        assert!(decide_on_desktop(false, false, false, false));
+
+        // Normal app focused with visible window -> NOT on desktop
+        assert!(!decide_on_desktop(false, false, false, true));
+
+        // Launchpad overlay open -> NEVER considered on desktop
+        assert!(!decide_on_desktop(true, false, false, false));
     }
 }

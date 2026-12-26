@@ -39,22 +39,26 @@ use windows::Win32::UI::Input::Ime::{
     ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, SetFocus, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN,
-    VK_END, VK_ESCAPE, VK_HOME, VK_LBUTTON, VK_LEFT, VK_MBUTTON, VK_RBUTTON, VK_RETURN, VK_RIGHT,
-    VK_TAB, VK_UP, VK_V,
+    GetAsyncKeyState, GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, SendInput, SetFocus, VIRTUAL_KEY, VK_BACK, VK_CONTROL,
+    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LBUTTON, VK_LEFT, VK_LMENU, VK_MBUTTON,
+    VK_MENU, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_RMENU, VK_TAB, VK_UP, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, CreateWindowExW, DefWindowProcW,
     DestroyWindow, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW,
     GetWindowRect, GetWindowThreadProcessId, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
-    IDC_IBEAM, IsHungAppWindow, KillTimer, LoadCursorW, PostMessageW, RegisterClassW,
-    SWP_SHOWWINDOW, SW_HIDE,
+    IDC_IBEAM, IsHungAppWindow, KillTimer, LoadCursorW, PostMessageW, RegisterClassW, SC_KEYMENU,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
     SW_SHOW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DWMCOMPOSITIONCHANGED,
     WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SYSCOMMAND, WM_TIMER,
+    WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WindowFromPoint,
 };
+
+use crate::hotkey_hook;
 
 use crate::icon_loader::{self, IconPixels};
 use crate::liquid_glass::{LiquidGlassRenderer, SharedGpuContext};
@@ -156,6 +160,7 @@ pub struct SpotlightBar {
     copied_toast: Option<(String, Instant)>,
     opened_at: Instant,
     prev_mouse_down: bool,
+    focus_reassert_count: u8,
 
     catalog: Vec<AppShortcut>,
     file_hits: Vec<FileHit>,
@@ -255,6 +260,7 @@ impl SpotlightBar {
                 copied_toast: None,
                 opened_at: Instant::now(),
                 prev_mouse_down: false,
+                focus_reassert_count: 0,
                 catalog: Vec::new(),
                 file_hits: Vec::new(),
                 entries: Vec::new(),
@@ -298,6 +304,7 @@ impl SpotlightBar {
         self.caret_on = true;
         self.opened_at = Instant::now();
         self.prev_mouse_down = true;
+        self.focus_reassert_count = 0;
         self.file_query_gen.fetch_add(1, Ordering::SeqCst);
         unsafe {
             let _ = KillTimer(self.hwnd, SPOTLIGHT_UNLOAD_TIMER);
@@ -327,25 +334,12 @@ impl SpotlightBar {
                 self.win_top_px,
                 w_px,
                 h_px,
-                SWP_SHOWWINDOW,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
             let _ = ShowWindow(self.hwnd, SW_SHOW);
-            let _ = AllowSetForegroundWindow(ASFW_ANY);
-            let fg = GetForegroundWindow();
-            let fg_tid = if !fg.is_invalid() && !IsHungAppWindow(fg).as_bool() {
-                GetWindowThreadProcessId(fg, None)
-            } else {
-                0
-            };
-            let cur_tid = GetCurrentThreadId();
-            let attached =
-                fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(fg_tid, cur_tid, true).as_bool();
-            let _ = BringWindowToTop(self.hwnd);
-            let _ = SetForegroundWindow(self.hwnd);
-            let _ = SetFocus(self.hwnd);
-            if attached {
-                let _ = AttachThreadInput(fg_tid, cur_tid, false);
-            }
+        }
+        self.force_activate();
+        unsafe {
             let _ = SetTimer(self.hwnd, SPOTLIGHT_CARET_TIMER, 520, None);
             // Flush stale mouse flags & start lightweight 25ms outside-click detector (killed immediately on close!)
             let _ = GetAsyncKeyState(VK_LBUTTON.0 as i32);
@@ -354,6 +348,85 @@ impl SpotlightBar {
             let _ = SetTimer(self.hwnd, SPOTLIGHT_OUTSIDE_WATCH_TIMER, 25, None);
         }
         self.render();
+    }
+
+    /// Reliably brings Spotlight to foreground & keyboard focus even when triggered via `WH_KEYBOARD_LL`
+    /// while focus sits in Chromium/Electron/VS Code/Qt/UWP/elevated apps.
+    fn force_activate(&self) {
+        unsafe {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            let cur_tid = GetCurrentThreadId();
+            let fg = GetForegroundWindow();
+            let fg_tid = if !fg.is_invalid() && fg != self.hwnd && !IsHungAppWindow(fg).as_bool() {
+                GetWindowThreadProcessId(fg, None)
+            } else {
+                0
+            };
+            let attached =
+                fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            let _ = BringWindowToTop(self.hwnd);
+            let _ = SetForegroundWindow(self.hwnd);
+            let _ = SetFocus(self.hwnd);
+            if attached {
+                let _ = AttachThreadInput(cur_tid, fg_tid, false);
+            }
+
+            // Fallback if Windows Foreground Lock refused SetForegroundWindow (e.g. AttachThreadInput
+            // denied by UIPI / sandboxed foreground process): tap an unheld Alt key tagged with
+            // DESKPAD_MASK_TAG so our hook ignores it, unlocking foreground transfer cleanly.
+            if GetForegroundWindow() != self.hwnd {
+                let lalt_down = (GetAsyncKeyState(VK_LMENU.0 as i32) as u16 & 0x8000) != 0;
+                let ralt_down = (GetAsyncKeyState(VK_RMENU.0 as i32) as u16 & 0x8000) != 0;
+                let unlock_key = if !lalt_down && !ralt_down {
+                    Some((VK_MENU, Default::default()))
+                } else if !ralt_down {
+                    Some((VK_RMENU, KEYEVENTF_EXTENDEDKEY))
+                } else if !lalt_down {
+                    Some((VK_LMENU, Default::default()))
+                } else {
+                    None
+                };
+                if let Some((vk, ext)) = unlock_key {
+                    let inputs = [
+                        INPUT {
+                            r#type: INPUT_KEYBOARD,
+                            Anonymous: INPUT_0 {
+                                ki: KEYBDINPUT {
+                                    wVk: vk,
+                                    dwFlags: ext,
+                                    dwExtraInfo: hotkey_hook::DESKPAD_MASK_TAG,
+                                    ..Default::default()
+                                },
+                            },
+                        },
+                        INPUT {
+                            r#type: INPUT_KEYBOARD,
+                            Anonymous: INPUT_0 {
+                                ki: KEYBDINPUT {
+                                    wVk: vk,
+                                    dwFlags: ext | KEYEVENTF_KEYUP,
+                                    dwExtraInfo: hotkey_hook::DESKPAD_MASK_TAG,
+                                    ..Default::default()
+                                },
+                            },
+                        },
+                    ];
+                    let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+                    let _ = BringWindowToTop(self.hwnd);
+                    let _ = SetForegroundWindow(self.hwnd);
+                    let _ = SetFocus(self.hwnd);
+                }
+            }
+        }
     }
 
     pub fn close(&mut self) {
@@ -543,7 +616,7 @@ impl SpotlightBar {
             let fresh_down = down && !self.prev_mouse_down;
             self.prev_mouse_down = down;
 
-            if !fresh_down || self.opened_at.elapsed() < Duration::from_millis(120) {
+            if !fresh_down || self.opened_at.elapsed() < Duration::from_millis(180) {
                 return;
             }
 
@@ -1399,9 +1472,24 @@ unsafe extern "system" fn spotlight_wnd_proc(
             WM_ACTIVATE => {
                 let state = (wparam.0 & 0xFFFF) as u32;
                 if state == WA_INACTIVE && bar.open {
-                    bar.close();
+                    // Guard against transient Alt-release / IME / Electron / Qt focus bounce
+                    // within the first 220ms right after Alt+Space summon!
+                    if bar.opened_at.elapsed() < Duration::from_millis(220) {
+                        if bar.focus_reassert_count < 3 {
+                            bar.focus_reassert_count += 1;
+                            bar.force_activate();
+                        }
+                    } else {
+                        bar.close();
+                    }
                 }
                 return LRESULT(0);
+            }
+            WM_SYSCOMMAND => {
+                // Suppress Alt-release ghost system menu activation/beep inside Spotlight!
+                if (wparam.0 & 0xFFF0) == SC_KEYMENU as usize {
+                    return LRESULT(0);
+                }
             }
             WM_TIMER => {
                 if wparam.0 == SPOTLIGHT_CARET_TIMER {

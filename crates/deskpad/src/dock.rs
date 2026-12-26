@@ -39,7 +39,8 @@ use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, HDROP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
+    AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW,
+    DestroyIcon, DestroyWindow,
     GetCursorPos, GetWindowLongPtrW, GWLP_USERDATA, HICON, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
     IMAGE_ICON, IsIconic, KillTimer, LR_DEFAULTCOLOR, LWA_ALPHA, LoadCursorW, LoadImageW,
     MA_NOACTIVATE, MSGFLT_ALLOW, PostMessageW, RegisterClassW, RegisterWindowMessageW,
@@ -608,7 +609,11 @@ impl LiquidGlassDock {
                 None
             };
             let win_key_hook = if enable_tray_proxy {
-                Some(WinKeyHook::new(ipc_hwnd, config.win_key_launchpad))
+                Some(WinKeyHook::new(
+                    ipc_hwnd,
+                    config.win_key_launchpad,
+                    config.spotlight_hotkey_enabled,
+                ))
             } else {
                 None
             };
@@ -1378,6 +1383,13 @@ impl LiquidGlassDock {
             return;
         }
         let want = self.config.spotlight_hotkey_enabled;
+        // Primary path for normal apps: WH_KEYBOARD_LL intercepts Alt+Space BEFORE foreground apps
+        // (Chrome/VS Code/Electron/Qt/IME/System Menu) or conflicting RegisterHotKey owners.
+        if let Some(ref mut hook) = self.win_key_hook {
+            hook.set_spotlight_enabled(want);
+        }
+        // Kernel fallback path for elevated (Administrator) foreground apps (e.g. Task Manager,
+        // Admin Terminal) where Windows UIPI skips non-elevated WH_KEYBOARD_LL hooks.
         unsafe {
             if want && !self.spotlight_hotkey_registered {
                 if RegisterHotKey(
@@ -7013,6 +7025,13 @@ unsafe extern "system" fn dock_wnd_proc(
             }
             WM_HOTKEY => {
                 let id = wparam.0 as i32;
+                // Deduplicate against our WH_KEYBOARD_LL Alt+Space trigger (kept active alongside
+                // RegisterHotKey so elevated Admin windows also work seamlessly via UIPI).
+                if id == HOTKEY_SPOTLIGHT_ID
+                    && hotkey_hook::ms_since_last_spotlight_trigger() < 150
+                {
+                    return LRESULT(0);
+                }
                 let msg_to_post = match id {
                     HOTKEY_SPOTLIGHT_ID => Some(WM_DESKPAD_TOGGLE_SPOTLIGHT),
                     HOTKEY_SCREENSHOT_ID => Some(WM_DESKPAD_START_SCREENSHOT),
@@ -7026,6 +7045,8 @@ unsafe extern "system" fn dock_wnd_proc(
                         &dock.config.game_fullscreen_blacklist,
                     );
                     if tier != WindowFullscreenTier::GameFullscreen {
+                        // Preserve WM_HOTKEY foreground-activation grant across the PostMessageW handoff.
+                        let _ = AllowSetForegroundWindow(GetCurrentProcessId());
                         let _ = PostMessageW(dock.ipc_hwnd, ipc_msg, WPARAM(0), LPARAM(0));
                     }
                 }

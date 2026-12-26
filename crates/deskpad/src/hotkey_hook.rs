@@ -1,27 +1,35 @@
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_LWIN,
-    VK_RWIN,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+    VIRTUAL_KEY, VK_CONTROL, VK_LMENU, VK_LWIN, VK_MENU, VK_RMENU, VK_RWIN, VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, HHOOK, KBDLLHOOKSTRUCT, PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
     WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
-use crate::ipc::WM_DESKPAD_TOGGLE;
+use crate::ipc::{WM_DESKPAD_TOGGLE, WM_DESKPAD_TOGGLE_SPOTLIGHT};
 
-/// Magic tag on our injected unassigned mask key (0xE8) so the hook ignores its own events.
-const DESKPAD_MASK_TAG: usize = 0x4450_574B; // "DPWK"
+/// Magic tag on our injected unassigned mask key (0xE8) / synthetic unlock key so the hook ignores its own events.
+pub(crate) const DESKPAD_MASK_TAG: usize = 0x4450_574B; // "DPWK"
 /// Official Windows-unassigned virtual key code used by PowerToys & AutoHotkey (#MenuMaskKey)
-/// to cleanly cancel the Windows Start Menu without sticking Win modifiers or breaking Win+Key combos.
+/// to cleanly cancel the Windows Start Menu / foreground Alt Menu without sticking modifiers.
 const VK_MENU_MASK: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
+/// `KBDLLHOOKSTRUCT.flags` bit indicating the Alt context key is down for this event.
+const LLKHF_ALTDOWN: u32 = 0x20;
 
-static HOOK_ENABLED: AtomicBool = AtomicBool::new(false);
+static WIN_KEY_ENABLED: AtomicBool = AtomicBool::new(false);
+static SPOTLIGHT_HOTKEY_ENABLED: AtomicBool = AtomicBool::new(false);
 static IPC_TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
 static WIN_DOWN: AtomicBool = AtomicBool::new(false);
 static WIN_COMBO_USED: AtomicBool = AtomicBool::new(false);
+static SPOTLIGHT_SPACE_HELD: AtomicBool = AtomicBool::new(false);
+/// Monotonic `GetTickCount64()` timestamp of the last `Alt+Space` triggered by `WH_KEYBOARD_LL`
+/// so the kernel `RegisterHotKey` fallback (kept for elevated Admin windows) can never double-toggle.
+static LAST_SPOTLIGHT_LL_TRIGGER_MS: AtomicU64 = AtomicU64::new(0);
 /// Updated asynchronously from the main UI thread so `low_level_keyboard_proc` stays 100% pure-atomic
 /// (< 1µs, zero `OpenProcess`/shell queries) and NEVER triggers Windows' `LowLevelHooksTimeout` unhooking!
 static GAME_FULLSCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -31,12 +39,60 @@ pub fn set_game_fullscreen_active(active: bool) {
     GAME_FULLSCREEN_ACTIVE.store(active, Ordering::Relaxed);
 }
 
-/// Resets cached Win-key press/combo flags (called immediately on lock/unlock/wake so a
+/// Milliseconds elapsed since `WH_KEYBOARD_LL` last triggered Spotlight (`u64::MAX` if never).
+pub fn ms_since_last_spotlight_trigger() -> u64 {
+    let last = LAST_SPOTLIGHT_LL_TRIGGER_MS.load(Ordering::SeqCst);
+    if last == 0 {
+        return u64::MAX;
+    }
+    unsafe { GetTickCount64().saturating_sub(last) }
+}
+
+/// Resets cached Win-key & Spotlight key flags (called immediately on lock/unlock/wake so a
 /// `Win+L` lock whose `WM_KEYUP` was swallowed by the Winlogon Secure Desktop can never poison
-/// the very first `Win` press after unlocking!).
+/// the very first `Win` or `Alt+Space` press after unlocking!).
 pub fn reset_state() {
     WIN_DOWN.store(false, Ordering::SeqCst);
     WIN_COMBO_USED.store(false, Ordering::SeqCst);
+    SPOTLIGHT_SPACE_HELD.store(false, Ordering::SeqCst);
+}
+
+/// Pure testable `Alt + Space` Spotlight state transition shared by `low_level_keyboard_proc`.
+/// Returns `(trigger_spotlight, swallow_key_event)`.
+fn transition_spotlight_alt_space(
+    space_held: &mut bool,
+    msg: u32,
+    is_space: bool,
+    is_alt: bool,
+    alt_down: bool,
+    other_mod_down: bool,
+    game_fullscreen: bool,
+) -> (bool, bool) {
+    match msg {
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            if is_alt {
+                // Fresh Alt chord always clears any stale `space_held` (e.g. if a previous Space UP
+                // was swallowed by a UAC/Secure Desktop transition).
+                *space_held = false;
+                (false, false)
+            } else if is_space && alt_down && !other_mod_down && !game_fullscreen {
+                let was_held = std::mem::replace(space_held, true);
+                (!was_held, true)
+            } else {
+                *space_held = false;
+                (false, false)
+            }
+        }
+        WM_KEYUP | WM_SYSKEYUP => {
+            if is_space && *space_held {
+                *space_held = false;
+                (false, true)
+            } else {
+                (false, false)
+            }
+        }
+        _ => (false, false),
+    }
 }
 
 /// Pure testable Win-key state transition shared by `low_level_keyboard_proc`.
@@ -80,30 +136,49 @@ fn transition_key_event(
     }
 }
 
-/// Ultra-lightweight `WH_KEYBOARD_LL` hook that binds standalone `Win` key release to DeskPad Launchpad
-/// and cleanly suppresses Windows' Start Menu — while preserving 100% of `Win + Key` shortcuts
-/// (`Win+E`, `Win+D`, `Win+L`, `Win+V`, `Win+R`, `Win+Shift+S`, `Win+Tab`, `Win+Arrows`) and staying
-/// silent inside fullscreen 3D games!
+/// Ultra-lightweight `WH_KEYBOARD_LL` hook that:
+/// 1. Binds standalone `Win` key release to DeskPad Launchpad while preserving 100% of `Win + Key` combos.
+/// 2. Intercepts pure `Alt + Space` for DeskPad Spotlight BEFORE foreground apps (Chrome/VS Code/Electron/
+///    Qt/IME/System Menu) or conflicting `RegisterHotKey` owners can swallow it, cancelling the foreground
+///    app's Alt menu cleanly with `VK_MENU_MASK (0xE8)`!
+/// Stays 100% silent inside fullscreen 3D games.
 pub struct WinKeyHook {
     hook: HHOOK,
 }
 
 impl WinKeyHook {
-    pub fn new(ipc_hwnd: HWND, enabled: bool) -> Self {
+    pub fn new(ipc_hwnd: HWND, win_enabled: bool, spotlight_enabled: bool) -> Self {
         IPC_TARGET_HWND.store(ipc_hwnd.0 as isize, Ordering::SeqCst);
         let mut h = Self {
             hook: HHOOK::default(),
         };
-        h.set_enabled(enabled);
+        WIN_KEY_ENABLED.store(win_enabled, Ordering::SeqCst);
+        SPOTLIGHT_HOTKEY_ENABLED.store(spotlight_enabled, Ordering::SeqCst);
+        reset_state();
+        h.sync_hook_installed();
         h
     }
 
     pub fn set_enabled(&mut self, enabled: bool) {
-        HOOK_ENABLED.store(enabled, Ordering::SeqCst);
+        WIN_KEY_ENABLED.store(enabled, Ordering::SeqCst);
         WIN_DOWN.store(false, Ordering::SeqCst);
         WIN_COMBO_USED.store(false, Ordering::SeqCst);
+        self.sync_hook_installed();
+    }
 
-        if enabled && self.hook.is_invalid() {
+    pub fn set_spotlight_enabled(&mut self, enabled: bool) {
+        SPOTLIGHT_HOTKEY_ENABLED.store(enabled, Ordering::SeqCst);
+        SPOTLIGHT_SPACE_HELD.store(false, Ordering::SeqCst);
+        self.sync_hook_installed();
+    }
+
+    fn needs_hook() -> bool {
+        WIN_KEY_ENABLED.load(Ordering::SeqCst) || SPOTLIGHT_HOTKEY_ENABLED.load(Ordering::SeqCst)
+    }
+
+    fn sync_hook_installed(&mut self) {
+        let want = Self::needs_hook();
+        if want && self.hook.is_invalid() {
             unsafe {
                 if let Ok(hh) = SetWindowsHookExW(
                     WH_KEYBOARD_LL,
@@ -114,7 +189,7 @@ impl WinKeyHook {
                     self.hook = hh;
                 }
             }
-        } else if !enabled && !self.hook.is_invalid() {
+        } else if !want && !self.hook.is_invalid() {
             unsafe {
                 let _ = UnhookWindowsHookEx(self.hook);
             }
@@ -126,7 +201,7 @@ impl WinKeyHook {
     /// (protects against Windows sleep / lock-screen / Secure Desktop hook detachment).
     pub fn reinstall_if_enabled(&mut self) {
         reset_state();
-        if HOOK_ENABLED.load(Ordering::SeqCst) {
+        if Self::needs_hook() {
             if !self.hook.is_invalid() {
                 unsafe {
                     let _ = UnhookWindowsHookEx(self.hook);
@@ -149,7 +224,9 @@ impl WinKeyHook {
 
 impl Drop for WinKeyHook {
     fn drop(&mut self) {
-        self.set_enabled(false);
+        WIN_KEY_ENABLED.store(false, Ordering::SeqCst);
+        SPOTLIGHT_HOTKEY_ENABLED.store(false, Ordering::SeqCst);
+        self.sync_hook_installed();
     }
 }
 
@@ -187,38 +264,91 @@ unsafe extern "system" fn low_level_keyboard_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if code >= 0 && HOOK_ENABLED.load(Ordering::Relaxed) && lparam.0 != 0 {
-        let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-        // Never react to our own injected mask key
-        if kb.dwExtraInfo != DESKPAD_MASK_TAG {
-            let msg = wparam.0 as u32;
-            let vk = VIRTUAL_KEY(kb.vkCode as u16);
-            let is_win = vk == VK_LWIN || vk == VK_RWIN;
+    if code >= 0 && lparam.0 != 0 {
+        let win_enabled = WIN_KEY_ENABLED.load(Ordering::Relaxed);
+        let spotlight_enabled = SPOTLIGHT_HOTKEY_ENABLED.load(Ordering::Relaxed);
+        if win_enabled || spotlight_enabled {
+            let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+            // Never react to our own injected mask / unlock keys
+            if kb.dwExtraInfo != DESKPAD_MASK_TAG {
+                let msg = wparam.0 as u32;
+                let vk = VIRTUAL_KEY(kb.vkCode as u16);
+                let game_fs = GAME_FULLSCREEN_ACTIVE.load(Ordering::Relaxed);
 
-            let mut win_down = WIN_DOWN.load(Ordering::SeqCst);
-            let mut combo_used = WIN_COMBO_USED.load(Ordering::SeqCst);
-            let trigger = transition_key_event(
-                &mut win_down,
-                &mut combo_used,
-                msg,
-                is_win,
-                GAME_FULLSCREEN_ACTIVE.load(Ordering::Relaxed),
-            );
-            WIN_DOWN.store(win_down, Ordering::SeqCst);
-            WIN_COMBO_USED.store(combo_used, Ordering::SeqCst);
-
-            if trigger {
-                // Inject harmless unassigned mask key 0xE8 before passing Win UP through:
-                // cleanly suppresses Windows Start Menu with ZERO stuck Win modifier!
-                inject_start_menu_mask_key();
-                let ipc = IPC_TARGET_HWND.load(Ordering::Relaxed);
-                if ipc != 0 {
-                    let _ = PostMessageW(
-                        HWND(ipc as *mut _),
-                        WM_DESKPAD_TOGGLE,
-                        WPARAM(0),
-                        LPARAM(0),
+                if spotlight_enabled {
+                    let is_space = vk == VK_SPACE;
+                    let is_alt = vk == VK_LMENU || vk == VK_RMENU || vk == VK_MENU;
+                    let alt_down = (kb.flags.0 & LLKHF_ALTDOWN) != 0;
+                    // Only check modifier keys on actual Alt+Space down (zero overhead on all other keys!)
+                    let other_mod_down = if is_space && alt_down {
+                        WIN_DOWN.load(Ordering::Relaxed)
+                            || (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0
+                            || (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0
+                            || (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0
+                            || (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0
+                    } else {
+                        false
+                    };
+                    let mut space_held = SPOTLIGHT_SPACE_HELD.load(Ordering::SeqCst);
+                    let (trigger_sp, swallow_sp) = transition_spotlight_alt_space(
+                        &mut space_held,
+                        msg,
+                        is_space,
+                        is_alt,
+                        alt_down,
+                        other_mod_down,
+                        game_fs,
                     );
+                    SPOTLIGHT_SPACE_HELD.store(space_held, Ordering::SeqCst);
+
+                    if trigger_sp {
+                        LAST_SPOTLIGHT_LL_TRIGGER_MS.store(GetTickCount64(), Ordering::SeqCst);
+                        // Cancel foreground app's Alt menu bar before opening Spotlight so releasing
+                        // Alt never focuses the previous app's menu bar and bounces focus back!
+                        inject_start_menu_mask_key();
+                        let ipc = IPC_TARGET_HWND.load(Ordering::Relaxed);
+                        if ipc != 0 {
+                            let _ = PostMessageW(
+                                HWND(ipc as *mut _),
+                                WM_DESKPAD_TOGGLE_SPOTLIGHT,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                    if swallow_sp {
+                        return LRESULT(1);
+                    }
+                }
+
+                if win_enabled {
+                    let is_win = vk == VK_LWIN || vk == VK_RWIN;
+                    let mut win_down = WIN_DOWN.load(Ordering::SeqCst);
+                    let mut combo_used = WIN_COMBO_USED.load(Ordering::SeqCst);
+                    let trigger = transition_key_event(
+                        &mut win_down,
+                        &mut combo_used,
+                        msg,
+                        is_win,
+                        game_fs,
+                    );
+                    WIN_DOWN.store(win_down, Ordering::SeqCst);
+                    WIN_COMBO_USED.store(combo_used, Ordering::SeqCst);
+
+                    if trigger {
+                        // Inject harmless unassigned mask key 0xE8 before passing Win UP through:
+                        // cleanly suppresses Windows Start Menu with ZERO stuck Win modifier!
+                        inject_start_menu_mask_key();
+                        let ipc = IPC_TARGET_HWND.load(Ordering::Relaxed);
+                        if ipc != 0 {
+                            let _ = PostMessageW(
+                                HWND(ipc as *mut _),
+                                WM_DESKPAD_TOGGLE,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -269,5 +399,60 @@ mod tests {
         // Fullscreen game -> silent
         assert!(!transition_key_event(&mut down, &mut combo, WM_KEYDOWN, true, true));
         assert!(!transition_key_event(&mut down, &mut combo, WM_KEYUP, true, true));
+    }
+
+    #[test]
+    fn alt_space_triggers_once_swallows_space_and_respects_other_modifiers() {
+        let mut held = false;
+
+        // Pure Alt+Space: rising edge triggers & swallows, repeat only swallows, Space UP swallows
+        assert_eq!(
+            transition_spotlight_alt_space(&mut held, WM_SYSKEYDOWN, false, true, false, false, false),
+            (false, false)
+        );
+        assert_eq!(
+            transition_spotlight_alt_space(&mut held, WM_SYSKEYDOWN, true, false, true, false, false),
+            (true, true)
+        );
+        assert_eq!(
+            transition_spotlight_alt_space(&mut held, WM_SYSKEYDOWN, true, false, true, false, false),
+            (false, true),
+            "key auto-repeat must NOT double-toggle Spotlight"
+        );
+        // Releasing Alt before Space must NOT break Space UP swallowing
+        assert_eq!(
+            transition_spotlight_alt_space(&mut held, WM_KEYUP, false, true, false, false, false),
+            (false, false)
+        );
+        assert_eq!(
+            transition_spotlight_alt_space(&mut held, WM_KEYUP, true, false, false, false, false),
+            (false, true),
+            "matching Space UP must be swallowed even when Alt was released first"
+        );
+        assert!(!held);
+
+        // Ctrl+Alt+Space / Shift+Alt+Space / Win+Alt+Space -> pass through untouched!
+        assert_eq!(
+            transition_spotlight_alt_space(&mut held, WM_SYSKEYDOWN, true, false, true, true, false),
+            (false, false)
+        );
+
+        // Fullscreen 3D game -> silent & pass through
+        assert_eq!(
+            transition_spotlight_alt_space(&mut held, WM_SYSKEYDOWN, true, false, true, false, true),
+            (false, false)
+        );
+
+        // Lost Space UP recovery: fresh Alt keydown clears stale `held`
+        held = true;
+        assert_eq!(
+            transition_spotlight_alt_space(&mut held, WM_SYSKEYDOWN, false, true, false, false, false),
+            (false, false)
+        );
+        assert!(!held);
+        assert_eq!(
+            transition_spotlight_alt_space(&mut held, WM_SYSKEYDOWN, true, false, true, false, false),
+            (true, true)
+        );
     }
 }
