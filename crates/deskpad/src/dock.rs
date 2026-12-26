@@ -52,7 +52,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::anim::{HighResTimerToken, Spring1D};
+use crate::anim::{Spring1D, VsyncSubscription, WM_VSYNC_TICK};
 use crate::app_vault;
 use crate::brightness::{self, WM_BRIGHTNESS_UPDATED};
 use crate::connectivity::{self, WM_CONNECTIVITY_UPDATED};
@@ -68,6 +68,7 @@ use crate::ipc::{
 };
 use crate::liquid_glass::{LiquidGlassRenderer, SharedGpuContext};
 use crate::media_control::{self, MediaCommand, WM_MEDIA_UPDATED};
+use crate::perf_monitor::{self, WM_PERF_UPDATED};
 use crate::renderer::{point_in_rect, rect, rgba};
 use crate::shortcuts::{self, IconSource};
 use crate::status_flyout::{
@@ -77,7 +78,7 @@ use crate::status_flyout::{
 use crate::system_status::{self, SystemStatus, WindowFullscreenTier};
 use crate::taskbar_guard::TaskbarGuard;
 use crate::theme;
-use crate::top_bar::{TopBarAction, TopBarAlertIcon, TopMenuBar, WM_TOPBAR_ACTION};
+use crate::top_bar::{TopBarAction, TopMenuBar, WM_TOPBAR_ACTION};
 use crate::tray_proxy::{
     TrayClickResult, TrayIconId, TrayIconItem, TrayMouseEvent, TrayProxy, WM_TRAY_ALERT,
     WM_TRAY_ICONS_CHANGED,
@@ -286,9 +287,8 @@ struct AppMessageAlert {
     app_key: String,
     target_hwnd: Option<HWND>,
     tray_id: Option<TrayIconId>,
-    pixels: IconPixels,
     alerted_at: Instant,
-    icon_version: u64,
+    last_bounced_at: Instant,
 }
 
 pub struct LiquidGlassDock {
@@ -309,6 +309,7 @@ pub struct LiquidGlassDock {
 
     vis: DockVisibility,
     slide: Spring1D,
+    shown_at: Instant,
     arm_since: Option<Instant>,
     leave_since: Option<Instant>,
     last_frame: Instant,
@@ -318,7 +319,7 @@ pub struct LiquidGlassDock {
     anim_timer_fast: bool,
     idle_timer_ms: u32,
     last_bg_change: Instant,
-    high_res_token: Option<HighResTimerToken>,
+    vsync: Option<VsyncSubscription>,
     status_tick_count: u8,
     tray_zorder_checks_left: u8,
     menu_open: bool,
@@ -343,6 +344,7 @@ pub struct LiquidGlassDock {
     trash_icons_loaded: bool,
     picked_folder_slot: Arc<Mutex<Option<PathBuf>>>,
     mouse_dip: (f32, f32),
+    last_render_mouse_dip: (f32, f32),
     drag: Option<DockDrag>,
 
     // macOS-style two-stage fullscreen edge detection (0 global hooks, anti-cheat safe)
@@ -360,7 +362,6 @@ pub struct LiquidGlassDock {
     dock_tray_icon_versions: HashMap<String, u64>,
     last_dock_tray_click: Option<(TrayIconId, Instant)>,
     message_alerts: Vec<AppMessageAlert>,
-    alert_ver_seq: u64,
 
     // Desktop-docked state: Dock stays visibly docked while viewing Desktop!
     docked_on_desktop: bool,
@@ -556,6 +557,7 @@ impl LiquidGlassDock {
                 dpi,
                 config.enabled && config.top_bar_enabled,
                 config.top_bar_auto_hide_in_fullscreen,
+                config.top_bar_show_perf_monitor,
                 enable_tray_proxy,
             )
             .ok();
@@ -587,6 +589,7 @@ impl LiquidGlassDock {
                 win_top_px: init_y,
                 vis: DockVisibility::Hidden,
                 slide: Spring1D::new(0.0),
+                shown_at: Instant::now(),
                 arm_since: None,
                 leave_since: None,
                 last_frame: Instant::now(),
@@ -596,7 +599,7 @@ impl LiquidGlassDock {
                 anim_timer_fast: false,
                 idle_timer_ms: 16,
                 last_bg_change: Instant::now(),
-                high_res_token: None,
+                vsync: None,
                 status_tick_count: 0,
                 tray_zorder_checks_left: 0,
                 menu_open: false,
@@ -620,6 +623,7 @@ impl LiquidGlassDock {
                 trash_icons_loaded: false,
                 picked_folder_slot: Arc::new(Mutex::new(None)),
                 mouse_dip: (-1000.0, -1000.0),
+                last_render_mouse_dip: (-1000.0, -1000.0),
                 drag: None,
                 fs_arm_since: None,
                 fs_first_tap_at: None,
@@ -633,7 +637,6 @@ impl LiquidGlassDock {
                 dock_tray_icon_versions: HashMap::new(),
                 last_dock_tray_click: None,
                 message_alerts: Vec::new(),
-                alert_ver_seq: 0,
                 docked_on_desktop: false,
                 launchpad_open: false,
                 allow_global_hooks: enable_tray_proxy,
@@ -688,7 +691,7 @@ impl LiquidGlassDock {
 
             // Gentle timers: 1.5s status refresh, 300ms tray-peek check, 80ms passive fullscreen edge check (<0.01% CPU)
             let _ = SetTimer(dock_hwnd, DOCK_STATUS_TIMER, 1500, None);
-            let _ = SetTimer(dock_hwnd, DOCK_PEEK_TIMER, 300, None);
+            let _ = SetTimer(dock_hwnd, DOCK_PEEK_TIMER, 200, None);
             let _ = SetTimer(dock_hwnd, DOCK_EDGE_WATCH_TIMER, 80, None);
             // Deferred one-shot TaskbarCreated broadcast AFTER GetMessageW is pumping & TaskbarGuard settled,
             // and staggered 1.2s WMI/WinRT probe init so TopBar & Dock paint Frame 1 with zero service contention!
@@ -758,7 +761,12 @@ impl LiquidGlassDock {
             }
         }
         if self.config.enabled && enabled {
-            self.sync_top_bar_alerts();
+            self.sync_alerts_ui();
+            if self.config.top_bar_show_perf_monitor {
+                perf_monitor::request_async_refresh(self.dock_hwnd);
+            }
+        } else {
+            perf_monitor::shutdown();
         }
         self.update_dock_window_geometry();
         if self.vis == DockVisibility::Shown {
@@ -771,6 +779,19 @@ impl LiquidGlassDock {
         self.config.save();
         if let Some(ref mut tb) = self.top_bar {
             tb.set_auto_hide_in_fullscreen(auto_hide);
+        }
+    }
+
+    pub fn set_top_bar_show_perf_monitor(&mut self, show: bool) {
+        self.config.top_bar_show_perf_monitor = show;
+        self.config.save();
+        if let Some(ref mut tb) = self.top_bar {
+            tb.set_show_perf_monitor(show);
+        }
+        if show && self.is_top_bar_active() {
+            perf_monitor::request_async_refresh(self.dock_hwnd);
+        } else {
+            perf_monitor::shutdown();
         }
     }
 
@@ -1105,7 +1126,7 @@ impl LiquidGlassDock {
         self.dnd_ext_on_streak = 0;
         if self.do_not_disturb && !self.message_alerts.is_empty() {
             self.message_alerts.clear();
-            self.sync_top_bar_alerts();
+            self.sync_alerts_ui();
         }
         self.sync_control_states_ui();
     }
@@ -1131,7 +1152,7 @@ impl LiquidGlassDock {
             self.do_not_disturb = next;
             if self.do_not_disturb && !self.message_alerts.is_empty() {
                 self.message_alerts.clear();
-                self.sync_top_bar_alerts();
+                self.sync_alerts_ui();
             }
             self.sync_control_states_ui();
         }
@@ -1184,6 +1205,7 @@ impl LiquidGlassDock {
             self.spotlight_hotkey_registered = false;
         }
         self.win_key_hook = None;
+        perf_monitor::shutdown();
         if let Some(ref mut tb) = self.top_bar {
             tb.restore_on_exit();
         }
@@ -1254,7 +1276,7 @@ impl LiquidGlassDock {
         self.update_dock_window_geometry();
         if self.vis == DockVisibility::Shown {
             self.renderer
-                .begin_capture_session(self.win_left_px, self.win_top_px);
+                .begin_capture_session(self.win_left_px, self.win_top_px, false);
             self.request_render();
         }
         if let Some(ref mut proxy) = self.tray_proxy {
@@ -1269,6 +1291,11 @@ impl LiquidGlassDock {
     /// re-hides native taskbar if Explorer popped it back, restores TopMenuBar AppBar & Acrylic,
     /// re-pins TrayProxy Z-order, resets stale DXGI output duplication, and refreshes system telemetry.
     fn recover_after_wake(&mut self) {
+        hotkey_hook::reset_state();
+        hotkey_hook::set_game_fullscreen_active(false);
+        if let Some(ref mut hook) = self.win_key_hook {
+            hook.reinstall_if_enabled();
+        }
         self.handle_display_or_dpi_change();
         self.taskbar_guard.on_explorer_restarted();
         if let Some(ref mut tb) = self.top_bar {
@@ -1357,6 +1384,7 @@ impl LiquidGlassDock {
         self.fs_lifted_since_tap = false;
         self.hover = None;
         self.stop_anim_timer();
+        self.renderer.set_visual_slide(0.0, 0.0);
         unsafe {
             let _ = ShowWindow(self.dock_hwnd, SW_HIDE);
         }
@@ -1723,6 +1751,7 @@ impl LiquidGlassDock {
         if let Some(ref mut tb) = self.top_bar {
             tb.set_tray_state(self.tray_icons.len(), self.pinned_tray_icons.clone());
         }
+        self.sync_alerts_ui();
         if pinned_count_changed && self.shows_inline_status() {
             self.update_dock_window_geometry();
         }
@@ -2013,7 +2042,10 @@ impl LiquidGlassDock {
             );
         }
         if self.vis == DockVisibility::Shown || self.vis == DockVisibility::Hiding {
-            self.renderer.begin_capture_session(left_px, top_px);
+            let defer_dupl =
+                self.config.auto_hide && !self.docked_on_desktop && self.slide.pos < 0.98;
+            self.renderer
+                .begin_capture_session(left_px, top_px, defer_dupl);
             self.render_frame();
         }
     }
@@ -2304,7 +2336,7 @@ impl LiquidGlassDock {
             DockVisibility::Hidden => {
                 self.vis = DockVisibility::Arming;
                 self.arm_since = Some(Instant::now());
-                self.start_anim_timer();
+                self.start_arm_timer();
             }
             DockVisibility::Hiding => {
                 // Seamless mid-flight interruption: bounce smoothly back up (ensuring live backdrop!)
@@ -2394,7 +2426,7 @@ impl LiquidGlassDock {
                 if self.vis == DockVisibility::Hidden {
                     self.vis = DockVisibility::Arming;
                     self.arm_since = Some(Instant::now());
-                    self.start_anim_timer();
+                    self.start_arm_timer();
                 } else if self.vis == DockVisibility::Hiding {
                     self.show_dock();
                 }
@@ -2451,22 +2483,28 @@ impl LiquidGlassDock {
             self.leave_since = None;
             self.last_frame = Instant::now();
             if !self.renderer.has_backdrop() {
+                let defer_dupl = self.config.auto_hide && !self.docked_on_desktop;
                 self.renderer
-                    .begin_capture_session(self.win_left_px, self.win_top_px);
+                    .begin_capture_session(self.win_left_px, self.win_top_px, defer_dupl);
             }
             self.start_anim_timer();
             return;
         }
         self.status = system_status::query_system_status();
-        self.refresh_trash_status();
         self.refresh_running_apps();
         self.update_dock_window_geometry();
+        let defer_dupl = self.config.auto_hide && !self.docked_on_desktop;
         self.renderer
-            .begin_capture_session(self.win_left_px, self.win_top_px);
+            .begin_capture_session(self.win_left_px, self.win_top_px, defer_dupl);
         self.vis = DockVisibility::Shown;
+        self.shown_at = Instant::now();
         self.arm_since = None;
         self.leave_since = None;
         self.last_frame = Instant::now();
+        // Render resting Dock ONCE and position off-bottom via hardware DirectComposition BEFORE ShowWindow!
+        // Slide-in then runs purely in GPU DComp hardware (0 D3D11/D2D/Present calls per slide frame!).
+        self.render_frame();
+        self.sync_dcomp_slide();
         unsafe {
             let _ = SetWindowPos(
                 self.dock_hwnd,
@@ -2487,7 +2525,28 @@ impl LiquidGlassDock {
             let _ = SetWindowDisplayAffinity(self.dock_hwnd, WDA_EXCLUDEFROMCAPTURE);
         }
         self.start_anim_timer();
-        self.render_frame();
+    }
+
+    fn sync_dcomp_slide(&self) {
+        let pill_h = self.pill_height_dip();
+        let slide_y = (1.0 - self.slide.pos.clamp(0.0, 1.04))
+            * (pill_h + PILL_BOTTOM_MARGIN_DIP + 18.0);
+        let alpha = self.slide.pos.clamp(0.0, 1.0);
+        self.renderer.set_visual_slide(slide_y, alpha);
+    }
+
+    /// Lightweight 16ms dwell timer for `DockVisibility::Arming` (avoids waking hardware VSync
+    /// before the Dock even starts sliding in!).
+    fn start_arm_timer(&mut self) {
+        if !self.anim_running {
+            self.anim_running = true;
+            self.anim_timer_fast = false;
+            self.idle_timer_ms = 16;
+            self.vsync = None;
+            unsafe {
+                let _ = SetTimer(self.dock_hwnd, DOCK_ANIM_TIMER, 16, None);
+            }
+        }
     }
 
     fn start_anim_timer(&mut self) {
@@ -2495,11 +2554,11 @@ impl LiquidGlassDock {
             self.anim_running = true;
             self.anim_timer_fast = true;
             self.last_frame = Instant::now();
-            if self.high_res_token.is_none() {
-                self.high_res_token = Some(HighResTimerToken::acquire());
-            }
             unsafe {
-                let _ = SetTimer(self.dock_hwnd, DOCK_ANIM_TIMER, 6, None);
+                let _ = KillTimer(self.dock_hwnd, DOCK_ANIM_TIMER);
+            }
+            if self.vsync.is_none() {
+                self.vsync = Some(VsyncSubscription::start(self.dock_hwnd));
             }
         }
     }
@@ -2514,8 +2573,8 @@ impl LiquidGlassDock {
             if self.anim_timer_fast || self.idle_timer_ms != desired_ms {
                 self.anim_timer_fast = false;
                 self.idle_timer_ms = desired_ms;
-                // Release 1ms timer resolution immediately once animations settle -> 0% idle overhead!
-                self.high_res_token = None;
+                // Release hardware VSync subscription once interactive animations settle -> low idle power!
+                self.vsync = None;
                 unsafe {
                     let _ = SetTimer(self.dock_hwnd, DOCK_ANIM_TIMER, desired_ms, None);
                 }
@@ -2531,7 +2590,7 @@ impl LiquidGlassDock {
                 let _ = KillTimer(self.dock_hwnd, DOCK_ANIM_TIMER);
             }
         }
-        self.high_res_token = None;
+        self.vsync = None;
     }
 
     /// Marks Dock dirty and renders immediately only when throttled interval elapsed;
@@ -2637,14 +2696,21 @@ impl LiquidGlassDock {
             }
         }
 
-        // 4. True 2nd-order macOS spring slide animation (preserves velocity on mid-flight reversal!)
-        let mut needs_redraw = false;
+        // 4. True 2nd-order macOS spring slide animation driven purely via DirectComposition hardware
+        //    TranslateY + Visual3 Opacity (ZERO D3D11/D2D/Present redraws during slide-in & slide-out!)
+        let mut slide_moving = false;
+        let mut content_dirty = false;
         let target_slide = match self.vis {
             DockVisibility::Shown => 1.0,
             _ => 0.0,
         };
+        let prev_slide = self.slide.pos;
         if self.slide.step(target_slide, dt, 320.0, 30.5, 0.0015, 0.008) {
-            needs_redraw = true;
+            slide_moving = true;
+            self.sync_dcomp_slide();
+        } else if (self.slide.pos - prev_slide).abs() > 1e-5 {
+            // Snap final resting pose to exact (0.0, 1.0) once on settle, then 0 idle DComp commits!
+            self.sync_dcomp_slide();
         }
 
         if self.vis == DockVisibility::Hiding && self.slide.pos <= 0.002 && self.slide.vel.abs() <= 0.05 {
@@ -2662,7 +2728,7 @@ impl LiquidGlassDock {
             .launchpad_hover
             .step(target_lp, dt, 440.0, 34.0, 0.002, 0.01)
         {
-            needs_redraw = true;
+            content_dirty = true;
         }
 
         let target_lp_div = if self.hover == Some(HitZone::LaunchpadDivider) {
@@ -2674,7 +2740,7 @@ impl LiquidGlassDock {
             .launchpad_div_hover
             .step(target_lp_div, dt, 440.0, 34.0, 0.002, 0.01)
         {
-            needs_redraw = true;
+            content_dirty = true;
         }
 
         let target_run_div = if self.hover == Some(HitZone::RunningDivider) {
@@ -2686,7 +2752,7 @@ impl LiquidGlassDock {
             .running_div_hover
             .step(target_run_div, dt, 440.0, 34.0, 0.002, 0.01)
         {
-            needs_redraw = true;
+            content_dirty = true;
         }
 
         let target_tr_div = if self.hover == Some(HitZone::TrashDivider) {
@@ -2698,7 +2764,7 @@ impl LiquidGlassDock {
             .trash_div_hover
             .step(target_tr_div, dt, 440.0, 34.0, 0.002, 0.01)
         {
-            needs_redraw = true;
+            content_dirty = true;
         }
 
         let target_trash = if self.hover == Some(HitZone::Trash) {
@@ -2710,11 +2776,11 @@ impl LiquidGlassDock {
             .trash_hover
             .step(target_trash, dt, 440.0, 34.0, 0.002, 0.01)
         {
-            needs_redraw = true;
+            content_dirty = true;
         }
         if self.trash_bounce_t > 0.0 {
             self.trash_bounce_t = (self.trash_bounce_t - dt * 2.5).max(0.0);
-            needs_redraw = true;
+            content_dirty = true;
         }
 
         for (idx, app) in self.apps.iter_mut().enumerate() {
@@ -2724,7 +2790,7 @@ impl LiquidGlassDock {
                 0.0
             };
             if app.hover.step(target_h, dt, 440.0, 34.0, 0.002, 0.01) {
-                needs_redraw = true;
+                content_dirty = true;
             }
             if app.bounce_t > 0.0 {
                 let speed = if app.bounce_launch { 1.18 } else { 2.5 };
@@ -2732,22 +2798,29 @@ impl LiquidGlassDock {
                 if app.bounce_t == 0.0 {
                     app.bounce_launch = false;
                 }
-                needs_redraw = true;
+                content_dirty = true;
             }
         }
 
-        // 6. Update real-time DXGI Desktop Duplication texture (zero-cost if screen unchanged!)
+        // 6. Update real-time DXGI Desktop Duplication texture (only attach if Dock remains open >350ms!)
         if self.vis == DockVisibility::Shown || self.vis == DockVisibility::Hiding {
+            if self.vis == DockVisibility::Shown
+                && self.slide.pos >= 0.99
+                && self.shown_at.elapsed() >= Duration::from_millis(350)
+            {
+                self.renderer
+                    .promote_deferred_duplication(self.win_left_px, self.win_top_px);
+            }
             let bg_changed = self
                 .renderer
                 .update_live_backdrop(self.win_left_px, self.win_top_px);
             if bg_changed {
                 self.last_bg_change = Instant::now();
             }
-            if needs_redraw || self.needs_render || bg_changed {
+            if content_dirty || self.needs_render || bg_changed {
                 self.render_frame();
             }
-            if !needs_redraw && self.vis == DockVisibility::Shown && self.drag.is_none() {
+            if !slide_moving && !content_dirty && self.vis == DockVisibility::Shown && self.drag.is_none() {
                 self.set_anim_timer_idle();
             }
         }
@@ -2759,10 +2832,10 @@ impl LiquidGlassDock {
         }
         self.needs_render = false;
         self.last_render = Instant::now();
-        let pill_h = self.pill_height_dip();
-        let slide_y = (1.0 - self.slide.pos.clamp(0.0, 1.04)) * (pill_h + PILL_BOTTOM_MARGIN_DIP + 18.0);
-        let alpha = self.slide.pos.clamp(0.0, 1.0);
-        let layout = self.compute_layout(slide_y);
+        self.last_render_mouse_dip = self.mouse_dip;
+        // Always draw resting Dock at slide_y=0, alpha=1; hardware DComp handles slide-in/out!
+        let alpha = 1.0f32;
+        let layout = self.compute_layout(0.0);
 
         // Pass 1: Real-time HLSL Liquid Glass Refraction + Dispersion + Specular capsule
         self.renderer.begin_liquid_glass_frame(
@@ -2779,6 +2852,7 @@ impl LiquidGlassDock {
             layout.launchpad,
             self.launchpad_hover.pos.clamp(0.0, 1.15),
             0.0,
+            false,
             false,
             false,
             false,
@@ -2871,6 +2945,7 @@ impl LiquidGlassDock {
                     app.bounce_launch,
                     !app.windows.is_empty(),
                     app.is_foreground,
+                    self.app_has_unread_alert(app),
                     icon_alpha,
                     icon_scale,
                 );
@@ -2928,6 +3003,7 @@ impl LiquidGlassDock {
                 tr,
                 self.trash_hover.pos.clamp(0.0, 1.15),
                 self.trash_bounce_t,
+                false,
                 false,
                 false,
                 false,
@@ -3122,7 +3198,7 @@ impl LiquidGlassDock {
                 }
             }
             self.renderer
-                .begin_capture_session(self.win_left_px, self.win_top_px);
+                .begin_capture_session(self.win_left_px, self.win_top_px, false);
             self.needs_render = true;
             self.start_anim_timer();
         }
@@ -3138,6 +3214,7 @@ impl LiquidGlassDock {
         bounce_launch: bool,
         is_running: bool,
         is_foreground: bool,
+        has_alert: bool,
         alpha: f32,
         scale_mul: f32,
     ) {
@@ -3161,7 +3238,7 @@ impl LiquidGlassDock {
                 let p = 1.0 - bounce_t;
                 -((p * 2.0 * std::f32::consts::PI).sin().abs()) * (-1.45 * p).exp() * 14.0
             } else {
-                // Crisp single-hop feedback on drop / click
+                // Crisp single-hop feedback on drop / click / new message alert
                 -(bounce_t * std::f32::consts::PI).sin().powi(2) * 8.5 * bounce_t.sqrt()
             }
         } else {
@@ -3173,6 +3250,19 @@ impl LiquidGlassDock {
 
         if let Some(bmp) = self.renderer.get_icon(key) {
             self.renderer.draw_bitmap(bmp, icon_r, alpha);
+        }
+
+        // Authentic macOS unread message red badge dot on top-right corner of the Dock app icon
+        if has_alert {
+            let bx = icon_r.right - s * 0.08;
+            let by = icon_r.top + s * 0.08;
+            let br = (s * 0.145).clamp(4.4, 6.2);
+            self.renderer
+                .fill_circle(bx, by + 0.9, br + 0.9, rgba(0.0, 0.0, 0.0, 0.36 * alpha));
+            self.renderer
+                .fill_circle(bx, by, br + 0.85, rgba(1.0, 1.0, 1.0, 0.86 * alpha));
+            self.renderer
+                .fill_circle(bx, by, br, rgba(1.0, 0.24, 0.23, 0.98 * alpha));
         }
 
         // Sleek macOS/Win11 active indicator dot/pill beneath running apps
@@ -3799,7 +3889,8 @@ impl LiquidGlassDock {
         }
 
         let new_hover = self.hit_test(x, y);
-        if new_hover != self.hover {
+        let hover_changed = new_hover != self.hover;
+        if hover_changed {
             self.hover = new_hover;
             self.hover_since = new_hover.map(|_| Instant::now());
             if !matches!(new_hover, Some(HitZone::App(_))) && !self.cursor_in_preview_window() {
@@ -3807,7 +3898,12 @@ impl LiquidGlassDock {
             }
             self.start_anim_timer();
         }
-        self.request_render();
+        let mouse_moved = (x - self.last_render_mouse_dip.0)
+            .hypot(y - self.last_render_mouse_dip.1)
+            >= 6.0;
+        if hover_changed || mouse_moved {
+            self.request_render();
+        }
     }
 
     fn on_lbutton_down(&mut self, x: f32, y: f32) {
@@ -3967,10 +4063,12 @@ impl LiquidGlassDock {
             HitZone::App(idx) => {
                 self.hide_preview();
                 let mut launch_job: Option<(PathBuf, bool, String)> = None;
+                let mut clicked_entry: Option<DockAppEntry> = None;
                 if let Some(app) = self.apps.get_mut(idx) {
                     if app.is_separator {
                         return;
                     }
+                    clicked_entry = Some(app.clone());
                     if !app.windows.is_empty() {
                         let wins = app.windows.clone();
                         window_tracker::activate_or_toggle_app_group(&wins);
@@ -3980,6 +4078,9 @@ impl LiquidGlassDock {
                         let live = app_vault::resolve_live_path(path);
                         launch_job = Some((live, app.is_folder, app.name.clone()));
                     }
+                }
+                if let Some(ref entry) = clicked_entry {
+                    self.clear_alert_for_dock_entry(entry);
                 }
                 if let Some((live, is_folder, name)) = launch_job {
                     self.begin_pending_launch_focus(is_folder, if is_folder { Some(&name) } else { None });
@@ -4238,12 +4339,6 @@ impl LiquidGlassDock {
                     self.begin_pending_launch_focus(false, None);
                     system_status::open_uri("ms-settings:");
                 }
-                TopBarAction::ClickAlert { app_key, anchor } => {
-                    self.activate_alert_app(&app_key, anchor);
-                }
-                TopBarAction::DismissAlert { app_key } => {
-                    self.dismiss_alert_app(&app_key);
-                }
                 TopBarAction::OpenFlyout {
                     kind,
                     anchor_screen_cx,
@@ -4335,6 +4430,10 @@ impl LiquidGlassDock {
                     self.sync_desktop_docked_state();
                     self.sync_top_bar_live_state();
                 }
+                TopBarAction::OpenTaskManager => {
+                    self.begin_pending_launch_focus(false, None);
+                    shortcuts::launch_shortcut(std::path::Path::new("taskmgr.exe"), false);
+                }
                 TopBarAction::OpenContextMenu {
                     active_app_label,
                     active_exe_lower,
@@ -4390,24 +4489,12 @@ impl LiquidGlassDock {
             return;
         }
 
-        let pixels = self
-            .icon_cache
-            .get(&app_key)
-            .cloned()
-            .or_else(|| window_tracker::extract_hwnd_icon(hwnd))
-            .or_else(|| {
-                exe_path.as_ref().map(|ep| {
-                    icon_loader::load_shortcut_icon(ep, &IconSource::TargetPath(ep.clone()))
-                })
-            })
-            .unwrap_or_else(|| icon_loader::make_fallback_icon(32));
-
         let tray_id = self
             .tray_proxy
             .as_ref()
             .and_then(|p| p.find_tray_id_for_exe(&app_key));
 
-        self.upsert_message_alert(app_key, Some(hwnd), tray_id, pixels);
+        self.upsert_message_alert(app_key, Some(hwnd), tray_id);
     }
 
     /// Consumes pending tray-based message alerts (WeChat/QQ blank-icon blink, 2-frame A↔B ping-pong, or NIF_INFO balloon).
@@ -4446,20 +4533,10 @@ impl LiquidGlassDock {
             let matched_hwnd = self
                 .apps
                 .iter()
-                .find(|a| a.key == app_key)
+                .find(|a| alert_key_matches_dock_entry(&app_key, a))
                 .and_then(|a| a.windows.first().map(|w| w.hwnd));
 
-            let pixels = ev
-                .pixels
-                .or_else(|| self.icon_cache.get(&app_key).cloned())
-                .or_else(|| {
-                    ev.exe_path.as_ref().map(|ep| {
-                        icon_loader::load_shortcut_icon(ep, &IconSource::TargetPath(ep.clone()))
-                    })
-                })
-                .unwrap_or_else(|| icon_loader::make_fallback_icon(32));
-
-            self.upsert_message_alert(app_key, matched_hwnd, Some(ev.id), pixels);
+            self.upsert_message_alert(app_key, matched_hwnd, Some(ev.id));
         }
     }
 
@@ -4468,10 +4545,11 @@ impl LiquidGlassDock {
         app_key: String,
         target_hwnd: Option<HWND>,
         tray_id: Option<TrayIconId>,
-        pixels: IconPixels,
     ) {
         let now = Instant::now();
-        if let Some(pos) = self.message_alerts.iter().position(|a| a.app_key == app_key) {
+        let should_bounce = if let Some(pos) =
+            self.message_alerts.iter().position(|a| a.app_key == app_key)
+        {
             let mut existing = self.message_alerts.remove(pos);
             if target_hwnd.is_some() {
                 existing.target_hwnd = target_hwnd;
@@ -4480,77 +4558,63 @@ impl LiquidGlassDock {
                 existing.tray_id = tray_id;
             }
             existing.alerted_at = now;
+            let bounce_again = existing.last_bounced_at.elapsed() >= Duration::from_secs(6);
+            if bounce_again {
+                existing.last_bounced_at = now;
+            }
             self.message_alerts.insert(0, existing);
+            bounce_again
         } else {
-            self.alert_ver_seq += 1;
             self.message_alerts.insert(
                 0,
                 AppMessageAlert {
-                    app_key,
+                    app_key: app_key.clone(),
                     target_hwnd,
                     tray_id,
-                    pixels,
                     alerted_at: now,
-                    icon_version: self.alert_ver_seq,
+                    last_bounced_at: now,
                 },
             );
-            if self.message_alerts.len() > 8 {
-                self.message_alerts.truncate(8);
+            if self.message_alerts.len() > 12 {
+                self.message_alerts.truncate(12);
+            }
+            true
+        };
+
+        // Authentic macOS Dock feedback: gentle single hop on the matching Dock icon!
+        if should_bounce {
+            let mut bounced = false;
+            for app in &mut self.apps {
+                if !app.is_separator && alert_key_matches_dock_entry(&app_key, app) {
+                    app.bounce_t = 0.85;
+                    app.bounce_launch = false;
+                    bounced = true;
+                    break;
+                }
+            }
+            if bounced && self.vis == DockVisibility::Shown {
+                self.start_anim_timer();
             }
         }
-        self.sync_top_bar_alerts();
+
+        self.sync_alerts_ui();
     }
 
-    fn activate_alert_app(&mut self, app_key: &str, anchor: RECT) {
-        let alert = self
-            .message_alerts
+    fn app_has_unread_alert(&self, entry: &DockAppEntry) -> bool {
+        if entry.is_separator || self.message_alerts.is_empty() {
+            return false;
+        }
+        self.message_alerts
             .iter()
-            .position(|a| a.app_key == app_key)
-            .map(|pos| self.message_alerts.remove(pos));
-        self.sync_top_bar_alerts();
-
-        // 1. Prefer bringing an existing visible or minimized top-level window straight to the foreground
-        let live_hwnd = alert
-            .as_ref()
-            .and_then(|a| a.target_hwnd)
-            .filter(|&h| unsafe {
-                windows::Win32::UI::WindowsAndMessaging::IsWindow(h).as_bool()
-                    && (windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(h).as_bool()
-                        || windows::Win32::UI::WindowsAndMessaging::IsIconic(h).as_bool())
-            })
-            .or_else(|| {
-                self.apps
-                    .iter()
-                    .find(|a| a.key == app_key)
-                    .and_then(|a| a.windows.first().map(|w| w.hwnd))
-            });
-
-        if let Some(hwnd) = live_hwnd {
-            window_tracker::activate_window(hwnd);
-            return;
-        }
-
-        // 2. App is closed/minimized-to-tray (e.g. WeChat / QQ / DingTalk in tray only):
-        //    deliver a genuine tray LeftClick to pop open the unread message window!
-        let tray_id = alert
-            .as_ref()
-            .and_then(|a| a.tray_id)
-            .or_else(|| {
-                self.tray_proxy
-                    .as_ref()
-                    .and_then(|p| p.find_tray_id_for_exe(app_key))
-            });
-        if let (Some(id), Some(ref proxy)) = (tray_id, &self.tray_proxy) {
-            let _ = proxy.send_mouse_event(id, TrayMouseEvent::LeftDown, Some(anchor));
-            let _ = proxy.send_mouse_event(id, TrayMouseEvent::LeftUp, Some(anchor));
-        }
+            .any(|a| alert_key_matches_dock_entry(&a.app_key, entry))
     }
 
-    fn dismiss_alert_app(&mut self, app_key: &str) {
+    fn clear_alert_for_dock_entry(&mut self, entry: &DockAppEntry) {
         let before = self.message_alerts.len();
-        self.message_alerts.retain(|a| a.app_key != app_key);
+        self.message_alerts
+            .retain(|a| !alert_key_matches_dock_entry(&a.app_key, entry));
         if self.message_alerts.len() != before {
-            self.sync_top_bar_alerts();
+            self.sync_alerts_ui();
         }
     }
 
@@ -4574,7 +4638,7 @@ impl LiquidGlassDock {
                 return false;
             }
             if let Some(ref fexe) = fg_exe {
-                if &a.app_key == fexe {
+                if &a.app_key == fexe || exe_stem_matches(&a.app_key, fexe) {
                     return false;
                 }
             }
@@ -4595,22 +4659,25 @@ impl LiquidGlassDock {
         });
 
         if self.message_alerts.len() != before {
-            self.sync_top_bar_alerts();
+            self.sync_alerts_ui();
         }
     }
 
-    fn sync_top_bar_alerts(&mut self) {
+    /// Synchronizes macOS Plan A unread alert indicators:
+    /// - Dock icons show red badges + single bounce (re-rendered immediately if Dock is shown).
+    /// - TopBar collapsed tray chevron (`v`) shows a subtle red dot ONLY if an alerting app's
+    ///   tray icon is currently hidden inside the collapsed tray (NOT already pinned on TopBar!).
+    fn sync_alerts_ui(&mut self) {
+        let has_hidden_tray_alert = has_collapsed_tray_alert(
+            &self.message_alerts,
+            &self.tray_icons,
+            &self.pinned_tray_icons,
+        );
         if let Some(ref mut tb) = self.top_bar {
-            let icons: Vec<TopBarAlertIcon> = self
-                .message_alerts
-                .iter()
-                .map(|a| TopBarAlertIcon {
-                    app_key: a.app_key.clone(),
-                    pixels: a.pixels.clone(),
-                    icon_version: a.icon_version,
-                })
-                .collect();
-            tb.set_alerts(icons);
+            tb.set_tray_alert(has_hidden_tray_alert);
+        }
+        if self.vis == DockVisibility::Shown {
+            self.request_render();
         }
     }
 
@@ -4875,6 +4942,13 @@ impl LiquidGlassDock {
             items.push(MenuItem::action(221, "还原克隆前的软件坞备份"));
         }
         items.push(MenuItem::action_with_trailing(215, "偏好设置...", "›"));
+        if from_top_bar {
+            items.push(MenuItem::toggle(
+                222,
+                "顶栏显示 CPU / 内存 / GPU 占用",
+                self.config.top_bar_show_perf_monitor,
+            ));
+        }
         items.push(MenuItem::Separator);
         items.push(MenuItem::action(205, "收纳桌面应用到启动台"));
         items.push(MenuItem::action(206, "还原桌面应用图标"));
@@ -5072,6 +5146,13 @@ impl LiquidGlassDock {
                     221 => {
                         self.restore_dock_pin_backup();
                     }
+                    222 => {
+                        let next = !self.config.top_bar_show_perf_monitor;
+                        self.set_top_bar_show_perf_monitor(next);
+                        if let Some(ref mut f) = self.flyout {
+                            f.set_settings_config(self.config.clone());
+                        }
+                    }
                     215 => {
                         if let Some(ref mut f) = self.flyout {
                             f.set_settings_config(self.config.clone());
@@ -5164,6 +5245,9 @@ impl LiquidGlassDock {
                     self.set_top_bar_auto_hide_in_fullscreen(
                         !self.config.top_bar_auto_hide_in_fullscreen,
                     );
+                }
+                SettingsAction::ToggleTopBarPerfMonitor => {
+                    self.set_top_bar_show_perf_monitor(!self.config.top_bar_show_perf_monitor);
                 }
                 SettingsAction::ToggleDockAutoHide => {
                     self.set_auto_hide(!self.config.auto_hide);
@@ -5848,6 +5932,13 @@ unsafe extern "system" fn dock_wnd_proc(
                 }
                 return LRESULT(0);
             }
+            WM_PERF_UPDATED => {
+                let snap = perf_monitor::get_cached_snapshot();
+                if let Some(ref mut tb) = dock.top_bar {
+                    tb.set_perf(snap);
+                }
+                return LRESULT(0);
+            }
             WM_CONTEXT_MENU_CMD => {
                 dock.handle_context_menu_cmd(wparam.0 as u32);
                 return LRESULT(0);
@@ -5922,6 +6013,13 @@ unsafe extern "system" fn dock_wnd_proc(
                 }
                 return LRESULT(0);
             }
+            WM_VSYNC_TICK => {
+                if let Some(ref sub) = dock.vsync {
+                    sub.ack();
+                }
+                dock.tick_animation();
+                return LRESULT(0);
+            }
             WM_TIMER => {
                 if wparam.0 == DOCK_ANIM_TIMER {
                     dock.tick_animation();
@@ -5936,8 +6034,16 @@ unsafe extern "system" fn dock_wnd_proc(
                         tb.set_status(dock.status.clone());
                     }
                     dock.status_tick_count = dock.status_tick_count.wrapping_add(1);
-                    if dock.tray_proxy.is_some() {
-                        media_control::request_async_refresh(dock.dock_hwnd);
+                    media_control::request_async_refresh(dock.dock_hwnd);
+                    if dock.is_top_bar_active()
+                        && dock.config.top_bar_show_perf_monitor
+                        && !dock
+                            .top_bar
+                            .as_ref()
+                            .map(|tb| tb.is_hidden_for_game())
+                            .unwrap_or(false)
+                    {
+                        perf_monitor::request_async_refresh(dock.dock_hwnd);
                     }
                     if dock.status_tick_count % 6 == 0 && dock.tray_proxy.is_some() {
                         brightness::request_async_refresh(dock.dock_hwnd);
@@ -5962,6 +6068,14 @@ unsafe extern "system" fn dock_wnd_proc(
                     }
                 } else if wparam.0 == DOCK_PEEK_TIMER {
                     dock.taskbar_guard.tick_tray_peek();
+                    if let Some(updated) = media_control::tick_live_lyric(hwnd) {
+                        if let Some(ref mut tb) = dock.top_bar {
+                            tb.set_media(updated.clone());
+                        }
+                        if let Some(ref mut f) = dock.flyout {
+                            f.set_media(updated);
+                        }
+                    }
                 } else if wparam.0 == DOCK_EDGE_WATCH_TIMER {
                     dock.tick_edge_watch();
                 } else if wparam.0 == DOCK_TRAY_INIT_TIMER {
@@ -5988,6 +6102,9 @@ unsafe extern "system" fn dock_wnd_proc(
                     connectivity::request_async_refresh(hwnd, true);
                     brightness::request_async_refresh(hwnd);
                     media_control::request_async_refresh(hwnd);
+                    if dock.is_top_bar_active() && dock.config.top_bar_show_perf_monitor {
+                        perf_monitor::request_async_refresh(hwnd);
+                    }
                 } else if wparam.0 == DOCK_WAKE_RECOVERY_TIMER {
                     let _ = KillTimer(hwnd, DOCK_WAKE_RECOVERY_TIMER);
                     dock.recover_after_wake();
@@ -6053,9 +6170,17 @@ unsafe extern "system" fn dock_wnd_proc(
             WM_WTSSESSION_CHANGE => {
                 match wparam.0 {
                     WTS_SESSION_LOCK => {
+                        hotkey_hook::reset_state();
                         dock.renderer.end_capture_session();
                     }
                     WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT => {
+                        // Immediately reset & reinstall WinKeyHook on unlock (0ms delay!) so even
+                        // pressing Win immediately after login never leaks to Windows Start Menu!
+                        hotkey_hook::reset_state();
+                        hotkey_hook::set_game_fullscreen_active(false);
+                        if let Some(ref mut hook) = dock.win_key_hook {
+                            hook.reinstall_if_enabled();
+                        }
                         dock.schedule_wake_recovery();
                     }
                     _ => {}
@@ -6578,6 +6703,82 @@ fn find_fallback_running_match(
     None
 }
 
+fn extract_non_generic_exe_stem(key: &str) -> Option<String> {
+    let lower = key.trim().to_ascii_lowercase();
+    if !lower.ends_with(".exe") {
+        return None;
+    }
+    let stem = std::path::Path::new(&lower)
+        .file_stem()
+        .and_then(|s| s.to_str())?
+        .to_string();
+    if matches!(
+        stem.as_str(),
+        "electron" | "javaw" | "java" | "python" | "pythonw" | "node" | "update" | "launcher"
+    ) {
+        return None;
+    }
+    Some(stem)
+}
+
+fn exe_stem_matches(a: &str, b: &str) -> bool {
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    match (extract_non_generic_exe_stem(a), extract_non_generic_exe_stem(b)) {
+        (Some(sa), Some(sb)) => sa == sb,
+        _ => false,
+    }
+}
+
+fn alert_key_matches_dock_entry(alert_key: &str, entry: &DockAppEntry) -> bool {
+    if entry.is_separator || entry.is_folder {
+        return false;
+    }
+    if exe_stem_matches(alert_key, &entry.key) {
+        return true;
+    }
+    if let Some(ref lp) = entry.launch_path {
+        let lp_str = lp.to_string_lossy();
+        if exe_stem_matches(alert_key, &lp_str) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` ONLY if at least one unread alert belongs to a live tray icon currently collapsed
+/// inside the TopBar `v` menu (i.e. NOT already pinned visibly onto the TopBar itself!).
+fn has_collapsed_tray_alert(
+    alerts: &[AppMessageAlert],
+    all_tray_icons: &[TrayIconItem],
+    pinned_tray_icons: &[TrayIconItem],
+) -> bool {
+    for alert in alerts {
+        let matched_tray = all_tray_icons.iter().find(|it| {
+            if alert.tray_id == Some(it.id) {
+                return true;
+            }
+            if let Some(ref ep) = it.exe_path {
+                let s = ep.to_string_lossy();
+                if exe_stem_matches(&alert.app_key, &s) {
+                    return true;
+                }
+            }
+            it.pin_key.eq_ignore_ascii_case(&alert.app_key)
+        });
+        if let Some(tray) = matched_tray {
+            let is_pinned = pinned_tray_icons
+                .iter()
+                .any(|p| p.id == tray.id || p.pin_key == tray.pin_key);
+            if !is_pinned {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7038,5 +7239,82 @@ mod tests {
         // 4. Turning DND off turns off IMMEDIATELY (0 hysteresis)
         let (dnd, streak) = reconcile_do_not_disturb_state(true, 0, false, false);
         assert!(!dnd && streak == 0);
+    }
+
+    #[test]
+    fn tray_chevron_red_dot_ignores_pinned_tray_apps_and_flags_collapsed_ones() {
+        let now = Instant::now();
+        let make_tray = |hwnd_raw: isize, uid: u32, pin_key: &str, name: &str, exe: &str| TrayIconItem {
+            id: TrayIconId { hwnd_raw, uid },
+            pin_key: pin_key.into(),
+            target_hwnd: HWND(hwnd_raw as *mut _),
+            uid,
+            callback_msg: 0,
+            version: 4,
+            guid: None,
+            tooltip: name.into(),
+            proc_name: name.into(),
+            exe_path: Some(PathBuf::from(exe)),
+            hidden: false,
+            pixels: None,
+            last_valid_pixels: None,
+            icon_version: 1,
+            order_seq: uid as u64,
+        };
+        let qq_tray = make_tray(0x1001, 1, "qq.exe#1", "QQ", r"C:\Program Files\Tencent\QQNT\QQ.exe");
+        let feishu_tray = make_tray(
+            0x2002,
+            2,
+            "feishu.exe#2",
+            "飞书",
+            r"C:\Users\u\AppData\Local\Feishu\Feishu.exe",
+        );
+        let qq_id = qq_tray.id;
+        let feishu_id = feishu_tray.id;
+        let all_trays = vec![qq_tray.clone(), feishu_tray.clone()];
+        let pinned_trays = vec![qq_tray];
+
+        // 1. Pinned QQ alerts -> QQ already blinks visibly on TopBar, so `v` chevron must NOT light up!
+        let qq_only = vec![AppMessageAlert {
+            app_key: r"c:\program files\tencent\qqnt\qq.exe".into(),
+            target_hwnd: None,
+            tray_id: Some(qq_id),
+            alerted_at: now,
+            last_bounced_at: now,
+        }];
+        assert!(!has_collapsed_tray_alert(&qq_only, &all_trays, &pinned_trays));
+
+        // 2. Unpinned Feishu inside `v` alerts -> `v` chevron red dot MUST light up!
+        let with_feishu = vec![
+            qq_only[0].clone(),
+            AppMessageAlert {
+                app_key: r"c:\users\u\appdata\local\feishu\feishu.exe".into(),
+                target_hwnd: None,
+                tray_id: Some(feishu_id),
+                alerted_at: now,
+                last_bounced_at: now,
+            },
+        ];
+        assert!(has_collapsed_tray_alert(&with_feishu, &all_trays, &pinned_trays));
+
+        // 3. Dock icon exe-stem matching catches QQ even when pinned shortcut resolves to another subfolder
+        let dock_qq = DockAppEntry {
+            key: r"c:\users\u\desktop\qq.exe".into(),
+            name: "QQ".into(),
+            pinned: true,
+            is_folder: false,
+            is_separator: false,
+            launch_path: None,
+            aumid: None,
+            windows: Vec::new(),
+            is_foreground: false,
+            hover: Spring1D::new(0.0),
+            bounce_t: 0.0,
+            bounce_launch: false,
+        };
+        assert!(alert_key_matches_dock_entry(
+            r"c:\program files\tencent\qqnt\qq.exe",
+            &dock_qq
+        ));
     }
 }

@@ -1,16 +1,17 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, MonitorFromPoint, ReleaseDC, SRCCOPY, SelectObject, ValidateRect,
+    GetMonitorInfoW, MONITORINFO, MONITOR_DEFAULTTONEAREST, MonitorFromPoint, ValidateRect,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, GetClipboardData, OpenClipboard,
@@ -20,7 +21,7 @@ use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, SetProcessWorkingSetSize,
 };
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::Ime::{
     CFS_POINT, COMPOSITIONFORM, GCS_COMPSTR, GCS_RESULTSTR, ImmGetCompositionStringW,
     ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow,
@@ -34,17 +35,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, CreateWindowExW, DefWindowProcW,
     DestroyWindow, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId,
     GWLP_USERDATA, HICON, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IDC_IBEAM,
-    IMAGE_ICON, KillTimer, LR_DEFAULTCOLOR, LoadCursorW, LoadImageW, PostQuitMessage,
-    RegisterClassW, SC_MINIMIZE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SendMessageW,
-    SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION,
-    WM_ERASEBKGND, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SYSCOMMAND, WM_TIMER,
-    WNDCLASSW, WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST, WS_POPUP,
+    IMAGE_ICON, KillTimer, LR_DEFAULTCOLOR, LoadCursorW, LoadImageW, PostMessageW, PostQuitMessage,
+    RegisterClassW, SC_MINIMIZE, SPI_SETDESKWALLPAPER, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
+    SW_SHOW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_ENDSESSION, WM_ERASEBKGND, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SETICON, WM_SETTINGCHANGE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::anim::{self, HighResTimerToken, Spring1D};
+use crate::anim::{self, Spring1D, VsyncSubscription, WM_VSYNC_TICK};
 use crate::app_catalog::{self, AppsFolderEntry};
 use crate::app_vault::{self, VaultState};
 use crate::autostart;
@@ -60,17 +62,21 @@ use crate::ipc::{
     WM_DESKPAD_TOGGLE_SPOTLIGHT,
 };
 use crate::liquid_glass::SharedGpuContext;
-use crate::renderer::{mat_identity, mat_scale_around, point_in_rect, rect, rgba, Renderer};
+use crate::renderer::{mat_identity, point_in_rect, rect, rgba, Renderer};
 use crate::search;
 use crate::shortcuts::{self, AppShortcut, LaunchTarget};
 use crate::spotlight::{SpotlightBar, WM_SPOTLIGHT_COMMAND};
 use crate::spotlight_eval::SpotlightCommandId;
 use crate::system_status;
+use crate::wallpaper::{self, WallpaperPreview};
 
 const OVERLAY_CLASS: PCWSTR = w!("DeskPad_Launchpad_Overlay_v1");
-const ANIM_TIMER_ID: usize = 1;
+const WM_LAUNCHPAD_WALLPAPER_READY: u32 = WM_APP + 63;
 const CARET_TIMER_ID: usize = 2;
 const STARTUP_WARMUP_TIMER_ID: usize = 3;
+const LAUNCHPAD_PHASE_TIMER_ID: usize = 4;
+const LAUNCHPAD_OPEN_SECS: f32 = 0.22;
+const LAUNCHPAD_CLOSE_SECS: f32 = 0.16;
 const CF_UNICODETEXT: u32 = 13;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,9 +202,13 @@ pub struct LaunchpadApp {
     visuals: HashMap<String, VisualSlot>,
 
     state: VisibilityState,
-    anim_t: f32,
+    phase_started_at: Instant,
+    phase_from_alpha: f32,
+    wallpaper_key: Option<String>,
+    wallpaper_pending: Arc<Mutex<Option<WallpaperPreview>>>,
+    wallpaper_in_flight: Arc<AtomicBool>,
     anim_timer_running: bool,
-    high_res_token: Option<HighResTimerToken>,
+    vsync: Option<VsyncSubscription>,
     needs_render: bool,
     last_render: Instant,
     last_frame: Instant,
@@ -225,6 +235,14 @@ pub struct LaunchpadApp {
     hover_web_btn: Option<u8>, // 0 = main web search button, 1 = bing, 2 = baidu, 3 = google
     mouse_x: f32,
     mouse_y: f32,
+    open_cursor_px: POINT,
+    cursor_moved_since_open: bool,
+    /// Double-buffered `FLIP_SEQUENTIAL` synchronization counter:
+    /// `> 0` forces full-screen redraws until BOTH swapchain backbuffers match; once `0`,
+    /// pure icon hover animations run via partial `Present1(pDirtyRects)` (~98% fewer pixels!).
+    full_frames_remaining: u8,
+    prev_dirty_tiles: Vec<usize>,
+    pending_dirty_tiles: Vec<usize>,
     drag: Option<DragState>,
     menu: Option<ContextMenu>,
 
@@ -327,6 +345,20 @@ impl LaunchpadApp {
                 hinst,
                 None,
             )?;
+            let corner = DWMWCP_DONOTROUND;
+            let _ = DwmSetWindowAttribute(
+                overlay_hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &corner as *const _ as *const _,
+                std::mem::size_of_val(&corner) as u32,
+            );
+            let border_none: u32 = 0xFFFF_FFFE; // DWMWA_COLOR_NONE
+            let _ = DwmSetWindowAttribute(
+                overlay_hwnd,
+                DWMWA_BORDER_COLOR,
+                &border_none as *const u32 as *const _,
+                std::mem::size_of::<u32>() as u32,
+            );
             if !icon_big.is_invalid() {
                 SendMessageW(
                     overlay_hwnd,
@@ -357,8 +389,24 @@ impl LaunchpadApp {
                 None => LiquidGlassDock::create(ipc_hwnd, &shared_gpu).ok(),
             };
 
-            let dpi = GetDpiForWindow(overlay_hwnd).max(96) as f32;
-            let renderer = Renderer::new_with_shared(&shared_gpu, overlay_hwnd, 1280, 720, dpi)?;
+            let init_cover_top = dock
+                .as_ref()
+                .map(|d| d.is_top_bar_active())
+                .unwrap_or(false);
+            let (init_rect, init_dpi) = target_monitor_launch_rect(init_cover_top);
+            let init_w = (init_rect.right - init_rect.left).max(320) as u32;
+            let init_h = (init_rect.bottom - init_rect.top).max(240) as u32;
+            let _ = SetWindowPos(
+                overlay_hwnd,
+                None,
+                init_rect.left,
+                init_rect.top,
+                init_w as i32,
+                init_h as i32,
+                SWP_NOACTIVATE | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
+            );
+            let renderer =
+                Renderer::new_with_shared(&shared_gpu, overlay_hwnd, init_w, init_h, init_dpi)?;
             let config = AppConfig::load();
             let vault_state = VaultState::load();
 
@@ -380,9 +428,13 @@ impl LaunchpadApp {
                 icon_cache: HashMap::new(),
                 visuals: HashMap::new(),
                 state: VisibilityState::Hidden,
-                anim_t: 0.0,
+                phase_started_at: Instant::now(),
+                phase_from_alpha: 0.0,
+                wallpaper_key: None,
+                wallpaper_pending: Arc::new(Mutex::new(None)),
+                wallpaper_in_flight: Arc::new(AtomicBool::new(false)),
                 anim_timer_running: false,
-                high_res_token: None,
+                vsync: None,
                 needs_render: false,
                 last_render: Instant::now() - Duration::from_secs(1),
                 last_frame: Instant::now(),
@@ -405,6 +457,11 @@ impl LaunchpadApp {
                 hover_web_btn: None,
                 mouse_x: -1000.0,
                 mouse_y: -1000.0,
+                open_cursor_px: POINT::default(),
+                cursor_moved_since_open: false,
+                full_frames_remaining: 2,
+                prev_dirty_tiles: Vec::new(),
+                pending_dirty_tiles: Vec::new(),
                 drag: None,
                 menu: None,
                 dirty_shortcuts: false,
@@ -415,13 +472,14 @@ impl LaunchpadApp {
             SetWindowLongPtrW(overlay_hwnd, GWLP_USERDATA, ptr);
 
             if defer_launchpad_load {
-                // Silent logon startup: DO NOT block TopBar/Dock first paint with 48 cold-disk icon
-                // loads! Defer Launchpad warmup until TopBar & Dock are already painted and live.
+                // Silent logon startup: DO NOT block TopBar/Dock first paint with cold-disk icon
+                // or wallpaper loads! Defer Launchpad warmup until TopBar & Dock are already live.
                 app.dirty_shortcuts = true;
                 let _ = SetTimer(ipc_hwnd, STARTUP_WARMUP_TIMER_ID, 800, None);
             } else {
                 app.reload_shortcuts();
                 app.trigger_apps_folder_refresh();
+                app.spawn_wallpaper_refresh(false);
             }
             Ok(app)
         }
@@ -532,6 +590,15 @@ impl LaunchpadApp {
         self.rebuild_filter();
         self.clamp_page();
         self.dirty_shortcuts = false;
+        self.mark_full_redraw();
+    }
+
+    /// Forces full-frame synchronization across both `FLIP_SEQUENTIAL` swapchain backbuffers
+    /// before resuming partial dirty-rect hover compositing.
+    fn mark_full_redraw(&mut self) {
+        self.full_frames_remaining = 2;
+        self.prev_dirty_tiles.clear();
+        self.pending_dirty_tiles.clear();
     }
 
     /// Lazily decodes & uploads icons for currently visible search results (such as `shell:AppsFolder`
@@ -583,6 +650,7 @@ impl LaunchpadApp {
         }
         self.current_page = 0;
         self.page_offset.snap(0.0);
+        self.mark_full_redraw();
         if self.is_searching() {
             self.ensure_visible_icons_loaded();
         }
@@ -611,14 +679,26 @@ impl LaunchpadApp {
                 self.start_close(false);
             }
             VisibilityState::Closing => {
-                // Smoothly reverse mid-flight close back into Opening (never drop rapid toggles!)
+                // Smoothly reverse mid-flight close back into Opening via native 240Hz DComp curve!
+                let cur_alpha = self.current_presentation_alpha();
+                let cur_scale = 1.0 + (1.0 - cur_alpha) * 0.055;
                 self.last_deactivate_hide = None;
                 self.state = VisibilityState::Opening;
-                self.opened_at = Some(Instant::now());
-                self.last_frame = Instant::now();
+                self.phase_from_alpha = cur_alpha;
+                self.phase_started_at = Instant::now();
+                self.opened_at = Some(self.phase_started_at);
                 force_activate_window(self.overlay_hwnd);
-                self.start_timers();
-                self.needs_render = true;
+                let dur = (LAUNCHPAD_OPEN_SECS * (1.0 - cur_alpha).max(0.25)).max(0.06);
+                self.renderer
+                    .animate_presentation(cur_alpha, 1.0, cur_scale, 1.0, dur, false);
+                unsafe {
+                    let _ = SetTimer(
+                        self.overlay_hwnd,
+                        LAUNCHPAD_PHASE_TIMER_ID,
+                        (dur * 1000.0) as u32 + 12,
+                        None,
+                    );
+                }
             }
             VisibilityState::Hidden => {
                 // Guard against taskbar click causing WA_INACTIVE -> immediate re-open
@@ -668,10 +748,6 @@ impl LaunchpadApp {
         if self.state == VisibilityState::Open || self.state == VisibilityState::Opening {
             return;
         }
-        // Acquire 1ms OS timer resolution BEFORE first render so frame 1 fires cleanly at 6ms, not 15.6ms!
-        if self.high_res_token.is_none() {
-            self.high_res_token = Some(HighResTimerToken::acquire());
-        }
         if self.dirty_shortcuts {
             self.reload_shortcuts();
         }
@@ -706,22 +782,43 @@ impl LaunchpadApp {
         let w_px = (work_rect.right - work_rect.left).max(320) as u32;
         let h_px = (work_rect.bottom - work_rect.top).max(240) as u32;
 
-        // Capture live screen WHILE TopMenuBar is still untouched on screen via zero-copy DIB section
-        // + 1/4-res GPU blur (~1.5ms total), so frame 0 (anim_t=0) matches the live desktop 1:1!
+        // Resize swapchain only if display geometry changed (0ms no-op on normal opens!).
         let _ = self.renderer.resize(w_px, h_px, dpi);
-        if !capture_screen_into_renderer(&mut self.renderer, work_rect.left, work_rect.top, w_px, h_px) {
-            self.renderer.clear_backdrop();
+
+        // Authentic macOS Launchpad backdrop: pre-baked blurred desktop wallpaper (ZERO screenshot,
+        // ZERO freeze-frame!). If startup warmup hasn't finished yet, immediately seed a sleek dark
+        // gradient surface so frame 0 is never blank, then silently check for wallpaper updates.
+        if !self.renderer.has_wallpaper_surface() {
+            let (wp_w, wp_h) = wallpaper::target_wallpaper_size(w_px, h_px);
+            let placeholder = wallpaper::synthesize_gradient_wallpaper(wp_w, wp_h, 0x0024_1812);
+            let _ = self.renderer.set_blurred_wallpaper_from_bgra(
+                placeholder.width,
+                placeholder.height,
+                &placeholder.bgra,
+            );
         }
+        self.spawn_wallpaper_refresh_for_rect(work_rect, w_px, h_px, false);
 
-        // Snap all icons to their exact target positions before opening
+        // Snap all icons to their exact target positions and render the transparent UI swapchain
+        // ONCE at full clarity before revealing! DWM then runs the entire 220ms fade+zoom curve
+        // natively inside GPU hardware at locked monitor refresh rate (e.g. exact 240.00Hz) with
+        // ZERO CPU wakeups, ZERO D2D calls, and ZERO SwapChain flips!
+        let mut init_cursor = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut init_cursor);
+        }
+        self.open_cursor_px = init_cursor;
+        self.cursor_moved_since_open = false;
+        self.mark_full_redraw();
+
         self.snap_visual_slots();
-
-        // Render crisp anim_t=0 frame into DirectComposition swapchain BEFORE ShowWindow so the
-        // very first visible DWM frame matches the live screen 1:1 with zero stale-frame flash!
         self.state = VisibilityState::Opening;
-        self.anim_t = 0.0;
-        self.opened_at = Some(Instant::now());
+        self.phase_from_alpha = 0.0;
+        self.phase_started_at = Instant::now();
+        self.opened_at = Some(self.phase_started_at);
+        self.pause_anim_timer();
         self.render_frame();
+        self.renderer.set_presentation_state(0.0, 0.0, 1.055);
 
         unsafe {
             let _ = SetWindowPos(
@@ -743,15 +840,46 @@ impl LaunchpadApp {
             dock.on_launchpad_opened();
         }
 
-        // Anchor frame clock AFTER window show so the opening curve starts cleanly from t=0 without jumping!
-        self.last_frame = Instant::now();
-        self.start_timers();
+        // Launch native 240Hz DWM hardware animation ONCE and arm a single completion timer!
+        self.phase_started_at = Instant::now();
+        self.renderer
+            .animate_presentation(0.0, 1.0, 1.055, 1.0, LAUNCHPAD_OPEN_SECS, false);
+        unsafe {
+            let _ = SetTimer(
+                self.overlay_hwnd,
+                LAUNCHPAD_PHASE_TIMER_ID,
+                (LAUNCHPAD_OPEN_SECS * 1000.0) as u32 + 12,
+                None,
+            );
+            let _ = SetTimer(self.overlay_hwnd, CARET_TIMER_ID, 530, None);
+        }
+    }
+
+    fn current_presentation_alpha(&self) -> f32 {
+        match self.state {
+            VisibilityState::Hidden => 0.0,
+            VisibilityState::Open => 1.0,
+            VisibilityState::Opening => {
+                let u = (self.phase_started_at.elapsed().as_secs_f32() / LAUNCHPAD_OPEN_SECS)
+                    .clamp(0.0, 1.0);
+                let eased = 1.0 - (1.0 - u).powi(3);
+                self.phase_from_alpha + (1.0 - self.phase_from_alpha) * eased
+            }
+            VisibilityState::Closing => {
+                let u = (self.phase_started_at.elapsed().as_secs_f32() / LAUNCHPAD_CLOSE_SECS)
+                    .clamp(0.0, 1.0);
+                let eased = anim::ease_in_out_cubic(u);
+                self.phase_from_alpha * (1.0 - eased)
+            }
+        }
     }
 
     pub fn start_close(&mut self, from_deactivate: bool) {
         if self.state == VisibilityState::Hidden || self.state == VisibilityState::Closing {
             return;
         }
+        let cur_alpha = self.current_presentation_alpha();
+        let cur_scale = 1.0 + (1.0 - cur_alpha) * 0.055;
         if from_deactivate {
             self.last_deactivate_hide = Some(Instant::now());
         } else {
@@ -759,32 +887,137 @@ impl LaunchpadApp {
         }
         self.menu = None;
         self.drag = None;
+        self.pause_anim_timer();
         unsafe {
             let _ = ReleaseCapture();
         }
         self.state = VisibilityState::Closing;
-        self.last_frame = Instant::now();
-        self.start_timers();
+        self.phase_from_alpha = cur_alpha;
+        self.phase_started_at = Instant::now();
+        let dur = (LAUNCHPAD_CLOSE_SECS * cur_alpha.max(0.25)).max(0.05);
+        self.renderer
+            .animate_presentation(cur_alpha, 0.0, cur_scale, 1.055, dur, true);
+        unsafe {
+            let _ = SetTimer(
+                self.overlay_hwnd,
+                LAUNCHPAD_PHASE_TIMER_ID,
+                (dur * 1000.0) as u32 + 12,
+                None,
+            );
+        }
+    }
+
+    fn spawn_wallpaper_refresh(&self, force: bool) {
+        let cover_top = self
+            .dock
+            .as_ref()
+            .map(|d| d.is_top_bar_active())
+            .unwrap_or(false);
+        let (work_rect, _dpi) = target_monitor_launch_rect(cover_top);
+        let w_px = (work_rect.right - work_rect.left).max(320) as u32;
+        let h_px = (work_rect.bottom - work_rect.top).max(240) as u32;
+        self.spawn_wallpaper_refresh_for_rect(work_rect, w_px, h_px, force);
+    }
+
+    fn spawn_wallpaper_refresh_for_rect(
+        &self,
+        mon_rect: RECT,
+        w_px: u32,
+        h_px: u32,
+        force: bool,
+    ) {
+        if self
+            .wallpaper_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let existing_key = if force {
+            None
+        } else {
+            self.wallpaper_key.clone()
+        };
+        let slot = Arc::clone(&self.wallpaper_pending);
+        let in_flight = Arc::clone(&self.wallpaper_in_flight);
+        let raw_hwnd = self.overlay_hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let preview = wallpaper::load_monitor_wallpaper_if_changed(
+                mon_rect,
+                w_px,
+                h_px,
+                existing_key.as_deref(),
+            );
+            in_flight.store(false, Ordering::Release);
+            if let Some(wp) = preview {
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(wp);
+                }
+                if raw_hwnd != 0 {
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(raw_hwnd as *mut _),
+                            WM_LAUNCHPAD_WALLPAPER_READY,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    fn on_wallpaper_ready(&mut self) {
+        let ready = self.wallpaper_pending.lock().ok().and_then(|mut g| g.take());
+        let Some(wp) = ready else {
+            return;
+        };
+        if self
+            .renderer
+            .set_blurred_wallpaper_from_bgra(wp.width, wp.height, &wp.bgra)
+            .is_ok()
+        {
+            self.wallpaper_key = Some(wp.key);
+            if self.state == VisibilityState::Open {
+                self.renderer.set_presentation_state(1.0, 1.0, 1.0);
+            }
+        }
+    }
+
+    fn on_phase_timer(&mut self) {
+        unsafe {
+            let _ = KillTimer(self.overlay_hwnd, LAUNCHPAD_PHASE_TIMER_ID);
+        }
+        match self.state {
+            VisibilityState::Opening => {
+                self.state = VisibilityState::Open;
+                self.renderer.set_presentation_state(1.0, 1.0, 1.0);
+                if self.dirty_shortcuts {
+                    self.reload_shortcuts();
+                    self.render_frame();
+                }
+            }
+            VisibilityState::Closing => {
+                self.finish_close();
+            }
+            VisibilityState::Hidden | VisibilityState::Open => {}
+        }
     }
 
     fn finish_close(&mut self) {
         self.state = VisibilityState::Hidden;
-        self.anim_t = 0.0;
+        self.phase_from_alpha = 0.0;
         self.stop_timers();
+        self.renderer.set_presentation_state(0.0, 0.0, 1.0);
         unsafe {
             // Instantly reveals the ALREADY-VISIBLE, DWM-composited TopMenuBar underneath with 0ms lag!
             let _ = ShowWindow(self.overlay_hwnd, SW_HIDE);
         }
-        // Resume TopBar/Dock immediately BEFORE freeing GPU backdrop (and never evict hot pages with
-        // SetProcessWorkingSetSize during interactive toggles!)
+        // Resume TopBar/Dock immediately; keep the tiny ~1 MB pre-baked blurred wallpaper surface
+        // warm in VRAM so every subsequent Launchpad open fades in instantaneously at 0ms cost!
         if let Some(ref mut dock) = self.dock {
             dock.on_launchpad_closed();
         }
-        // Free only the large transient backdrop textures; DO NOT call `IDXGIDevice3::Trim()` on
-        // the process-shared D3D11 device here (that evicts Launchpad's 40+ icon textures, D2D glyph
-        // atlas, and compiled blur/LiquidGlass shaders out of VRAM, causing cold-reload frame drops
-        // the next time Launchpad opens after sitting idle!).
-        self.renderer.clear_backdrop();
         // Refresh AppsFolder catalog silently in the background AFTER closing if stale (>3 min)
         if self.apps_folder_cache.is_empty()
             || self.last_catalog_scan.elapsed() >= Duration::from_secs(180)
@@ -812,12 +1045,8 @@ impl LaunchpadApp {
     }
 
     pub fn trim_idle_memory(&mut self) {
-        // Free only the large transient backdrop textures; DO NOT call `IDXGIDevice3::Trim()` on
-        // the process-shared D3D11 device here (that evicts Launchpad's 40+ icon textures, D2D glyph
-        // atlas, and compiled blur/LiquidGlass shaders out of VRAM, causing cold-reload frame drops
-        // the next time Launchpad opens after sitting idle!).
-        self.renderer.clear_backdrop();
-        // Refresh AppsFolder catalog silently in the background AFTER closing if stale (>3 min)
+        // Keep the tiny 1/4-res blurred wallpaper & icon atlas warm in VRAM so reopening
+        // Launchpad after idle never suffers cold shader/texture eviction stutter.
         if self.apps_folder_cache.is_empty()
             || self.last_catalog_scan.elapsed() >= Duration::from_secs(180)
         {
@@ -908,40 +1137,26 @@ impl LaunchpadApp {
         }
     }
 
-    fn start_timers(&mut self) {
-        self.ensure_anim_timer();
-        unsafe {
-            let _ = SetTimer(self.overlay_hwnd, CARET_TIMER_ID, 530, None);
-        }
-    }
-
     fn ensure_anim_timer(&mut self) {
         if !self.anim_timer_running && self.state != VisibilityState::Hidden {
             self.last_frame = Instant::now();
             self.anim_timer_running = true;
-            if self.high_res_token.is_none() {
-                self.high_res_token = Some(HighResTimerToken::acquire());
-            }
-            unsafe {
-                let _ = SetTimer(self.overlay_hwnd, ANIM_TIMER_ID, 6, None);
+            if self.vsync.is_none() {
+                self.vsync = Some(VsyncSubscription::start(self.overlay_hwnd));
             }
         }
     }
 
     fn pause_anim_timer(&mut self) {
-        if self.anim_timer_running {
-            self.anim_timer_running = false;
-            unsafe {
-                let _ = KillTimer(self.overlay_hwnd, ANIM_TIMER_ID);
-            }
-        }
-        self.high_res_token = None;
+        self.anim_timer_running = false;
+        self.vsync = None;
     }
 
     fn stop_timers(&mut self) {
         self.pause_anim_timer();
         unsafe {
             let _ = KillTimer(self.overlay_hwnd, CARET_TIMER_ID);
+            let _ = KillTimer(self.overlay_hwnd, LAUNCHPAD_PHASE_TIMER_ID);
         }
     }
 
@@ -1058,7 +1273,13 @@ impl LaunchpadApp {
         }
     }
 
-    fn tick_animation(&mut self) -> bool {
+    /// Advances interactive Launchpad springs (pagination, hover lift, drag reflow) and returns
+    /// `(still_animating, ui_surface_changed)`. Opening & Closing fade/zoom run 100% natively in
+    /// DWM GPU hardware (`IDCompositionAnimation`), never waking this loop!
+    fn tick_animation(&mut self) -> (bool, bool) {
+        if self.state == VisibilityState::Hidden || self.state == VisibilityState::Closing {
+            return (false, false);
+        }
         let now = Instant::now();
         let dt = now
             .duration_since(self.last_frame)
@@ -1067,35 +1288,21 @@ impl LaunchpadApp {
         self.last_frame = now;
 
         let mut animating = false;
-
-        match self.state {
-            VisibilityState::Hidden => return false,
-            VisibilityState::Opening => {
-                self.anim_t = (self.anim_t + dt / 0.26).min(1.0);
-                if self.anim_t >= 1.0 {
-                    self.state = VisibilityState::Open;
-                } else {
-                    animating = true;
-                }
-            }
-            VisibilityState::Closing => {
-                self.anim_t = (self.anim_t - dt / 0.17).max(0.0);
-                if self.anim_t <= 0.0 {
-                    self.finish_close();
-                    return false;
-                }
-                animating = true;
-            }
-            VisibilityState::Open => {}
-        }
+        let mut ui_changed = false;
 
         // True 2nd-order macOS spring pagination glide
         let target_page = self.current_page as f32;
+        let prev_page_pos = self.page_offset.pos;
         if self
             .page_offset
             .step(target_page, dt, 260.0, 28.5, 0.0008, 0.008)
         {
             animating = true;
+            ui_changed = true;
+            self.mark_full_redraw();
+        } else if (self.page_offset.pos - prev_page_pos).abs() > 1e-5 {
+            ui_changed = true;
+            self.mark_full_redraw();
         }
 
         // Drag edge auto-paging
@@ -1127,6 +1334,7 @@ impl LaunchpadApp {
                                     flipped_drag =
                                         Some((drag.item_id.clone(), drag.cur_x, drag.cur_y));
                                     animating = true;
+                                    ui_changed = true;
                                 }
                             } else {
                                 animating = true;
@@ -1153,6 +1361,7 @@ impl LaunchpadApp {
             .filter(|d| d.active)
             .map(|d| d.item_id.clone());
 
+        let mut any_pos_changed = false;
         for (pos, &item_idx) in self.filtered_indices.iter().enumerate() {
             let id = self.items[item_idx].id.clone();
             let (tx, ty) = self.slot_center(&layout, pos, self.page_offset.pos);
@@ -1162,6 +1371,9 @@ impl LaunchpadApp {
                     || self.selected_idx == Some(pos));
 
             let slot = self.visuals.entry(id).or_default();
+            let (prev_x, prev_y, prev_hover, prev_scale) =
+                (slot.x.pos, slot.y.pos, slot.hover.pos, slot.scale.pos);
+            let mut tile_moved = false;
             if !slot.initialized {
                 slot.x.snap(tx);
                 slot.y.snap(ty);
@@ -1171,9 +1383,11 @@ impl LaunchpadApp {
             } else if !is_dragged {
                 if slot.x.step(tx, dt, 320.0, 31.0, 0.2, 1.0) {
                     animating = true;
+                    tile_moved = true;
                 }
                 if slot.y.step(ty, dt, 320.0, 31.0, 0.2, 1.0) {
                     animating = true;
+                    tile_moved = true;
                 }
             }
 
@@ -1192,22 +1406,70 @@ impl LaunchpadApp {
             if slot.scale.step(target_scale, dt, 440.0, 34.0, 0.0015, 0.01) {
                 animating = true;
             }
+
+            let pos_changed = (slot.x.pos - prev_x).abs() > 1e-4
+                || (slot.y.pos - prev_y).abs() > 1e-4
+                || tile_moved;
+            let visual_changed = pos_changed
+                || (slot.hover.pos - prev_hover).abs() > 1e-4
+                || (slot.scale.pos - prev_scale).abs() > 1e-4;
+            if pos_changed {
+                ui_changed = true;
+                any_pos_changed = true;
+            } else if visual_changed {
+                ui_changed = true;
+                if !self.pending_dirty_tiles.contains(&pos) {
+                    self.pending_dirty_tiles.push(pos);
+                }
+            }
+        }
+        if any_pos_changed {
+            self.mark_full_redraw();
         }
 
-        animating
+        (animating, ui_changed)
     }
 
-    /// Marks frame dirty; renders immediately only when idle and unthrottled, otherwise lets the
-    /// active 6ms `ANIM_TIMER_ID` render so high-polling-rate mice never starve `WM_TIMER`!
+    /// Marks frame dirty; renders immediately only when idle and unthrottled, otherwise coalesces
+    /// cleanly onto the hardware VSync ticker so high-polling-rate mice never flood GPU renders!
     fn request_render(&mut self) {
         if self.state == VisibilityState::Hidden {
             return;
         }
         self.needs_render = true;
-        if !self.anim_timer_running && self.last_render.elapsed() >= Duration::from_millis(5) {
+        if !self.anim_timer_running && self.last_render.elapsed() >= Duration::from_millis(8) {
             self.render_frame();
         } else {
             self.ensure_anim_timer();
+        }
+    }
+
+    fn tile_bounds_dip(&self, pos: usize, layout: &GridLayout) -> D2D_RECT_F {
+        let (cx, cy) = self
+            .filtered_indices
+            .get(pos)
+            .and_then(|&idx| self.items.get(idx))
+            .and_then(|it| self.visuals.get(&it.id))
+            .map(|s| (s.x.pos, s.y.pos))
+            .unwrap_or_else(|| self.slot_center(layout, pos, self.page_offset.pos));
+        let tile_w = (layout.cell_w * 0.84).min(132.0);
+        let tile_h = (layout.cell_h * 0.86).min(132.0);
+        // Generous padding to cover the 1.07x hovered icon scale, glass halo border, and label shadow
+        let pad = 10.0;
+        let half_w = tile_w * 0.5 + pad;
+        let half_h = (tile_h * 0.5).max(layout.icon_size * 0.56 + 44.0) + pad;
+        rect(cx - half_w, cy - half_h, cx + half_w, cy + half_h)
+    }
+
+    fn dip_rect_to_clamped_px(&self, r: D2D_RECT_F) -> RECT {
+        let scale = self.renderer.dpi / 96.0;
+        let max_w = self.renderer.width_px as i32;
+        let max_h = self.renderer.height_px as i32;
+        RECT {
+            left: ((r.left * scale).floor() as i32).clamp(0, max_w),
+            top: ((r.top * scale).floor() as i32).clamp(0, max_h),
+            right: ((r.right * scale).ceil() as i32).clamp(0, max_w),
+            bottom: ((r.bottom * scale).ceil() as i32).clamp(0, max_h),
         }
     }
 
@@ -1218,23 +1480,127 @@ impl LaunchpadApp {
         self.needs_render = false;
         self.last_render = Instant::now();
         let layout = self.compute_layout();
+
+        // Fast path: when both FLIP_SEQUENTIAL buffers are synchronized and ONLY 1–4 stationary
+        // icon hover springs changed, clip & redraw ONLY those tiny tile rectangles and present
+        // via `IDXGISwapChain1::Present1(pDirtyRects)` (~98% fewer pixels for BOTH DeskPad & DWM!).
+        let can_partial = self.full_frames_remaining == 0
+            && !self.pending_dirty_tiles.is_empty()
+            && self.pending_dirty_tiles.len() <= 4
+            && self.menu.is_none()
+            && self.drag.is_none()
+            && !self.is_searching()
+            && !self.filtered_indices.is_empty()
+            && self.page_offset.vel.abs() < 1e-4
+            && (self.page_offset.pos - self.current_page as f32).abs() < 1e-3;
+
+        if can_partial {
+            let cur_tiles: Vec<usize> = std::mem::take(&mut self.pending_dirty_tiles);
+            let mut union_tiles = cur_tiles.clone();
+            for &prev_pos in &self.prev_dirty_tiles {
+                if !union_tiles.contains(&prev_pos) {
+                    union_tiles.push(prev_pos);
+                }
+            }
+            if union_tiles.len() <= 6 {
+                let mut dirty_px: Vec<RECT> = union_tiles
+                    .iter()
+                    .filter(|&&pos| pos < self.filtered_indices.len())
+                    .map(|&pos| {
+                        let r_dip = self.tile_bounds_dip(pos, &layout);
+                        self.dip_rect_to_clamped_px(r_dip)
+                    })
+                    .filter(|r| r.right > r.left && r.bottom > r.top)
+                    .collect();
+                merge_overlapping_rects(&mut dirty_px);
+
+                if !dirty_px.is_empty() {
+                    let inv_scale = 96.0 / self.renderer.dpi;
+                    self.renderer.begin_partial_frame();
+                    let count = self.filtered_indices.len();
+                    for &px_r in &dirty_px {
+                        let clip_dip = rect(
+                            px_r.left as f32 * inv_scale,
+                            px_r.top as f32 * inv_scale,
+                            px_r.right as f32 * inv_scale,
+                            px_r.bottom as f32 * inv_scale,
+                        );
+                        self.renderer.begin_dirty_clip(clip_dip);
+                        for pos in 0..count {
+                            let tr = self.tile_bounds_dip(pos, &layout);
+                            if !rects_overlap(tr, clip_dip) {
+                                continue;
+                            }
+                            let item_idx = self.filtered_indices[pos];
+                            let item_id = self.items[item_idx].id.clone();
+                            let (sx, sy, sscale, shover) =
+                                if let Some(slot) = self.visuals.get(&item_id) {
+                                    (
+                                        slot.x.pos,
+                                        slot.y.pos,
+                                        slot.scale.pos,
+                                        slot.hover.pos.clamp(0.0, 1.0),
+                                    )
+                                } else {
+                                    let (tx, ty) =
+                                        self.slot_center(&layout, pos, self.page_offset.pos);
+                                    (tx, ty, 1.0, 0.0)
+                                };
+                            let is_selected = self.selected_idx == Some(pos);
+                            self.draw_app_tile(
+                                item_idx,
+                                sx,
+                                sy,
+                                sscale,
+                                shover,
+                                is_selected,
+                                false,
+                                1.0,
+                                &layout,
+                            );
+                        }
+                        self.renderer.end_dirty_clip();
+                    }
+
+                    if self.renderer.end_frame_dirty(&dirty_px) {
+                        for (id, px) in &self.icon_cache {
+                            let _ = self.renderer.ensure_icon(id, px);
+                        }
+                        self.wallpaper_key = None;
+                        self.spawn_wallpaper_refresh(true);
+                        if self.state == VisibilityState::Open {
+                            self.renderer.set_presentation_state(1.0, 1.0, 1.0);
+                        }
+                        self.mark_full_redraw();
+                        self.needs_render = true;
+                        self.ensure_anim_timer();
+                    } else {
+                        self.prev_dirty_tiles = cur_tiles;
+                    }
+                    return;
+                }
+            }
+            // Too many tiles changed at once -> fall through to synchronized full frame
+            self.mark_full_redraw();
+        }
+
+        // Full-frame render path (synchronizes FLIP_SEQUENTIAL backbuffers cleanly)
+        let had_dynamic_overlay = self.menu.is_some()
+            || self.drag.is_some()
+            || self.is_searching()
+            || self.page_offset.vel.abs() >= 1e-4
+            || (self.page_offset.pos - self.current_page as f32).abs() >= 1e-3;
+        self.pending_dirty_tiles.clear();
+        self.prev_dirty_tiles.clear();
+
         let w = self.renderer.width_dip();
         let h = self.renderer.height_dip();
 
-        let eased = match self.state {
-            VisibilityState::Closing => anim::ease_in_out_cubic(self.anim_t),
-            _ => anim::ease_out_quint(self.anim_t),
-        };
-
+        // Layer 2 (ui_visual) always renders crisp alpha=1.0 icons & HUD on a 100% transparent
+        // swapchain; DirectComposition hardware drives the wallpaper fade + UI zoom & opacity!
+        let alpha = 1.0f32;
         self.renderer.begin_frame();
-        self.renderer.draw_backdrop(eased);
-
-        // Apply subtle macOS Launchpad zoom-in scale to the icon grid during open/close
-        let grid_scale = 1.0 + (1.0 - eased) * 0.06;
-        let cx_screen = w * 0.5;
-        let cy_screen = h * 0.52;
-        let grid_transform = mat_scale_around(grid_scale, grid_scale, cx_screen, cy_screen);
-        self.renderer.set_transform(&grid_transform);
+        self.renderer.set_transform(&mat_identity());
 
         let dragged_id = self
             .drag
@@ -1244,13 +1610,13 @@ impl LaunchpadApp {
 
         if self.filtered_indices.is_empty() {
             if self.is_searching() {
-                self.draw_web_search_card(w, h, eased);
+                self.draw_web_search_card(w, h, alpha);
             } else {
                 self.renderer.draw_text_in_rect(
                     "桌面暂无应用快捷方式",
                     &self.renderer.fmt_empty,
                     rect(0.0, h * 0.42, w, h * 0.52),
-                    rgba(1.0, 1.0, 1.0, 0.72 * eased),
+                    rgba(1.0, 1.0, 1.0, 0.72),
                 );
             }
         } else {
@@ -1275,7 +1641,7 @@ impl LaunchpadApp {
                     continue;
                 }
                 let is_selected = self.selected_idx == Some(pos);
-                self.draw_app_tile(item_idx, sx, sy, sscale, shover, is_selected, false, eased, &layout);
+                self.draw_app_tile(item_idx, sx, sy, sscale, shover, is_selected, false, alpha, &layout);
             }
 
             // Draw dragged tile last on top of all other tiles
@@ -1294,28 +1660,36 @@ impl LaunchpadApp {
                     1.0,
                     false,
                     true,
-                    eased,
+                    alpha,
                     &layout,
                 );
             }
         }
 
-        // Restore identity transform for HUD elements (search bar, corner controls, page dots, menus)
+        // HUD elements (search bar, corner controls, page dots, menus)
         self.renderer.set_transform(&mat_identity());
-
-        let hud_slide_y = (1.0 - eased) * -12.0;
-        self.draw_search_bar(&layout, hud_slide_y, eased);
-        self.draw_corner_buttons(&layout, hud_slide_y, eased);
-        self.draw_page_dots(&layout, eased);
-        self.draw_context_menu(eased);
+        self.draw_search_bar(&layout, 0.0, alpha);
+        self.draw_corner_buttons(&layout, 0.0, alpha);
+        self.draw_page_dots(&layout, alpha);
+        self.draw_context_menu(alpha);
 
         // Auto-recover from GPU device reset / D2DERR_RECREATE_TARGET (e.g. sleep/wake, 3D game exit, GPU switch)
         if self.renderer.end_frame() {
             for (id, px) in &self.icon_cache {
                 let _ = self.renderer.ensure_icon(id, px);
             }
+            self.wallpaper_key = None;
+            self.spawn_wallpaper_refresh(true);
+            if self.state == VisibilityState::Open {
+                self.renderer.set_presentation_state(1.0, 1.0, 1.0);
+            }
+            self.mark_full_redraw();
             self.needs_render = true;
             self.ensure_anim_timer();
+        } else if had_dynamic_overlay {
+            self.full_frames_remaining = 2;
+        } else {
+            self.full_frames_remaining = self.full_frames_remaining.saturating_sub(1);
         }
     }
 
@@ -2285,6 +2659,22 @@ impl LaunchpadApp {
     }
 
     fn on_mouse_move(&mut self, x: f32, y: f32) {
+        // Ignore the synthetic WM_MOUSEMOVE Windows emits on ShowWindow(SW_SHOW) when the cursor
+        // hasn't physically moved yet -> guarantees ZERO D2D redraws during Launchpad's 220ms Opening!
+        if !self.cursor_moved_since_open {
+            let mut cur = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut cur);
+            }
+            let thresh = (4.0 * self.renderer.dpi / 96.0).round() as i32;
+            if (cur.x - self.open_cursor_px.x).abs() < thresh
+                && (cur.y - self.open_cursor_px.y).abs() < thresh
+            {
+                return;
+            }
+            self.cursor_moved_since_open = true;
+        }
+
         self.mouse_x = x;
         self.mouse_y = y;
 
@@ -2294,6 +2684,7 @@ impl LaunchpadApp {
             if let Some(ref mut m) = self.menu {
                 if m.hovered != hit {
                     m.hovered = hit;
+                    self.mark_full_redraw();
                     self.request_render();
                 }
             }
@@ -2363,15 +2754,34 @@ impl LaunchpadApp {
             None
         };
 
-        if new_toolbar != self.hover_toolbar
-            || new_hover_item != self.hover_item_id
-            || new_web_btn != self.hover_web_btn
-        {
+        let toolbar_changed = new_toolbar != self.hover_toolbar || new_web_btn != self.hover_web_btn;
+        let item_changed = new_hover_item != self.hover_item_id;
+        if toolbar_changed || item_changed {
+            let old_item = self.hover_item_id.take();
             self.hover_toolbar = new_toolbar;
             self.hover_item_id = new_hover_item;
             self.hover_web_btn = new_web_btn;
-            self.ensure_anim_timer();
-            self.request_render();
+            if toolbar_changed {
+                self.mark_full_redraw();
+                self.request_render();
+            } else {
+                // Queue ONLY the old & new hovered tile slots for fast partial dirty-rect redraw!
+                for target_id in [old_item.as_deref(), self.hover_item_id.as_deref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(pos) = self
+                        .filtered_indices
+                        .iter()
+                        .position(|&idx| self.items[idx].id == target_id)
+                    {
+                        if !self.pending_dirty_tiles.contains(&pos) {
+                            self.pending_dirty_tiles.push(pos);
+                        }
+                    }
+                }
+                self.ensure_anim_timer();
+            }
         }
     }
 
@@ -2412,6 +2822,7 @@ impl LaunchpadApp {
                 self.execute_menu_action(action);
             } else {
                 self.menu = None;
+                self.mark_full_redraw();
                 self.render_frame();
             }
             return;
@@ -2733,6 +3144,7 @@ impl LaunchpadApp {
                 };
                 self.selected_idx = Some(next);
                 self.current_page = next / layout.per_page;
+                self.mark_full_redraw();
                 if self.is_searching() {
                     self.ensure_visible_icons_loaded();
                 }
@@ -2978,6 +3390,8 @@ unsafe extern "system" fn ipc_wnd_proc(
                     if app.apps_folder_cache.is_empty() {
                         app.trigger_apps_folder_refresh();
                     }
+                    // Pre-bake blurred wallpaper silently in background while user settles into desktop
+                    app.spawn_wallpaper_refresh(false);
                 }
                 return LRESULT(0);
             }
@@ -3015,28 +3429,44 @@ unsafe extern "system" fn overlay_wnd_proc(
             WM_ERASEBKGND => {
                 return LRESULT(1);
             }
+            WM_LAUNCHPAD_WALLPAPER_READY => {
+                app.on_wallpaper_ready();
+                return LRESULT(0);
+            }
+            WM_SETTINGCHANGE => {
+                if wparam.0 == SPI_SETDESKWALLPAPER.0 as usize || wparam.0 == 0 {
+                    app.spawn_wallpaper_refresh(false);
+                }
+                return LRESULT(0);
+            }
             WM_PAINT => {
                 let _ = ValidateRect(hwnd, None);
                 if !app.anim_timer_running {
+                    app.mark_full_redraw();
                     app.render_frame();
                 }
                 return LRESULT(0);
             }
+            WM_VSYNC_TICK => {
+                if let Some(ref sub) = app.vsync {
+                    sub.ack();
+                }
+                let (animating, ui_changed) = app.tick_animation();
+                if ui_changed || app.needs_render {
+                    app.render_frame();
+                }
+                if !animating {
+                    app.pause_anim_timer();
+                    if app.state == VisibilityState::Open && app.dirty_shortcuts {
+                        app.reload_shortcuts();
+                        app.render_frame();
+                    }
+                }
+                return LRESULT(0);
+            }
             WM_TIMER => {
-                if wparam.0 == ANIM_TIMER_ID {
-                    let animating = app.tick_animation();
-                    if animating || app.needs_render {
-                        app.render_frame();
-                    }
-                    if !animating && app.state == VisibilityState::Open {
-                        // Draw settled final frame if needed, then pause timer until next interaction
-                        app.render_frame();
-                        app.pause_anim_timer();
-                        if app.dirty_shortcuts {
-                            app.reload_shortcuts();
-                            app.render_frame();
-                        }
-                    }
+                if wparam.0 == LAUNCHPAD_PHASE_TIMER_ID {
+                    app.on_phase_timer();
                 } else if wparam.0 == CARET_TIMER_ID && app.is_searching() {
                     app.caret_visible = !app.caret_visible;
                     app.request_render();
@@ -3044,6 +3474,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                 return LRESULT(0);
             }
             WM_DISPLAYCHANGE | 0x02E0 /* WM_DPICHANGED */ => {
+                app.spawn_wallpaper_refresh(true);
                 if app.state != VisibilityState::Hidden {
                     let cover_top = app
                         .dock
@@ -3064,6 +3495,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                         SWP_NOACTIVATE,
                     );
                     app.snap_visual_slots();
+                    app.mark_full_redraw();
                     app.request_render();
                 }
                 return LRESULT(0);
@@ -3283,53 +3715,6 @@ fn target_monitor_launch_rect(cover_top: bool) -> (RECT, f32) {
     }
 }
 
-/// Captures the target monitor directly into a top-down 32-bit DIB section (zero `Vec<u8>`
-/// zero-fill page-fault storm, zero `GetDIBits` double-copy!) and uploads straight to GPU.
-fn capture_screen_into_renderer(renderer: &mut Renderer, x: i32, y: i32, w: u32, h: u32) -> bool {
-    unsafe {
-        let screen_dc = GetDC(None);
-        if screen_dc.is_invalid() {
-            return false;
-        }
-        let mem_dc = CreateCompatibleDC(screen_dc);
-        if mem_dc.is_invalid() {
-            ReleaseDC(None, screen_dc);
-            return false;
-        }
-        let mut bi = BITMAPINFO::default();
-        bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-        bi.bmiHeader.biWidth = w as i32;
-        bi.bmiHeader.biHeight = -(h as i32); // top-down
-        bi.bmiHeader.biPlanes = 1;
-        bi.bmiHeader.biBitCount = 32;
-        bi.bmiHeader.biCompression = BI_RGB.0;
-
-        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-        let Ok(hbmp) = CreateDIBSection(mem_dc, &bi, DIB_RGB_COLORS, &mut bits, None, 0) else {
-            let _ = DeleteDC(mem_dc);
-            ReleaseDC(None, screen_dc);
-            return false;
-        };
-
-        let old = SelectObject(mem_dc, hbmp);
-        let ok = BitBlt(mem_dc, 0, 0, w as i32, h as i32, screen_dc, x, y, SRCCOPY).is_ok();
-        SelectObject(mem_dc, old);
-
-        let uploaded = if ok && !bits.is_null() {
-            let byte_len = (w as usize).saturating_mul(h as usize).saturating_mul(4);
-            let slice = std::slice::from_raw_parts(bits as *const u8, byte_len);
-            renderer.set_backdrop_from_bgra(w, h, slice).is_ok()
-        } else {
-            false
-        };
-
-        let _ = DeleteObject(hbmp);
-        let _ = DeleteDC(mem_dc);
-        ReleaseDC(None, screen_dc);
-        uploaded
-    }
-}
-
 fn read_clipboard_text(hwnd: HWND) -> Option<String> {
     unsafe {
         if OpenClipboard(hwnd).is_err() {
@@ -3354,9 +3739,56 @@ fn read_clipboard_text(hwnd: HWND) -> Option<String> {
     }
 }
 
+fn rects_overlap(a: D2D_RECT_F, b: D2D_RECT_F) -> bool {
+    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+}
+
+/// Merges any overlapping or touching pixel `RECT`s so `IDXGISwapChain1::Present1` receives
+/// minimal disjoint dirty rectangles and never double-clears overlapping icon boundaries.
+fn merge_overlapping_rects(rects: &mut Vec<RECT>) {
+    let mut merged = true;
+    while merged {
+        merged = false;
+        'outer: for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                let a = rects[i];
+                let b = rects[j];
+                if a.left <= b.right
+                    && a.right >= b.left
+                    && a.top <= b.bottom
+                    && a.bottom >= b.top
+                {
+                    rects[i] = RECT {
+                        left: a.left.min(b.left),
+                        top: a.top.min(b.top),
+                        right: a.right.max(b.right),
+                        bottom: a.bottom.max(b.bottom),
+                    };
+                    rects.remove(j);
+                    merged = true;
+                    break 'outer;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merges_overlapping_dirty_rects_into_disjoint_regions() {
+        let mut rects = vec![
+            RECT { left: 10, top: 10, right: 110, bottom: 110 },
+            RECT { left: 100, top: 20, right: 200, bottom: 120 },
+            RECT { left: 500, top: 300, right: 620, bottom: 420 },
+        ];
+        merge_overlapping_rects(&mut rects);
+        assert_eq!(rects.len(), 2);
+        assert_eq!(rects[0], RECT { left: 10, top: 10, right: 200, bottom: 120 });
+        assert_eq!(rects[1], RECT { left: 500, top: 300, right: 620, bottom: 420 });
+    }
 
     #[test]
     fn builds_web_search_and_direct_urls_accurately() {

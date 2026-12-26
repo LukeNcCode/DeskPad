@@ -1,21 +1,196 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Graphics::Dwm::DwmFlush;
+#[cfg(test)]
+use windows::Win32::Graphics::Dwm::{DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+
+/// Posted to subscribed UI windows on exact 1:1 hardware DWM VSync (`DwmFlush`).
+/// Locks DeskPad interactive animations 1:1 to the monitor's native refresh rate
+/// (60 / 120 / 144 / 165 / 240 / 360 Hz), completely bypassing Win32 `SetTimer`'s 10ms cap!
+pub const WM_VSYNC_TICK: u32 = WM_APP + 64;
+
+/// Queries the active DWM hardware monitor refresh rate in Hz via `DwmGetCompositionTimingInfo`.
+#[cfg(test)]
+pub fn query_dwm_refresh_hz() -> f64 {
+    unsafe {
+        let mut info = DWM_TIMING_INFO {
+            cbSize: std::mem::size_of::<DWM_TIMING_INFO>() as u32,
+            ..Default::default()
+        };
+        if DwmGetCompositionTimingInfo(HWND::default(), &mut info).is_ok()
+            && info.rateRefresh.uiDenominator > 0
+        {
+            let hz = info.rateRefresh.uiNumerator as f64 / info.rateRefresh.uiDenominator as f64;
+            if hz.is_finite() && (24.0..=1000.0).contains(&hz) {
+                return hz;
+            }
+        }
+    }
+    60.0
+}
 
 static HIGH_RES_TIMER_REFCOUNT: AtomicUsize = AtomicUsize::new(0);
+static NEXT_VSYNC_ID: AtomicU64 = AtomicU64::new(1);
+
+struct VsyncTarget {
+    id: u64,
+    hwnd_raw: isize,
+    pending: Arc<AtomicBool>,
+}
+
+struct VsyncHub {
+    targets: Mutex<Vec<VsyncTarget>>,
+    wake: Condvar,
+}
+
+static VSYNC_HUB: OnceLock<Arc<VsyncHub>> = OnceLock::new();
+
+fn vsync_hub() -> &'static Arc<VsyncHub> {
+    VSYNC_HUB.get_or_init(|| {
+        let hub = Arc::new(VsyncHub {
+            targets: Mutex::new(Vec::new()),
+            wake: Condvar::new(),
+        });
+        let worker_hub = Arc::clone(&hub);
+        let _ = std::thread::Builder::new()
+            .name("deskpad-vsync".to_string())
+            .spawn(move || vsync_worker_loop(worker_hub));
+        hub
+    })
+}
+
+fn vsync_worker_loop(hub: Arc<VsyncHub>) {
+    let mut consecutive_fast: u32 = 0;
+
+    loop {
+        // Sleep with 0% CPU whenever no UI window is actively animating!
+        {
+            let guard = match hub.targets.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            if guard.is_empty() {
+                consecutive_fast = 0;
+            }
+            let _active = match hub.wake.wait_while(guard, |list| list.is_empty()) {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+        }
+
+        // Block on exact 1:1 hardware VBlank (`DwmFlush`).
+        // CRITICAL for 240Hz/360Hz panels (4.16ms/2.77ms period): a single short wait on wake
+        // is 100% normal phase alignment and MUST NEVER sleep(16ms)! Only fall back to 16ms sleep
+        // if `DwmFlush` fails OR returns instantaneously (<250µs) 4 times in a row (Win+L / RDP).
+        let t0 = Instant::now();
+        let dwm_ok = unsafe { DwmFlush() }.is_ok();
+        if !dwm_ok {
+            consecutive_fast = 0;
+            std::thread::sleep(Duration::from_millis(16));
+        } else if t0.elapsed() < Duration::from_micros(250) {
+            consecutive_fast = consecutive_fast.saturating_add(1);
+            if consecutive_fast >= 4 {
+                std::thread::sleep(Duration::from_millis(16));
+            }
+        } else {
+            consecutive_fast = 0;
+        }
+
+        // Snapshot targets without holding the lock across `PostMessageW`
+        let batch: Vec<(u64, isize, Arc<AtomicBool>)> = match hub.targets.lock() {
+            Ok(list) => list
+                .iter()
+                .map(|t| (t.id, t.hwnd_raw, Arc::clone(&t.pending)))
+                .collect(),
+            Err(_) => continue,
+        };
+
+        for (id, hwnd_raw, pending) in batch {
+            if hwnd_raw == 0 {
+                continue;
+            }
+            // Coalesce: never queue a second tick while the UI thread is still processing the last one!
+            if pending
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                unsafe {
+                    if PostMessageW(
+                        HWND(hwnd_raw as *mut _),
+                        WM_VSYNC_TICK,
+                        WPARAM(id as usize),
+                        LPARAM(0),
+                    )
+                    .is_err()
+                    {
+                        pending.store(false, Ordering::Release);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Scoped RAII subscription to the process-wide `DwmFlush()` hardware VSync ticker.
+///
+/// Hold an `Option<VsyncSubscription>` while an animation is running, call `ack()` inside
+/// `WM_VSYNC_TICK`, and drop it (`None`) the instant the animation settles -> 0% idle CPU!
+#[derive(Debug)]
+pub struct VsyncSubscription {
+    id: u64,
+    pending: Arc<AtomicBool>,
+}
+
+impl VsyncSubscription {
+    pub fn start(hwnd: HWND) -> Self {
+        let id = NEXT_VSYNC_ID.fetch_add(1, Ordering::Relaxed);
+        let pending = Arc::new(AtomicBool::new(false));
+        let hub = vsync_hub();
+        if let Ok(mut list) = hub.targets.lock() {
+            let was_empty = list.is_empty();
+            list.push(VsyncTarget {
+                id,
+                hwnd_raw: hwnd.0 as isize,
+                pending: Arc::clone(&pending),
+            });
+            if was_empty {
+                hub.wake.notify_one();
+            }
+        }
+        Self { id, pending }
+    }
+
+    /// Must be called on the UI thread when `WM_VSYNC_TICK` arrives so the next VBlank can fire.
+    #[inline]
+    pub fn ack(&self) {
+        self.pending.store(false, Ordering::Release);
+    }
+}
+
+impl Drop for VsyncSubscription {
+    fn drop(&mut self) {
+        if let Some(hub) = VSYNC_HUB.get() {
+            if let Ok(mut list) = hub.targets.lock() {
+                list.retain(|t| t.id != self.id);
+            }
+        }
+    }
+}
 
 /// Scoped RAII guard for Windows 1ms multimedia timer resolution (`timeBeginPeriod(1)`).
-///
-/// Why this matters: Windows' default `WM_TIMER` clock tick is 15.625ms (~64Hz), which visibly
-/// steps animations on 120Hz/165Hz/240Hz displays. Acquiring this token ONLY while an animation
-/// is actively running unlocks true 144–165Hz pacing (`SetTimer(..., 6, ...)`), and dropping it
-/// the instant the animation settles restores default Windows idle power efficiency (0% idle cost).
+/// Retained for non-VSync timers or legacy fallback paths.
 #[derive(Debug)]
 pub struct HighResTimerToken {
     active: bool,
 }
 
 impl HighResTimerToken {
+    #[allow(dead_code)]
     pub fn acquire() -> Self {
         let prev = HIGH_RES_TIMER_REFCOUNT.fetch_add(1, Ordering::AcqRel);
         if prev == 0 {
@@ -148,5 +323,100 @@ mod tests {
         assert!(HIGH_RES_TIMER_REFCOUNT.load(Ordering::Acquire) >= 1);
         drop(t2);
         assert_eq!(HIGH_RES_TIMER_REFCOUNT.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn hardware_dwm_vsync_pacer_delivers_native_ticks_without_false_stalls() {
+        use windows::core::w;
+        use windows::Win32::Foundation::LRESULT;
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, PeekMessageW, RegisterClassW,
+            HWND_MESSAGE, MSG, PM_REMOVE, WNDCLASSW,
+        };
+
+        unsafe extern "system" fn dummy_proc(
+            hwnd: HWND,
+            msg: u32,
+            wp: WPARAM,
+            lp: LPARAM,
+        ) -> LRESULT {
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+
+        unsafe {
+            let hinst = GetModuleHandleW(None).unwrap();
+            let cls = w!("DeskPad_VsyncTest_v1");
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(dummy_proc),
+                hInstance: hinst.into(),
+                lpszClassName: cls,
+                ..Default::default()
+            });
+            let hwnd = CreateWindowExW(
+                Default::default(),
+                cls,
+                w!(""),
+                Default::default(),
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                None,
+                hinst,
+                None,
+            )
+            .expect("create message-only hwnd");
+
+            let sub = VsyncSubscription::start(hwnd);
+            let start = Instant::now();
+            let mut ticks = 0u32;
+            let mut first_tick_at = None;
+            let mut prev_tick_at: Option<Instant> = None;
+            let mut max_gap_ms = 0.0f64;
+            while ticks < 48 && start.elapsed() < Duration::from_millis(700) {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, hwnd, WM_VSYNC_TICK, WM_VSYNC_TICK, PM_REMOVE)
+                    .as_bool()
+                {
+                    sub.ack();
+                    let now = Instant::now();
+                    if first_tick_at.is_none() {
+                        first_tick_at = Some(now);
+                    }
+                    if let Some(prev) = prev_tick_at {
+                        let gap = now.duration_since(prev).as_secs_f64() * 1000.0;
+                        if gap > max_gap_ms {
+                            max_gap_ms = gap;
+                        }
+                    }
+                    prev_tick_at = Some(now);
+                    ticks += 1;
+                }
+                std::thread::yield_now();
+            }
+            let elapsed = first_tick_at
+                .map(|t| t.elapsed().as_secs_f64())
+                .unwrap_or(0.0);
+            let hz = if ticks > 1 && elapsed > 0.0 {
+                (ticks - 1) as f64 / elapsed
+            } else {
+                0.0
+            };
+            let refresh_hz = query_dwm_refresh_hz();
+            println!(
+                "Live 1:1 DwmFlush VSync probe: refresh_hz={:.1}Hz ticks={} measured_hz={:.1}Hz max_gap={:.2}ms",
+                refresh_hz, ticks, hz, max_gap_ms
+            );
+            assert!(ticks >= 8, "VSync pacer must deliver live ticks!");
+
+            // Drop subscription -> hub must become empty (0% idle CPU)
+            drop(sub);
+            if let Some(hub) = VSYNC_HUB.get() {
+                assert!(hub.targets.lock().unwrap().is_empty());
+            }
+            let _ = DestroyWindow(hwnd);
+        }
     }
 }

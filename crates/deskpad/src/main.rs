@@ -18,7 +18,9 @@ mod ipc;
 mod launchpad;
 mod layout_store;
 mod liquid_glass;
+mod lyrics;
 mod media_control;
+mod perf_monitor;
 mod renderer;
 mod search;
 mod shortcuts;
@@ -31,6 +33,7 @@ mod theme;
 mod top_bar;
 mod tray_proxy;
 mod updater;
+mod wallpaper;
 mod window_tracker;
 
 use std::path::PathBuf;
@@ -313,6 +316,7 @@ mod tests {
             win_key_launchpad: false,
             top_bar_enabled: true,
             top_bar_auto_hide_in_fullscreen: true,
+            top_bar_show_perf_monitor: true,
             theme_mode: dock_config::ThemeMode::Auto,
             dock_icon_size_dip: 36.0,
             battery_saver_dock_fps: true,

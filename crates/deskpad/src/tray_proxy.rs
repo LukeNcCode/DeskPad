@@ -79,7 +79,6 @@ pub struct TrayAlertEvent {
     pub id: TrayIconId,
     pub pin_key: String,
     pub exe_path: Option<PathBuf>,
-    pub pixels: Option<IconPixels>,
 }
 
 #[derive(Debug, Clone)]
@@ -910,7 +909,6 @@ impl TrayProxy {
                         entry.id,
                         entry.pin_key.clone(),
                         entry.exe_path.clone(),
-                        entry.last_valid_pixels.clone().or_else(|| entry.pixels.clone()),
                         entry.hidden,
                     );
 
@@ -940,12 +938,11 @@ impl TrayProxy {
                         }
                     }
 
-                    if alert_triggered_here && !alert_snapshot.4 {
+                    if alert_triggered_here && !alert_snapshot.3 {
                         st.pending_alerts.push(TrayAlertEvent {
                             id: alert_snapshot.0,
                             pin_key: alert_snapshot.1,
                             exe_path: alert_snapshot.2,
-                            pixels: alert_snapshot.3,
                         });
                         fired_alert = true;
                     }

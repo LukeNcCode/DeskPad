@@ -23,13 +23,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_POPUP,
 };
 
-use crate::anim::{self, HighResTimerToken};
+use crate::anim::{self, VsyncSubscription, WM_VSYNC_TICK};
 use crate::liquid_glass::{LiquidGlassRenderer, SharedGpuContext};
 use crate::renderer::{point_in_rect, rect, rgba};
 use crate::theme::PanelPalette;
 
 const MENU_CLASS: PCWSTR = w!("DeskPad_Acrylic_ContextMenu_v4");
-const MENU_ANIM_TIMER: usize = 401;
 const MENU_OUTSIDE_TIMER: usize = 402;
 
 /// Posted to `owner_hwnd` (`dock_hwnd`) when a menu item is clicked (`wparam = cmd_id`).
@@ -133,7 +132,7 @@ pub struct AcrylicContextMenu {
     anim_t: f32,
     last_frame: Instant,
     opened_at: Instant,
-    high_res_token: Option<HighResTimerToken>,
+    vsync: Option<VsyncSubscription>,
 
     panel_w_dip: f32,
     panel_h_dip: f32,
@@ -197,7 +196,7 @@ impl AcrylicContextMenu {
                 anim_t: 0.0,
                 last_frame: Instant::now(),
                 opened_at: Instant::now(),
-                high_res_token: None,
+                vsync: None,
                 panel_w_dip: 232.0,
                 panel_h_dip: 160.0,
                 items: Vec::new(),
@@ -339,8 +338,8 @@ impl AcrylicContextMenu {
             (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0
                 || (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0
         };
-        if self.high_res_token.is_none() {
-            self.high_res_token = Some(HighResTimerToken::acquire());
+        if self.vsync.is_none() {
+            self.vsync = Some(VsyncSubscription::start(self.hwnd));
         }
 
         self.render_frame();
@@ -355,7 +354,6 @@ impl AcrylicContextMenu {
                 h_px,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
-            let _ = SetTimer(self.hwnd, MENU_ANIM_TIMER, 6, None);
             let _ = SetTimer(self.hwnd, MENU_OUTSIDE_TIMER, 20, None);
         }
     }
@@ -367,9 +365,8 @@ impl AcrylicContextMenu {
         self.open = false;
         self.hovered = None;
         self.pressed = None;
-        self.high_res_token = None;
+        self.vsync = None;
         unsafe {
-            let _ = KillTimer(self.hwnd, MENU_ANIM_TIMER);
             let _ = KillTimer(self.hwnd, MENU_OUTSIDE_TIMER);
             let _ = ShowWindow(self.hwnd, SW_HIDE);
             let _ = PostMessageW(self.owner_hwnd, WM_CONTEXT_MENU_CLOSED, WPARAM(0), LPARAM(0));
@@ -405,10 +402,7 @@ impl AcrylicContextMenu {
         self.anim_t = (self.anim_t + dt / 0.145).min(1.0);
         self.render_frame();
         if self.anim_t >= 1.0 {
-            self.high_res_token = None;
-            unsafe {
-                let _ = KillTimer(self.hwnd, MENU_ANIM_TIMER);
-            }
+            self.vsync = None;
         }
     }
 
@@ -604,9 +598,8 @@ impl AcrylicContextMenu {
 
 impl Drop for AcrylicContextMenu {
     fn drop(&mut self) {
-        self.high_res_token = None;
+        self.vsync = None;
         unsafe {
-            let _ = KillTimer(self.hwnd, MENU_ANIM_TIMER);
             let _ = KillTimer(self.hwnd, MENU_OUTSIDE_TIMER);
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
             if !self.hwnd.is_invalid() {
@@ -631,10 +624,15 @@ unsafe extern "system" fn menu_wnd_proc(
                 menu.render_frame();
                 return LRESULT(0);
             }
+            WM_VSYNC_TICK => {
+                if let Some(ref sub) = menu.vsync {
+                    sub.ack();
+                }
+                menu.tick_anim();
+                return LRESULT(0);
+            }
             WM_TIMER => {
-                if wparam.0 == MENU_ANIM_TIMER {
-                    menu.tick_anim();
-                } else if wparam.0 == MENU_OUTSIDE_TIMER {
+                if wparam.0 == MENU_OUTSIDE_TIMER {
                     menu.tick_outside_watch();
                 }
                 return LRESULT(0);

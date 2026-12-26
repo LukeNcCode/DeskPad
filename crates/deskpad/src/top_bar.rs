@@ -30,11 +30,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::anim::{HighResTimerToken, Spring1D};
+use crate::anim::{Spring1D, VsyncSubscription, WM_VSYNC_TICK};
 use crate::connectivity::ConnectivitySummary;
-use crate::icon_loader::IconPixels;
 use crate::liquid_glass::{LiquidGlassRenderer, SharedGpuContext};
 use crate::media_control::MediaSnapshot;
+use crate::perf_monitor::PerfSnapshot;
 use crate::renderer::{point_in_rect, rect, rgba};
 use crate::status_flyout::FlyoutKind;
 use crate::system_status::SystemStatus;
@@ -71,28 +71,8 @@ extern "system" {
 }
 
 #[derive(Debug, Clone)]
-pub struct TopBarAlertIcon {
-    pub app_key: String,
-    pub pixels: IconPixels,
-    pub icon_version: u64,
-}
-
-impl TopBarAlertIcon {
-    fn bitmap_key(&self) -> String {
-        format!("alert:{}", self.app_key)
-    }
-}
-
-#[derive(Debug, Clone)]
 pub enum TopBarAction {
     OpenWindowsSettings,
-    ClickAlert {
-        app_key: String,
-        anchor: RECT,
-    },
-    DismissAlert {
-        app_key: String,
-    },
     OpenFlyout {
         kind: FlyoutKind,
         anchor_screen_cx: i32,
@@ -117,6 +97,7 @@ pub enum TopBarAction {
     ToggleKeepAwake,
     ToggleDoNotDisturb,
     ShowDesktop,
+    OpenTaskManager,
     OpenContextMenu {
         active_app_label: String,
         active_exe_lower: Option<String>,
@@ -128,8 +109,8 @@ pub enum TopBarAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TopHit {
     Logo,
+    PerfMonitor,
     Media,
-    Alert(usize),
     TrayToggle,
     PinnedTray(usize),
     KeepAwake,
@@ -147,9 +128,8 @@ enum TopHit {
 struct TopBarLayout {
     logo: D2D_RECT_F,
     app_name: D2D_RECT_F,
+    perf_btn: Option<D2D_RECT_F>,
     media_pill: Option<D2D_RECT_F>,
-    alert_pill: Option<D2D_RECT_F>,
-    alert_btns: Vec<D2D_RECT_F>,
     tray_btn: D2D_RECT_F,
     pinned_trays: Vec<D2D_RECT_F>,
     awake_btn: Option<D2D_RECT_F>,
@@ -167,8 +147,8 @@ impl TopBarLayout {
     fn rect_for(&self, hit: TopHit) -> Option<D2D_RECT_F> {
         match hit {
             TopHit::Logo => Some(self.logo),
+            TopHit::PerfMonitor => self.perf_btn,
             TopHit::Media => self.media_pill,
-            TopHit::Alert(i) => self.alert_btns.get(i).copied(),
             TopHit::TrayToggle => Some(self.tray_btn),
             TopHit::PinnedTray(i) => self.pinned_trays.get(i).copied(),
             TopHit::KeepAwake => self.awake_btn,
@@ -202,6 +182,7 @@ pub struct TopMenuBar {
 
     enabled: bool,
     auto_hide_in_fullscreen: bool,
+    show_perf_monitor: bool,
     register_appbar: bool,
     appbar_registered: bool,
     visible: bool,
@@ -225,14 +206,13 @@ pub struct TopMenuBar {
     keep_awake: bool,
     do_not_disturb: bool,
     media: MediaSnapshot,
+    perf: PerfSnapshot,
     light_theme: bool,
     light_t: Spring1D,
     tray_count: usize,
+    tray_has_hidden_alert: bool,
     pinned_tray_icons: Vec<TrayIconItem>,
     tray_icon_versions: HashMap<String, u64>,
-    alert_icons: Vec<TopBarAlertIcon>,
-    alert_icon_versions: HashMap<String, u64>,
-    alert_alpha: Spring1D,
 
     hover: Option<TopHit>,
     hover_alpha: Spring1D,
@@ -240,7 +220,7 @@ pub struct TopMenuBar {
     hover_right: Spring1D,
     hover_pill_ready: bool,
     anim_running: bool,
-    high_res_token: Option<HighResTimerToken>,
+    vsync: Option<VsyncSubscription>,
     last_anim_frame: Instant,
     tracking_leave: bool,
     last_tray_click: Option<(TrayIconId, Instant)>,
@@ -256,6 +236,7 @@ impl TopMenuBar {
         dpi: f32,
         enabled: bool,
         auto_hide_in_fullscreen: bool,
+        show_perf_monitor: bool,
         register_appbar: bool,
     ) -> windows::core::Result<Box<Self>> {
         unsafe {
@@ -307,6 +288,7 @@ impl TopMenuBar {
                 bar_height_px: bar_h_px,
                 enabled,
                 auto_hide_in_fullscreen,
+                show_perf_monitor,
                 register_appbar,
                 appbar_registered: false,
                 visible: false,
@@ -329,21 +311,20 @@ impl TopMenuBar {
                 keep_awake: false,
                 do_not_disturb: false,
                 media: MediaSnapshot::default(),
+                perf: PerfSnapshot::default(),
                 light_theme: false,
                 light_t: Spring1D::new(0.0),
                 tray_count: 0,
+                tray_has_hidden_alert: false,
                 pinned_tray_icons: Vec::new(),
                 tray_icon_versions: HashMap::new(),
-                alert_icons: Vec::new(),
-                alert_icon_versions: HashMap::new(),
-                alert_alpha: Spring1D::new(0.0),
                 hover: None,
                 hover_alpha: Spring1D::new(0.0),
                 hover_left: Spring1D::new(0.0),
                 hover_right: Spring1D::new(0.0),
                 hover_pill_ready: false,
                 anim_running: false,
-                high_res_token: None,
+                vsync: None,
                 last_anim_frame: Instant::now(),
                 tracking_leave: false,
                 last_tray_click: None,
@@ -400,7 +381,8 @@ impl TopMenuBar {
         let changed = snap.active != self.media.active
             || snap.playing != self.media.playing
             || snap.title != self.media.title
-            || snap.artist != self.media.artist;
+            || snap.artist != self.media.artist
+            || snap.current_lyric != self.media.current_lyric;
         self.media = snap;
         if changed {
             if self.visible && !self.suppressed_for_launchpad {
@@ -409,6 +391,37 @@ impl TopMenuBar {
                 self.dirty_while_suppressed = true;
             }
         }
+    }
+
+    pub fn set_show_perf_monitor(&mut self, show: bool) {
+        if self.show_perf_monitor != show {
+            self.show_perf_monitor = show;
+            if !show && self.hover == Some(TopHit::PerfMonitor) {
+                self.hover = None;
+            }
+            if self.visible && !self.suppressed_for_launchpad {
+                self.render_frame();
+            } else {
+                self.dirty_while_suppressed = true;
+            }
+        }
+    }
+
+    pub fn set_perf(&mut self, snap: PerfSnapshot) {
+        if self.perf != snap {
+            self.perf = snap;
+            if self.show_perf_monitor {
+                if self.visible && !self.suppressed_for_launchpad {
+                    self.render_frame();
+                } else {
+                    self.dirty_while_suppressed = true;
+                }
+            }
+        }
+    }
+
+    pub fn is_hidden_for_game(&self) -> bool {
+        self.hidden_for_game
     }
 
     fn ink(&self, a: f32) -> D2D1_COLOR_F {
@@ -624,16 +637,12 @@ impl TopMenuBar {
     }
 
     fn prune_renderer_icons(&mut self) {
-        let mut live: HashSet<String> = self
+        let live: HashSet<String> = self
             .pinned_tray_icons
             .iter()
             .map(|t| t.bitmap_key())
             .collect();
-        for a in &self.alert_icons {
-            live.insert(a.bitmap_key());
-        }
         self.tray_icon_versions.retain(|k, _| live.contains(k));
-        self.alert_icon_versions.retain(|k, _| live.contains(k));
         self.renderer.retain_icons(|k| live.contains(k));
     }
 
@@ -660,31 +669,17 @@ impl TopMenuBar {
         }
     }
 
-    pub fn set_alerts(&mut self, alerts: Vec<TopBarAlertIcon>) {
-        for a in &alerts {
-            let key = a.bitmap_key();
-            let cur_ver = self.alert_icon_versions.get(&key).copied().unwrap_or(0);
-            if cur_ver != a.icon_version || self.renderer.get_icon(&key).is_none() {
-                self.renderer.set_icon(&key, &a.pixels);
-                self.alert_icon_versions.insert(key, a.icon_version);
-            }
-        }
-        let had_alerts = !self.alert_icons.is_empty();
-        self.alert_icons = alerts;
-        self.prune_renderer_icons();
-        if matches!(self.hover, Some(TopHit::Alert(i)) if i >= self.alert_icons.len()) {
-            self.hover = None;
-        }
-        if self.visible && !self.suppressed_for_launchpad {
-            if had_alerts != !self.alert_icons.is_empty() {
-                self.start_anim_timer();
-            }
-            self.render_frame();
-        } else {
-            self.alert_alpha
-                .snap(if self.alert_icons.is_empty() { 0.0 } else { 1.0 });
+    /// Lights up a subtle macOS red dot on the collapsed tray chevron (`v`) ONLY when an app
+    /// hidden inside the tray (not already pinned on the TopBar) has an unread alert.
+    pub fn set_tray_alert(&mut self, has_hidden_alert: bool) {
+        if self.tray_has_hidden_alert != has_hidden_alert {
+            self.tray_has_hidden_alert = has_hidden_alert;
             if self.visible {
-                self.dirty_while_suppressed = true;
+                if self.suppressed_for_launchpad {
+                    self.dirty_while_suppressed = true;
+                } else {
+                    self.render_frame();
+                }
             }
         }
     }
@@ -941,22 +936,20 @@ impl TopMenuBar {
     }
 
     fn start_anim_timer(&mut self) {
-        if !self.anim_running && (self.visible || self.fs_arm_since.is_some()) {
-            self.anim_running = true;
-            self.last_anim_frame = Instant::now();
-            if self.high_res_token.is_none() && self.visible {
-                self.high_res_token = Some(HighResTimerToken::acquire());
+        if self.visible {
+            if self.anim_running && self.vsync.is_none() {
+                // Upgrade from 16ms hidden arm timer to true 1:1 hardware DwmFlush VSync!
+                unsafe {
+                    let _ = KillTimer(self.hwnd, TOP_ANIM_TIMER);
+                }
             }
-            unsafe {
-                let _ = SetTimer(self.hwnd, TOP_ANIM_TIMER, 6, None);
+            if !self.anim_running || self.vsync.is_none() {
+                self.anim_running = true;
+                self.last_anim_frame = Instant::now();
+                self.vsync = Some(VsyncSubscription::start(self.hwnd));
             }
-        } else if self.visible && self.high_res_token.is_none() {
-            // Upgrade from 16ms hidden arm timer to full 6ms 165Hz spring timer!
-            self.high_res_token = Some(HighResTimerToken::acquire());
-            self.last_anim_frame = Instant::now();
-            unsafe {
-                let _ = SetTimer(self.hwnd, TOP_ANIM_TIMER, 6, None);
-            }
+        } else if !self.anim_running && self.fs_arm_since.is_some() {
+            self.start_arm_timer();
         }
     }
 
@@ -967,7 +960,7 @@ impl TopMenuBar {
                 let _ = KillTimer(self.hwnd, TOP_ANIM_TIMER);
             }
         }
-        self.high_res_token = None;
+        self.vsync = None;
     }
 
     fn tick_animation(&mut self) {
@@ -1024,21 +1017,12 @@ impl TopMenuBar {
             return;
         }
 
-        // 2. Smooth hover pill & center notification capsule animations
+        // 2. Smooth hover pill & adaptive theme transition animations
         let layout = self.compute_layout();
         let mut needs_repaint = false;
 
         let target_a = if self.hover.is_some() { 1.0 } else { 0.0 };
         if self.hover_alpha.step(target_a, dt, 480.0, 38.0, 0.004, 0.02) {
-            active = true;
-            needs_repaint = true;
-        }
-
-        let target_alert_a = if self.alert_icons.is_empty() { 0.0 } else { 1.0 };
-        if self
-            .alert_alpha
-            .step(target_alert_a, dt, 380.0, 32.0, 0.004, 0.02)
-        {
             active = true;
             needs_repaint = true;
         }
@@ -1258,68 +1242,50 @@ impl TopMenuBar {
         let tray_w = 26.0;
         let tray_btn = rect(rx - tray_w, top, rx, bot);
 
-        // Center zone: pending message/notification app icons + optional Now Playing media capsule!
-        let left_bound = app_name.right + 14.0;
-        let right_bound = tray_btn.left - 14.0;
-        let avail_w = (right_bound - left_bound).max(0.0);
-
-        let mut alert_pill = None;
-        let mut alert_btns = Vec::new();
-        if !self.alert_icons.is_empty() {
-            let slot_w = 26.0;
-            let pad_x = 8.0;
-            let max_fit = (((avail_w - pad_x * 2.0) / slot_w).floor() as usize).min(6);
-            let show_n = self.alert_icons.len().min(max_fit);
-            if show_n > 0 {
-                let pill_w = pad_x * 2.0 + show_n as f32 * slot_w;
-                let pill_left = (w * 0.5 - pill_w * 0.5)
-                    .clamp(left_bound, (right_bound - pill_w).max(left_bound));
-                alert_pill = Some(rect(pill_left, top, pill_left + pill_w, bot));
-                let mut ax = pill_left + pad_x;
-                for _ in 0..show_n {
-                    alert_btns.push(rect(ax, top + 1.0, ax + slot_w, bot - 1.0));
-                    ax += slot_w;
-                }
+        // Optional live CPU / Memory / GPU telemetry capsule right after the active app title
+        // (fixed slot widths keep digits rock-steady; automatically hides on ultra-narrow displays)
+        let perf_btn = if self.show_perf_monitor {
+            let perf_left = app_name.right + 10.0;
+            let perf_w = 190.0;
+            if tray_btn.left - perf_left >= perf_w + 14.0 {
+                Some(rect(perf_left, top, perf_left + perf_w, bot))
+            } else {
+                None
             }
-        }
+        } else {
+            None
+        };
+        let left_zone_right = perf_btn.map(|r| r.right).unwrap_or(app_name.right);
 
-        // Now Playing SMTC capsule: exact DirectWrite-measured width with symmetric left/right padding!
-        let mut media_pill = None;
-        if self.media.active && !self.media.title.is_empty() {
+        // Live NetEase/QQ Music lyrics sit cleanly in the exact horizontal CENTER of the TopBar.
+        let lyric_desired_w = if self.media.active && !self.media.title.is_empty() {
             let txt = self.media_capsule_text();
             let icon_w = 8.0;
             let icon_gap = 6.0;
-            let pad_x = 11.0;
-            let max_text_w = 186.0;
+            let pad_x = 12.0;
+            let max_text_w = 344.0;
             let text_w = self
                 .renderer
                 .measure_text_width(&txt, &self.renderer.fmt_small, max_text_w)
                 .min(max_text_w);
-            let desired_w = (pad_x * 2.0 + icon_w + icon_gap + text_w).clamp(72.0, 224.0);
-            if let Some(ap) = alert_pill {
-                let right_gap = right_bound - (ap.right + 10.0);
-                let left_gap = (ap.left - 10.0) - left_bound;
-                if right_gap >= 72.0 {
-                    let mw = desired_w.min(right_gap);
-                    media_pill = Some(rect(ap.right + 10.0, top, ap.right + 10.0 + mw, bot));
-                } else if left_gap >= 72.0 {
-                    let mw = desired_w.min(left_gap);
-                    media_pill = Some(rect(ap.left - 10.0 - mw, top, ap.left - 10.0, bot));
-                }
-            } else if avail_w >= 72.0 {
-                let mw = desired_w.min(avail_w);
-                let ml = (w * 0.5 - mw * 0.5)
-                    .clamp(left_bound, (right_bound - mw).max(left_bound));
-                media_pill = Some(rect(ml, top, ml + mw, bot));
-            }
-        }
+            Some((pad_x * 2.0 + icon_w + icon_gap + text_w).clamp(80.0, 382.0))
+        } else {
+            None
+        };
+        let media_pill = place_center_lyrics(
+            w,
+            top,
+            bot,
+            left_zone_right,
+            tray_btn.left,
+            lyric_desired_w,
+        );
 
         TopBarLayout {
             logo,
             app_name,
+            perf_btn,
             media_pill,
-            alert_pill,
-            alert_btns,
             tray_btn,
             pinned_trays,
             awake_btn,
@@ -1335,14 +1301,16 @@ impl TopMenuBar {
     }
 
     fn media_capsule_text(&self) -> String {
-        let base = if self.media.artist.is_empty() {
+        let base = if !self.media.current_lyric.is_empty() {
+            self.media.current_lyric.clone()
+        } else if self.media.artist.is_empty() {
             self.media.title.clone()
         } else {
             format!("{} · {}", self.media.title, self.media.artist)
         };
         let chars: Vec<char> = base.chars().collect();
-        if chars.len() > 20 {
-            let truncated: String = chars[..19].iter().collect();
+        if chars.len() > 32 {
+            let truncated: String = chars[..31].iter().collect();
             format!("{}…", truncated)
         } else {
             base
@@ -1354,14 +1322,14 @@ impl TopMenuBar {
         if point_in_rect(x, y, l.logo) {
             return Some(TopHit::Logo);
         }
+        if let Some(pr) = l.perf_btn {
+            if point_in_rect(x, y, pr) {
+                return Some(TopHit::PerfMonitor);
+            }
+        }
         if let Some(mr) = l.media_pill {
             if point_in_rect(x, y, mr) {
                 return Some(TopHit::Media);
-            }
-        }
-        for (i, &r) in l.alert_btns.iter().enumerate() {
-            if point_in_rect(x, y, r) {
-                return Some(TopHit::Alert(i));
             }
         }
         if point_in_rect(x, y, l.tray_btn) {
@@ -1430,7 +1398,7 @@ impl TopMenuBar {
         );
 
         let ha = self.hover_alpha.pos.clamp(0.0, 1.0);
-        let suppress_outer_hover = matches!(self.hover, Some(TopHit::Alert(_)) | Some(TopHit::Media));
+        let suppress_outer_hover = self.hover == Some(TopHit::Media);
         if self.hover_pill_ready
             && !suppress_outer_hover
             && ha > 0.01
@@ -1473,6 +1441,21 @@ impl TopMenuBar {
             name_r,
             self.ink(0.96),
         );
+
+        // 2.2 Left-mid: Optional live CPU / Memory / GPU usage capsule (click -> Task Manager)
+        if let Some(pr) = layout.perf_btn {
+            let div_x = layout.app_name.right + 4.5;
+            let cy = (pr.top + pr.bottom) * 0.5;
+            self.renderer.draw_line(
+                div_x,
+                cy - 6.0,
+                div_x,
+                cy + 6.0,
+                1.0,
+                self.hover_surface(0.22),
+            );
+            self.draw_perf_monitor_btn(pr, self.hover == Some(TopHit::PerfMonitor));
+        }
 
         // 2.4 Center: Now Playing SMTC Media Capsule (click -> Media Flyout, right/middle-click -> Play/Pause)
         if let Some(mr) = layout.media_pill {
@@ -1530,57 +1513,7 @@ impl TopMenuBar {
             );
         }
 
-        // 2.5 Center: Pending message / notification app icons (icons only, click to enter app!)
-        if let Some(pill_r) = layout.alert_pill {
-            let aa = self.alert_alpha.pos.clamp(0.0, 1.0);
-            if aa > 0.01 {
-                let rad = ((pill_r.bottom - pill_r.top) * 0.5).max(8.0);
-                let fill = lerp_rgba(
-                    rgba(0.08, 0.12, 0.20, 0.36 * aa),
-                    rgba(0.06, 0.10, 0.18, 0.10 * aa),
-                    self.light_t.pos,
-                );
-                let rim = lerp_rgba(
-                    rgba(0.66, 0.86, 1.0, 0.30 * aa),
-                    rgba(0.08, 0.46, 0.94, 0.24 * aa),
-                    self.light_t.pos,
-                );
-                self.renderer.fill_rr(pill_r, rad, fill);
-                self.renderer.stroke_rr(pill_r, rad, 0.9, rim);
-
-                for (i, (alert, &btn_r)) in self
-                    .alert_icons
-                    .iter()
-                    .zip(layout.alert_btns.iter())
-                    .enumerate()
-                {
-                    let hovered = self.hover == Some(TopHit::Alert(i));
-                    if hovered {
-                        self.renderer
-                            .fill_rr(btn_r, 9.0, self.hover_surface(0.20 * aa));
-                    }
-                    let cx = (btn_r.left + btn_r.right) * 0.5;
-                    let cy = (btn_r.top + btn_r.bottom) * 0.5;
-                    let lift = if hovered { -0.8 } else { 0.0 };
-                    let half = if hovered { 9.0 } else { 8.4 };
-                    if let Some(bmp) = self.renderer.get_icon(&alert.bitmap_key()) {
-                        self.renderer.draw_bitmap(
-                            bmp,
-                            rect(cx - half, cy - half + lift, cx + half, cy + half + lift),
-                            0.98 * aa,
-                        );
-                    }
-                    self.renderer.fill_circle(
-                        cx + 6.8,
-                        cy - 6.2 + lift,
-                        2.3,
-                        rgba(1.0, 0.38, 0.36, 0.96 * aa),
-                    );
-                }
-            }
-        }
-
-        // 3. Right: Tray expand chevron (`v`)
+        // 3. Right: Tray expand chevron (`v`) — shows subtle red dot ONLY when a hidden tray app alerts!
         self.draw_tray_chevron(layout.tray_btn, self.hover == Some(TopHit::TrayToggle));
 
         // 4. Right: Pinned live tray icons
@@ -1635,11 +1568,128 @@ impl TopMenuBar {
                     self.renderer.set_icon(&it.bitmap_key(), px);
                 }
             }
-            for a in &self.alert_icons {
-                self.renderer.set_icon(&a.bitmap_key(), &a.pixels);
-            }
             apply_dwm_topbar_glass(self.hwnd, self.light_theme);
             self.render_frame();
+        }
+    }
+
+    /// Live CPU / Memory / GPU telemetry capsule with fixed non-jittering slots & load micro-bars.
+    fn draw_perf_monitor_btn(&self, r: D2D_RECT_F, hovered: bool) {
+        let pad_x = 6.0;
+        let gap = 5.0;
+        let slot_w = ((r.right - r.left - pad_x * 2.0 - gap * 2.0) / 3.0).max(40.0);
+
+        let cpu_val = if self.perf.ready {
+            Some(self.perf.cpu_percent)
+        } else {
+            None
+        };
+        let mem_val = if self.perf.ready {
+            Some(self.perf.mem_percent)
+        } else {
+            None
+        };
+        let gpu_val = if self.perf.ready {
+            self.perf.gpu_percent
+        } else {
+            None
+        };
+
+        let metrics = [
+            (
+                "CPU",
+                cpu_val,
+                rgba(0.36, 0.78, 1.0, 0.92),
+                rgba(0.06, 0.48, 0.94, 0.88),
+            ),
+            (
+                "内存",
+                mem_val,
+                rgba(0.32, 0.88, 0.64, 0.92),
+                rgba(0.06, 0.62, 0.38, 0.88),
+            ),
+            (
+                "GPU",
+                gpu_val,
+                rgba(0.74, 0.58, 1.0, 0.92),
+                rgba(0.48, 0.28, 0.90, 0.88),
+            ),
+        ];
+
+        let text_top = r.top;
+        let text_bot = (r.bottom - 3.6).max(text_top + 14.0);
+        let bar_top = (r.bottom - 3.0).max(text_bot);
+        let bar_bot = (r.bottom - 1.2).max(bar_top + 1.4);
+        let bar_rad = (bar_bot - bar_top) * 0.5;
+
+        for (i, (label, val_opt, dark_col, light_col)) in metrics.iter().enumerate() {
+            let sx0 = r.left + pad_x + i as f32 * (slot_w + gap);
+            let sx1 = sx0 + slot_w;
+            let val_txt = match val_opt {
+                Some(v) => format!("{}%", v),
+                None => "--".to_string(),
+            };
+
+            let lbl_w = self
+                .renderer
+                .measure_text_width(label, &self.renderer.fmt_small, slot_w)
+                .min(slot_w * 0.55);
+            let val_w = self
+                .renderer
+                .measure_text_width(&val_txt, &self.renderer.fmt_small, slot_w)
+                .min(slot_w * 0.55);
+            let inner_gap = 2.5;
+            let total_w = (lbl_w + inner_gap + val_w).min(slot_w);
+            let tx0 = (sx0 + sx1) * 0.5 - total_w * 0.5;
+
+            let (val_col, bar_col) = match val_opt {
+                Some(v) if *v >= 85 => {
+                    let c = lerp_rgba(
+                        rgba(1.0, 0.40, 0.38, 0.98),
+                        rgba(0.84, 0.16, 0.16, 0.98),
+                        self.light_t.pos,
+                    );
+                    (c, c)
+                }
+                Some(v) if *v >= 65 => {
+                    let c = lerp_rgba(
+                        rgba(1.0, 0.76, 0.28, 0.98),
+                        rgba(0.82, 0.44, 0.02, 0.98),
+                        self.light_t.pos,
+                    );
+                    (c, c)
+                }
+                _ => (
+                    self.ink(if hovered { 0.98 } else { 0.92 }),
+                    lerp_rgba(*dark_col, *light_col, self.light_t.pos),
+                ),
+            };
+
+            self.renderer.draw_text(
+                label,
+                &self.renderer.fmt_small,
+                rect(tx0, text_top, tx0 + lbl_w + 1.5, text_bot),
+                self.ink(if hovered { 0.72 } else { 0.56 }),
+            );
+            self.renderer.draw_text(
+                &val_txt,
+                &self.renderer.fmt_small,
+                rect(tx0 + lbl_w + inner_gap, text_top, sx1 + 1.5, text_bot),
+                val_col,
+            );
+
+            // Delicate bottom micro-progress bar showing utilization at a glance
+            let bx0 = sx0 + 4.0;
+            let bx1 = (sx1 - 4.0).max(bx0 + 8.0);
+            self.renderer
+                .fill_rr(rect(bx0, bar_top, bx1, bar_bot), bar_rad, self.hover_surface(0.15));
+            if let Some(v) = val_opt {
+                if *v > 0 {
+                    let fill_w = ((bx1 - bx0) * (*v as f32 / 100.0)).clamp(2.4, bx1 - bx0);
+                    self.renderer
+                        .fill_rr(rect(bx0, bar_top, bx0 + fill_w, bar_bot), bar_rad, bar_col);
+                }
+            }
         }
     }
 
@@ -1681,7 +1731,15 @@ impl TopMenuBar {
             .draw_line(cx - 4.0, cy - 2.0, cx, cy + 2.0, 1.5, col);
         self.renderer
             .draw_line(cx, cy + 2.0, cx + 4.0, cy - 2.0, 1.5, col);
-        if self.tray_count > 0 && !hovered {
+        if self.tray_has_hidden_alert {
+            // Subtle macOS coral-red indicator dot signaling an unread message inside the collapsed tray
+            let dx = cx + 6.0;
+            let dy = cy - 4.4;
+            self.renderer
+                .fill_circle(dx, dy, 4.0, rgba(1.0, 0.32, 0.30, 0.28));
+            self.renderer
+                .fill_circle(dx, dy, 2.4, rgba(1.0, 0.30, 0.28, 0.98));
+        } else if self.tray_count > 0 && !hovered {
             self.renderer
                 .fill_circle(cx, r.bottom - 2.5, 1.2, self.accent(0.76));
         }
@@ -2066,25 +2124,13 @@ impl TopMenuBar {
         let bottom_y = self.bar_bottom_screen_y();
         match self.hit_test(x, y) {
             Some(TopHit::Logo) => self.push_action(TopBarAction::OpenWindowsSettings),
+            Some(TopHit::PerfMonitor) => self.push_action(TopBarAction::OpenTaskManager),
             Some(TopHit::Media) => {
                 if let Some(mr) = layout.media_pill {
                     self.push_action(TopBarAction::OpenFlyout {
                         kind: FlyoutKind::Media,
                         anchor_screen_cx: self.anchor_cx_screen(mr),
                         bar_bottom_screen_y: bottom_y,
-                    });
-                }
-            }
-            Some(TopHit::Alert(idx)) => {
-                if let Some(alert) = self.alert_icons.get(idx) {
-                    let anchor = layout
-                        .alert_btns
-                        .get(idx)
-                        .map(|&r| self.rect_to_screen(r))
-                        .unwrap_or_default();
-                    self.push_action(TopBarAction::ClickAlert {
-                        app_key: alert.app_key.clone(),
-                        anchor,
                     });
                 }
             }
@@ -2171,14 +2217,6 @@ impl TopMenuBar {
             self.push_action(TopBarAction::MediaTogglePlayPause);
             return;
         }
-        if let Some(TopHit::Alert(idx)) = self.hit_test(x, y) {
-            if let Some(alert) = self.alert_icons.get(idx) {
-                self.push_action(TopBarAction::DismissAlert {
-                    app_key: alert.app_key.clone(),
-                });
-                return;
-            }
-        }
         if let Some(TopHit::PinnedTray(idx)) = self.hit_test(x, y) {
             if let Some(item) = self.pinned_tray_icons.get(idx).cloned() {
                 let layout = self.compute_layout();
@@ -2264,6 +2302,13 @@ unsafe extern "system" fn top_bar_wnd_proc(
             }
             0x02E0 /* WM_DPICHANGED */ => {
                 bar.push_action(TopBarAction::DisplayChanged);
+                return LRESULT(0);
+            }
+            WM_VSYNC_TICK => {
+                if let Some(ref sub) = bar.vsync {
+                    sub.ack();
+                }
+                bar.tick_animation();
                 return LRESULT(0);
             }
             WM_TIMER => {
@@ -2400,9 +2445,41 @@ fn point_in_top_keep_alive_zone(pt: POINT, mon_rect: RECT, bar_height_px: i32, d
         && pt.y <= mon_rect.top + bar_height_px + cushion_px
 }
 
+/// Places the NetEase / QQ Music live lyric capsule cleanly in the exact horizontal CENTER
+/// between the left zone (App Name / Perf Monitor) and the right zone (Tray chevron).
+fn place_center_lyrics(
+    bar_w: f32,
+    top: f32,
+    bot: f32,
+    left_zone_right: f32,
+    tray_left: f32,
+    lyric_desired_w: Option<f32>,
+) -> Option<D2D_RECT_F> {
+    let left_bound = left_zone_right + 14.0;
+    let right_bound = tray_left - 10.0;
+    let avail_w = (right_bound - left_bound).max(0.0);
+    let desired_w = lyric_desired_w?;
+    if avail_w < 72.0 {
+        return None;
+    }
+    let mw = desired_w.min(avail_w);
+    let ml = (bar_w * 0.5 - mw * 0.5).clamp(left_bound, (right_bound - mw).max(left_bound));
+    Some(rect(ml, top, ml + mw, bot))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn places_lyrics_in_exact_center_without_colliding_with_left_or_tray() {
+        let mp = place_center_lyrics(1707.0, 4.0, 26.0, 420.0, 1260.0, Some(300.0))
+            .expect("lyrics visible");
+        let center_x = (mp.left + mp.right) * 0.5;
+        assert!((center_x - 853.5).abs() < 0.5);
+        assert!(mp.left >= 434.0);
+        assert!(mp.right <= 1250.0);
+    }
 
     #[test]
     fn top_trigger_strip_is_strict_subset_of_keep_alive_zone() {

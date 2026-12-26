@@ -199,6 +199,9 @@ pub struct DockConfig {
     /// sliding smoothly down on top-edge hover (while staying 100% silent in games).
     #[serde(default = "default_true")]
     pub top_bar_auto_hide_in_fullscreen: bool,
+    /// Display live CPU / Memory / GPU utilization capsule on the Top Menu Bar (click opens Task Manager).
+    #[serde(default = "default_true")]
+    pub top_bar_show_perf_monitor: bool,
     /// Visual appearance mode for Top Menu Bar, Status Flyouts, and Acrylic Context Menus.
     #[serde(default)]
     pub theme_mode: ThemeMode,
@@ -259,6 +262,7 @@ impl Default for DockConfig {
             win_key_launchpad: true,
             top_bar_enabled: true,
             top_bar_auto_hide_in_fullscreen: true,
+            top_bar_show_perf_monitor: true,
             theme_mode: ThemeMode::Auto,
             dock_icon_size_dip: 36.0,
             battery_saver_dock_fps: true,

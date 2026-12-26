@@ -55,7 +55,7 @@ extern "system" {
     fn SetWindowCompositionAttribute(hwnd: HWND, data: *mut WindowCompositionAttribData) -> i32;
 }
 
-use crate::anim::{self, HighResTimerToken, Spring1D};
+use crate::anim::{self, Spring1D, VsyncSubscription, WM_VSYNC_TICK};
 use crate::brightness::{self, BrightnessSnapshot};
 use crate::connectivity::{self, ConnectivitySnapshot, WifiNetworkInfo};
 use crate::dock_config::{DockConfig, ThemeMode};
@@ -68,7 +68,6 @@ use crate::tray_proxy::{TrayIconId, TrayIconItem, TrayMouseEvent};
 use crate::updater::{UpdatePhase, UpdateSnapshot};
 
 const FLYOUT_CLASS: PCWSTR = w!("DeskPad_LiquidGlass_Flyout_v3");
-const FLYOUT_ANIM_TIMER: usize = 201;
 const FLYOUT_TICK_TIMER: usize = 202;
 const FLYOUT_MENU_WATCH_TIMER: usize = 203;
 
@@ -103,6 +102,7 @@ pub enum SettingsAction {
     SetThemeMode(ThemeMode),
     ToggleTopBar,
     ToggleTopBarAutoHideFullscreen,
+    ToggleTopBarPerfMonitor,
     ToggleDockAutoHide,
     ToggleDockAlwaysOnDesktop,
     ToggleBatterySaverFps,
@@ -217,7 +217,7 @@ pub struct StatusFlyout {
     last_render: Instant,
     needs_render: bool,
     anim_running: bool,
-    high_res_token: Option<HighResTimerToken>,
+    vsync: Option<VsyncSubscription>,
     vol_spring: Spring1D,
     bright_spring: Spring1D,
     bt_switch_spring: Spring1D,
@@ -344,7 +344,7 @@ impl StatusFlyout {
                 last_render: Instant::now() - Duration::from_secs(1),
                 needs_render: false,
                 anim_running: false,
-                high_res_token: None,
+                vsync: None,
                 vol_spring: Spring1D::new(init_vol),
                 bright_spring: Spring1D::new(1.0),
                 bt_switch_spring: Spring1D::new(0.0),
@@ -501,6 +501,7 @@ impl StatusFlyout {
             if !self.media.active {
                 self.start_close();
             } else {
+                self.reposition_if_size_changed();
                 self.request_render();
             }
         }
@@ -933,7 +934,10 @@ impl StatusFlyout {
                 };
                 (312.0, 146.0 + extra_mons + 36.0)
             }
-            FlyoutKind::Media => (322.0, 174.0),
+            FlyoutKind::Media => {
+                let h = if self.media.current_lyric.is_empty() { 174.0 } else { 196.0 };
+                (322.0, h)
+            }
             FlyoutKind::Volume => {
                 let dev_rows = self.audio_devices.len().clamp(1, 5) as f32;
                 let h = 128.0 + dev_rows * 36.0 + 44.0;
@@ -957,8 +961,8 @@ impl StatusFlyout {
                         .div_ceil(2) as f32;
                     32.0 + rows * 26.0
                 };
-                // 10 toggles + Auto-Update card + Taskbar Clone Backup card + Hot Corners
-                (352.0, 624.0 + game_extra)
+                // 11 toggles + Auto-Update card + Taskbar Clone Backup card + Hot Corners
+                (352.0, 652.0 + game_extra)
             }
         }
     }
@@ -967,23 +971,13 @@ impl StatusFlyout {
         if !self.anim_running {
             self.anim_running = true;
             self.last_frame = Instant::now();
-            if self.high_res_token.is_none() {
-                self.high_res_token = Some(HighResTimerToken::acquire());
-            }
-            unsafe {
-                let _ = SetTimer(self.hwnd, FLYOUT_ANIM_TIMER, 6, None);
-            }
+            self.vsync = Some(VsyncSubscription::start(self.hwnd));
         }
     }
 
     fn stop_anim_timer(&mut self) {
-        if self.anim_running {
-            self.anim_running = false;
-            unsafe {
-                let _ = KillTimer(self.hwnd, FLYOUT_ANIM_TIMER);
-            }
-        }
-        self.high_res_token = None;
+        self.anim_running = false;
+        self.vsync = None;
     }
 
     fn stop_timers(&mut self) {
@@ -2024,8 +2018,20 @@ impl StatusFlyout {
             self.ink(0.64 * alpha),
         );
 
+        let lyric_offset = if !self.media.current_lyric.is_empty() {
+            self.renderer.draw_text(
+                &self.media.current_lyric,
+                &self.renderer.fmt_small,
+                rect(p.left + 16.0, p.top + 88.0, p.right - 16.0, p.top + 108.0),
+                self.accent_col(0.94 * alpha),
+            );
+            22.0
+        } else {
+            0.0
+        };
+
         // Progress timeline bar
-        let bar_y = p.top + 96.0;
+        let bar_y = p.top + 96.0 + lyric_offset;
         let bar_r = rect(p.left + 16.0, bar_y, p.right - 16.0, bar_y + 4.5);
         self.renderer.fill_rr(bar_r, 2.2, self.surface(0.14, 0.12, alpha));
         if self.media.duration_secs > 1.0 {
@@ -2114,11 +2120,12 @@ impl StatusFlyout {
         rect(p.left + 16.0, p.top + 124.0, p.right - 16.0, p.top + 142.0)
     }
 
-    fn settings_toggles(&self) -> [(&'static str, bool); 10] {
+    fn settings_toggles(&self) -> [(&'static str, bool); 11] {
         let c = &self.settings_cfg;
         [
             ("启用顶部 macOS 状态横条", c.top_bar_enabled),
             ("全屏视频 / F11 触顶滑出顶栏", c.top_bar_auto_hide_in_fullscreen),
+            ("顶栏显示 CPU / 内存 / GPU 占用", c.top_bar_show_perf_monitor),
             ("自动隐藏底部软件坞", c.auto_hide),
             ("回到桌面时常驻底部软件坞", c.dock_always_on_desktop),
             ("离电省电动态降频（电池模式）", c.battery_saver_dock_fps),
@@ -2131,14 +2138,14 @@ impl StatusFlyout {
     }
 
     fn settings_update_card_rects(&self, p: D2D_RECT_F) -> (D2D_RECT_F, D2D_RECT_F) {
-        let top = p.top + 162.0 + 10.0 * 28.0 + 6.0;
+        let top = p.top + 162.0 + 11.0 * 28.0 + 6.0;
         let card = rect(p.left + 16.0, top, p.right - 16.0, top + 34.0);
         let btn = rect(card.right - 82.0, card.top + 4.0, card.right - 6.0, card.bottom - 4.0);
         (card, btn)
     }
 
     fn settings_taskbar_clone_rects(&self, p: D2D_RECT_F) -> (D2D_RECT_F, D2D_RECT_F, Option<D2D_RECT_F>) {
-        let top = p.top + 162.0 + 10.0 * 28.0 + 46.0;
+        let top = p.top + 162.0 + 11.0 * 28.0 + 46.0;
         let card = rect(p.left + 16.0, top, p.right - 16.0, top + 34.0);
         if DockConfig::has_pre_clone_backup() {
             let clone_btn = rect(card.right - 72.0, card.top + 4.0, card.right - 6.0, card.bottom - 4.0);
@@ -2152,7 +2159,7 @@ impl StatusFlyout {
 
     fn settings_hot_corner_rects(&self, p: D2D_RECT_F) -> [(D2D_RECT_F, u8, &'static str, &'static str, bool); 4] {
         let hc = &self.settings_cfg.hot_corners;
-        let top = p.top + 162.0 + 10.0 * 28.0 + 88.0 + 26.0;
+        let top = p.top + 162.0 + 11.0 * 28.0 + 88.0 + 26.0;
         let gap = 8.0;
         let cw = (p.right - p.left - 32.0 - gap) * 0.5;
         let x0 = p.left + 16.0;
@@ -2394,7 +2401,7 @@ impl StatusFlyout {
         );
 
         // Hot Corners 2x2 selector
-        let hc_div = list_top + 10.0 * 28.0 + 88.0;
+        let hc_div = list_top + 11.0 * 28.0 + 88.0;
         self.renderer.draw_line(
             p.left + 16.0,
             hc_div,
@@ -3338,7 +3345,7 @@ impl StatusFlyout {
                     return Some(FlyoutHit::SettingsIconSlider);
                 }
                 let list_top = p.top + 162.0;
-                for i in 0..10 {
+                for i in 0..11 {
                     let ry = list_top + i as f32 * 28.0;
                     if point_in_rect(x, y, rect(p.left + 12.0, ry, p.right - 12.0, ry + 25.0)) {
                         return Some(FlyoutHit::SettingsToggle(i));
@@ -3363,7 +3370,7 @@ impl StatusFlyout {
                     }
                 }
                 if !self.settings_cfg.game_fullscreen_blacklist.is_empty() {
-                    let chip_top = list_top + 10.0 * 28.0 + 88.0 + 88.0 + 24.0;
+                    let chip_top = list_top + 11.0 * 28.0 + 88.0 + 88.0 + 24.0;
                     let gap = 8.0;
                     let cw = (p.right - p.left - 32.0 - gap) * 0.5;
                     for i in 0..self.settings_cfg.game_fullscreen_blacklist.len().min(6) {
@@ -3807,33 +3814,38 @@ impl StatusFlyout {
                         SettingsAction::ToggleTopBarAutoHideFullscreen
                     }
                     2 => {
+                        self.settings_cfg.top_bar_show_perf_monitor =
+                            !self.settings_cfg.top_bar_show_perf_monitor;
+                        SettingsAction::ToggleTopBarPerfMonitor
+                    }
+                    3 => {
                         self.settings_cfg.auto_hide = !self.settings_cfg.auto_hide;
                         SettingsAction::ToggleDockAutoHide
                     }
-                    3 => {
+                    4 => {
                         self.settings_cfg.dock_always_on_desktop =
                             !self.settings_cfg.dock_always_on_desktop;
                         SettingsAction::ToggleDockAlwaysOnDesktop
                     }
-                    4 => {
+                    5 => {
                         self.settings_cfg.battery_saver_dock_fps =
                             !self.settings_cfg.battery_saver_dock_fps;
                         SettingsAction::ToggleBatterySaverFps
                     }
-                    5 => {
+                    6 => {
                         self.settings_cfg.win_key_launchpad = !self.settings_cfg.win_key_launchpad;
                         SettingsAction::ToggleWinKeyLaunchpad
                     }
-                    6 => {
+                    7 => {
                         self.settings_cfg.hide_native_taskbar =
                             !self.settings_cfg.hide_native_taskbar;
                         SettingsAction::ToggleHideNativeTaskbar
                     }
-                    7 => {
+                    8 => {
                         self.settings_cfg.show_dock_trash = !self.settings_cfg.show_dock_trash;
                         SettingsAction::ToggleShowDockTrash
                     }
-                    8 => {
+                    9 => {
                         self.settings_cfg.spotlight_hotkey_enabled =
                             !self.settings_cfg.spotlight_hotkey_enabled;
                         SettingsAction::ToggleSpotlightHotkey
@@ -4284,10 +4296,15 @@ unsafe extern "system" fn flyout_wnd_proc(
                 f.render_frame();
                 return LRESULT(0);
             }
+            WM_VSYNC_TICK => {
+                if let Some(ref sub) = f.vsync {
+                    sub.ack();
+                }
+                f.tick_animation();
+                return LRESULT(0);
+            }
             WM_TIMER => {
-                if wparam.0 == FLYOUT_ANIM_TIMER {
-                    f.tick_animation();
-                } else if wparam.0 == FLYOUT_TICK_TIMER && f.vis == FlyoutVis::Open {
+                if wparam.0 == FLYOUT_TICK_TIMER && f.vis == FlyoutVis::Open {
                     f.status = system_status::query_system_status();
                     if f.kind == FlyoutKind::Battery {
                         f.power_plans = system_status::list_power_plans();
