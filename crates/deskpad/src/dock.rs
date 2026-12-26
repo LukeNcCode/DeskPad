@@ -101,6 +101,7 @@ const DOCK_WAKE_RECOVERY_TIMER: usize = 108;
 const DOCK_LAUNCH_FOCUS_TIMER: usize = 109;
 const DOCK_TRAY_RECOVER_TIMER: usize = 110;
 const DOCK_UPDATE_CHECK_TIMER: usize = 111;
+const DOCK_TRAY_WAKE_TIMER: usize = 112;
 
 const WM_TRASH_UPDATED: u32 = WM_APP + 55;
 const WM_FOLDER_PICKED: u32 = WM_APP + 56;
@@ -169,6 +170,7 @@ struct DockAppEntry {
     is_folder: bool,
     is_separator: bool,
     launch_path: Option<PathBuf>,
+    target_exe: Option<PathBuf>,
     aumid: Option<String>,
     windows: Vec<TrackedWindow>,
     is_foreground: bool,
@@ -239,6 +241,19 @@ struct PendingLaunchFocus {
     baseline_windows: HashMap<isize, String>,
     expect_explorer: bool,
     title_hint_lower: Option<String>,
+}
+
+/// Two-stage macOS-style tray wake tracker:
+/// Stage 1 sends single left-click (`LeftDown` + `LeftUp` / `NIN_SELECT`) to instantly restore
+/// modern tray apps (WeChat, QQNT, NetEase, Clash, Feishu, Discord) without spawning a duplicate `.exe`.
+/// If no window or popup appears within 165ms, Stage 2 automatically sends `LeftDoubleClick`
+/// for double-click-only tray apps (Everything, Classic QQ, Steam, PotPlayer).
+struct PendingTrayWake {
+    tray_id: TrayIconId,
+    tray_exe_lower: Option<String>,
+    target_pid: u32,
+    anchor_rect: RECT,
+    baseline_windows: HashMap<isize, String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -380,6 +395,7 @@ pub struct LiquidGlassDock {
     hc_since: Option<Instant>,
     hc_fired: Option<u8>,
     pending_launch_focus: Option<PendingLaunchFocus>,
+    pending_tray_wake: Option<PendingTrayWake>,
 
     pub flyout: Option<Box<StatusFlyout>>,
     pub top_bar: Option<Box<TopMenuBar>>,
@@ -660,6 +676,7 @@ impl LiquidGlassDock {
                 hc_since: None,
                 hc_fired: None,
                 pending_launch_focus: None,
+                pending_tray_wake: None,
                 flyout,
                 top_bar,
                 secondary_top_bars: Vec::new(),
@@ -1836,6 +1853,7 @@ impl LiquidGlassDock {
                     is_folder: false,
                     is_separator: true,
                     launch_path: None,
+                    target_exe: None,
                     aumid: None,
                     windows: Vec::new(),
                     is_foreground: false,
@@ -1877,6 +1895,7 @@ impl LiquidGlassDock {
                 is_folder,
                 is_separator: false,
                 launch_path: Some(effective_launch),
+                target_exe: live_target,
                 aumid: pinned_aumid,
                 windows,
                 is_foreground: is_fg,
@@ -1919,7 +1938,8 @@ impl LiquidGlassDock {
                 pinned: false,
                 is_folder: false,
                 is_separator: false,
-                launch_path: g.exe_path,
+                launch_path: g.exe_path.clone(),
+                target_exe: g.exe_path,
                 aumid: g.aumid,
                 windows: g.windows,
                 is_foreground: g.is_foreground,
@@ -2018,7 +2038,8 @@ impl LiquidGlassDock {
         if pinned_count_changed && self.shows_inline_status() {
             self.update_dock_window_geometry();
         }
-        if self.vis == DockVisibility::Shown && self.shows_inline_status() {
+        // Always refresh Dock when visible so macOS-style background-tray running dots stay live!
+        if self.vis == DockVisibility::Shown {
             self.request_render();
         }
     }
@@ -3277,13 +3298,15 @@ impl LiquidGlassDock {
                     icon_alpha,
                 );
             } else {
+                let is_running =
+                    !app.windows.is_empty() || self.find_matching_tray_icon(app).is_some();
                 self.draw_dock_icon(
                     &app.key,
                     draw_slot,
                     app.hover.pos.clamp(0.0, 1.15),
                     app.bounce_t,
                     app.bounce_launch,
-                    !app.windows.is_empty(),
+                    is_running,
                     app.is_foreground,
                     self.app_has_unread_alert(app),
                     icon_alpha,
@@ -3938,6 +3961,7 @@ impl LiquidGlassDock {
                                                 is_folder: false,
                                                 is_separator: true,
                                                 launch_path: None,
+                                                target_exe: None,
                                                 aumid: None,
                                                 windows: Vec::new(),
                                                 is_foreground: false,
@@ -3985,6 +4009,7 @@ impl LiquidGlassDock {
                                                 is_folder: false,
                                                 is_separator: true,
                                                 launch_path: None,
+                                                target_exe: None,
                                                 aumid: None,
                                                 windows: Vec::new(),
                                                 is_foreground: false,
@@ -4403,7 +4428,34 @@ impl LiquidGlassDock {
             HitZone::App(idx) => {
                 self.hide_preview();
                 let mut launch_job: Option<(PathBuf, bool, String)> = None;
+                let mut tray_wake_job: Option<(TrayIconItem, RECT, Option<(PathBuf, bool, String)>)> =
+                    None;
                 let mut clicked_entry: Option<DockAppEntry> = None;
+
+                let matched_tray_for_empty = self.apps.get(idx).and_then(|app| {
+                    if !app.is_separator && app.windows.is_empty() {
+                        self.find_matching_tray_icon(app).cloned()
+                    } else {
+                        None
+                    }
+                });
+                let slot_anchor_rect = if matched_tray_for_empty.is_some() {
+                    let layout = self.compute_layout(0.0);
+                    let s = self.dpi / 96.0;
+                    layout
+                        .apps
+                        .get(idx)
+                        .map(|r| RECT {
+                            left: self.win_left_px + (r.left * s).round() as i32,
+                            top: self.win_top_px + (r.top * s).round() as i32,
+                            right: self.win_left_px + (r.right * s).round() as i32,
+                            bottom: self.win_top_px + (r.bottom * s).round() as i32,
+                        })
+                        .unwrap_or(self.mon_rect)
+                } else {
+                    self.mon_rect
+                };
+
                 if let Some(app) = self.apps.get_mut(idx) {
                     if app.is_separator {
                         return;
@@ -4412,6 +4464,20 @@ impl LiquidGlassDock {
                     if !app.windows.is_empty() {
                         let wins = app.windows.clone();
                         window_tracker::activate_or_toggle_app_group(&wins);
+                    } else if let Some(tray) = matched_tray_for_empty {
+                        // macOS-style single-instance wake: app is logged in & resident in the tray
+                        // (e.g. WeChat / QQ / NetEase / Clash / Everything) -> wake its existing window
+                        // directly via TrayProxy instead of spawning a duplicate `.exe`!
+                        app.bounce_t = 0.72;
+                        app.bounce_launch = false;
+                        let fallback = app.launch_path.as_ref().map(|path| {
+                            (
+                                app_vault::resolve_live_path(path),
+                                app.is_folder,
+                                app.name.clone(),
+                            )
+                        });
+                        tray_wake_job = Some((tray, slot_anchor_rect, fallback));
                     } else if let Some(ref path) = app.launch_path {
                         app.bounce_t = 1.0;
                         app.bounce_launch = !app.is_folder;
@@ -4421,6 +4487,20 @@ impl LiquidGlassDock {
                 }
                 if let Some(ref entry) = clicked_entry {
                     self.clear_alert_for_dock_entry(entry);
+                }
+                if let Some((tray, anchor, fallback)) = tray_wake_job {
+                    match self.wake_app_from_tray(&tray, anchor) {
+                        TrayClickResult::Sent => {
+                            self.start_anim_timer();
+                        }
+                        TrayClickResult::DeadWindow => {
+                            self.refresh_tray_icons();
+                            launch_job = fallback;
+                        }
+                        TrayClickResult::ElevationBlocked => {
+                            launch_job = fallback;
+                        }
+                    }
                 }
                 if let Some((live, is_folder, name)) = launch_job {
                     self.begin_pending_launch_focus(is_folder, if is_folder { Some(&name) } else { None });
@@ -4464,6 +4544,136 @@ impl LiquidGlassDock {
                 system_status::toggle_show_desktop(&excl);
                 self.sync_desktop_docked_state();
             }
+        }
+    }
+
+    fn find_matching_tray_icon(&self, app: &DockAppEntry) -> Option<&TrayIconItem> {
+        self.tray_icons
+            .iter()
+            .find(|it| tray_item_matches_dock_entry(it, app))
+    }
+
+    /// Wakes a background tray-resident app (WeChat / QQ / NetEase / Clash / Everything, etc.)
+    /// like macOS `applicationShouldHandleReopen` instead of spawning a second `.exe`:
+    /// - Stage 1 sends an authentic single left-click (`LeftDown` + `LeftUp` / `NIN_SELECT`).
+    /// - If Stage 1 immediately reveals/focuses a window (most modern apps), disarms immediately
+    ///   (never double-toggling!).
+    /// - If nothing appears within 165ms (double-click-only tray apps like Everything / Classic QQ /
+    ///   Steam / PotPlayer), Stage 2 automatically sends `LeftDoubleClick`!
+    fn wake_app_from_tray(&mut self, tray: &TrayIconItem, anchor_rect: RECT) -> TrayClickResult {
+        let Some(ref proxy) = self.tray_proxy else {
+            return TrayClickResult::DeadWindow;
+        };
+        let res_down = proxy.send_mouse_event(tray.id, TrayMouseEvent::LeftDown, Some(anchor_rect));
+        if res_down != TrayClickResult::Sent {
+            return res_down;
+        }
+        let res_up = proxy.send_mouse_event(tray.id, TrayMouseEvent::LeftUp, Some(anchor_rect));
+        if res_up != TrayClickResult::Sent {
+            return res_up;
+        }
+
+        let mut baseline = HashMap::new();
+        for app in &self.apps {
+            for w in &app.windows {
+                baseline.insert(w.hwnd.0 as isize, w.title.clone());
+            }
+        }
+        let mut target_pid = 0u32;
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
+                tray.target_hwnd,
+                Some(&mut target_pid),
+            );
+        }
+        self.pending_tray_wake = Some(PendingTrayWake {
+            tray_id: tray.id,
+            tray_exe_lower: tray
+                .exe_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_lowercase()),
+            target_pid,
+            anchor_rect,
+            baseline_windows: baseline,
+        });
+        unsafe {
+            let _ = SetTimer(self.dock_hwnd, DOCK_TRAY_WAKE_TIMER, 165, None);
+        }
+        self.begin_pending_launch_focus(false, None);
+        TrayClickResult::Sent
+    }
+
+    fn tray_wake_has_resolved(&self, wake: &PendingTrayWake) -> bool {
+        // 1. Any newly visible top-level tracked window (e.g. hidden WeChat/QQ window restored)
+        for app in &self.apps {
+            for w in &app.windows {
+                if !wake.baseline_windows.contains_key(&(w.hwnd.0 as isize)) {
+                    return true;
+                }
+            }
+        }
+        // 2. Foreground window switched to the owning process or companion exe
+        unsafe {
+            let fg = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
+            if !fg.is_invalid() && !self.own_hwnds().contains(&fg) {
+                let mut fg_pid = 0u32;
+                windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
+                    fg,
+                    Some(&mut fg_pid),
+                );
+                if wake.target_pid != 0 && fg_pid == wake.target_pid {
+                    return true;
+                }
+                if let (Some(ref tray_exe), Some(fg_exe)) =
+                    (&wake.tray_exe_lower, window_tracker::get_window_exe_path(fg))
+                {
+                    if crate::dock_config::are_same_app_exes(
+                        Path::new(tray_exe),
+                        None,
+                        &fg_exe,
+                        None,
+                    ) {
+                        return true;
+                    }
+                }
+            }
+        }
+        // 3. A native tray popup menu opened
+        system_status::is_context_menu_open()
+    }
+
+    fn check_pending_tray_wake_resolved(&mut self) {
+        let resolved = self
+            .pending_tray_wake
+            .as_ref()
+            .map(|w| self.tray_wake_has_resolved(w))
+            .unwrap_or(false);
+        if resolved {
+            self.pending_tray_wake = None;
+            unsafe {
+                let _ = KillTimer(self.dock_hwnd, DOCK_TRAY_WAKE_TIMER);
+            }
+        }
+    }
+
+    fn tick_pending_tray_wake(&mut self) {
+        unsafe {
+            let _ = KillTimer(self.dock_hwnd, DOCK_TRAY_WAKE_TIMER);
+        }
+        let Some(wake) = self.pending_tray_wake.take() else {
+            return;
+        };
+        self.refresh_running_apps();
+        if self.tray_wake_has_resolved(&wake) {
+            return;
+        }
+        // Stage 2: single-click did not open a window -> send LeftDoubleClick for classic/double-click tray apps!
+        if let Some(ref proxy) = self.tray_proxy {
+            let _ = proxy.send_mouse_event(
+                wake.tray_id,
+                TrayMouseEvent::LeftDoubleClick,
+                Some(wake.anchor_rect),
+            );
         }
     }
 
@@ -5199,7 +5409,12 @@ impl LiquidGlassDock {
                     return;
                 }
                 let pinned_idx = self.pinned_cfg_idx_of_app(idx);
+                let in_tray_only =
+                    app.windows.is_empty() && self.find_matching_tray_icon(&app).is_some();
                 let mut items = Vec::new();
+                if in_tray_only {
+                    items.push(MenuItem::action(107, "显示主窗口"));
+                }
                 if app.launch_path.is_some() {
                     items.push(MenuItem::action(
                         101,
@@ -5345,6 +5560,23 @@ impl LiquidGlassDock {
 
         match ctx {
             PendingContextMenu::App { app, pinned_idx } => match cmd {
+                107 => {
+                    let woken = if let Some(tray) = self.find_matching_tray_icon(&app).cloned() {
+                        self.wake_app_from_tray(&tray, self.mon_rect) == TrayClickResult::Sent
+                    } else {
+                        false
+                    };
+                    if !woken {
+                        if let Some(ref p) = app.launch_path {
+                            let live = app_vault::resolve_live_path(p);
+                            self.begin_pending_launch_focus(
+                                app.is_folder,
+                                if app.is_folder { Some(&app.name) } else { None },
+                            );
+                            launch_dock_entry_path(&live);
+                        }
+                    }
+                }
                 101 => {
                     if let Some(ref p) = app.launch_path {
                         let live = app_vault::resolve_live_path(p);
@@ -6121,6 +6353,7 @@ impl Drop for LiquidGlassDock {
             let _ = KillTimer(self.dock_hwnd, DOCK_LAUNCH_FOCUS_TIMER);
             let _ = KillTimer(self.dock_hwnd, DOCK_TRAY_RECOVER_TIMER);
             let _ = KillTimer(self.dock_hwnd, DOCK_UPDATE_CHECK_TIMER);
+            let _ = KillTimer(self.dock_hwnd, DOCK_TRAY_WAKE_TIMER);
             if self.wts_registered && !self.dock_hwnd.is_invalid() {
                 let _ = WTSUnRegisterSessionNotification(self.dock_hwnd);
                 self.wts_registered = false;
@@ -6198,6 +6431,7 @@ unsafe extern "system" fn dock_wnd_proc(
                 dock.on_window_flashed(HWND(lparam.0 as *mut _));
             }
             dock.refresh_running_apps();
+            dock.check_pending_tray_wake_resolved();
             dock.check_pending_launch_focus();
             dock.clear_foreground_and_stale_alerts();
             if dock.vis == DockVisibility::Shown {
@@ -6213,6 +6447,7 @@ unsafe extern "system" fn dock_wnd_proc(
             }
             WM_DOCK_WINDOWS_CHANGED => {
                 dock.refresh_running_apps();
+                dock.check_pending_tray_wake_resolved();
                 dock.check_pending_launch_focus();
                 dock.clear_foreground_and_stale_alerts();
                 dock.sync_desktop_docked_state();
@@ -6452,7 +6687,10 @@ unsafe extern "system" fn dock_wnd_proc(
                     dock.recover_after_wake();
                 } else if wparam.0 == DOCK_LAUNCH_FOCUS_TIMER {
                     dock.refresh_running_apps();
+                    dock.check_pending_tray_wake_resolved();
                     dock.check_pending_launch_focus();
+                } else if wparam.0 == DOCK_TRAY_WAKE_TIMER {
+                    dock.tick_pending_tray_wake();
                 } else if wparam.0 == DOCK_TRAY_RECOVER_TIMER {
                     let _ = KillTimer(hwnd, DOCK_TRAY_RECOVER_TIMER);
                     if !dock.is_flyout_open()
@@ -7091,12 +7329,105 @@ fn alert_key_matches_dock_entry(alert_key: &str, entry: &DockAppEntry) -> bool {
     if exe_stem_matches(alert_key, &entry.key) {
         return true;
     }
+    if let Some(ref te) = entry.target_exe {
+        let te_str = te.to_string_lossy();
+        if exe_stem_matches(alert_key, &te_str) {
+            return true;
+        }
+    }
     if let Some(ref lp) = entry.launch_path {
         let lp_str = lp.to_string_lossy();
         if exe_stem_matches(alert_key, &lp_str) {
             return true;
         }
     }
+    false
+}
+
+/// Browsers & OS shell hosts whose tray icons (if any) open a tiny background menu rather than
+/// restoring a main app window — clicking them in the Dock should launch a proper window normally.
+fn is_non_tray_wake_host(exe_path: &Path) -> bool {
+    let Some(fname) = exe_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.to_ascii_lowercase())
+    else {
+        return true;
+    };
+    matches!(
+        fname.as_str(),
+        "explorer.exe"
+            | "chrome.exe"
+            | "msedge.exe"
+            | "firefox.exe"
+            | "brave.exe"
+            | "opera.exe"
+            | "vivaldi.exe"
+            | "arc.exe"
+            | "cmd.exe"
+            | "powershell.exe"
+            | "pwsh.exe"
+            | "windowsterminal.exe"
+            | "applicationframehost.exe"
+            | "shellexperiencehost.exe"
+    )
+}
+
+/// Matches a live background system-tray icon (`TrayIconItem`) to a Dock app entry so clicking the
+/// Dock icon (e.g. WeChat, QQ, NetEase Music, Clash, Everything, Feishu, Discord) wakes its hidden
+/// tray window like macOS `applicationShouldHandleReopen` instead of spawning a duplicate `.exe`!
+fn tray_item_matches_dock_entry(tray: &TrayIconItem, entry: &DockAppEntry) -> bool {
+    if entry.is_separator || entry.is_folder || tray.hidden || tray.callback_msg == 0 {
+        return false;
+    }
+    let Some(tray_exe) = tray.exe_path.as_deref() else {
+        return false;
+    };
+    if is_non_tray_wake_host(tray_exe) {
+        return false;
+    }
+
+    // 1. Compare via our universal app identity matcher (`target_exe`, `.exe` `launch_path`, `.exe` `key`)
+    let mut candidates: Vec<&Path> = Vec::with_capacity(3);
+    if let Some(ref te) = entry.target_exe {
+        candidates.push(te.as_path());
+    }
+    if let Some(ref lp) = entry.launch_path {
+        if lp
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("exe"))
+            .unwrap_or(false)
+        {
+            candidates.push(lp.as_path());
+        }
+    }
+    if entry.key.ends_with(".exe") {
+        candidates.push(Path::new(&entry.key));
+    }
+    for cand in candidates {
+        if crate::dock_config::are_same_app_exes(cand, entry.aumid.as_deref(), tray_exe, None) {
+            return true;
+        }
+    }
+
+    // 2. Microsoft Store / MSIX packaged apps (`shell:AppsFolder\<PackageFamilyName>!<AppId>`)
+    //    matching a tray executable running from `...\WindowsApps\<PackageName>_<ver>_..._<PublisherId>\...`
+    if let Some(ref aumid) = entry.aumid {
+        if let Some((pkg_family, _)) = aumid.split_once('!') {
+            if let Some((pkg_name, pub_id)) = pkg_family.rsplit_once('_') {
+                if pkg_name.len() >= 4 && pub_id.len() >= 8 {
+                    let tray_lower = tray_exe.to_string_lossy().to_ascii_lowercase();
+                    let name_needle = format!("\\windowsapps\\{}_", pkg_name.to_ascii_lowercase());
+                    let pub_needle = format!("_{}\\", pub_id.to_ascii_lowercase());
+                    if tray_lower.contains(&name_needle) && tray_lower.contains(&pub_needle) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
     false
 }
 
@@ -7658,6 +7989,7 @@ mod tests {
             is_folder: false,
             is_separator: false,
             launch_path: None,
+            target_exe: None,
             aumid: None,
             windows: Vec::new(),
             is_foreground: false,
@@ -7669,5 +8001,116 @@ mod tests {
             r"c:\program files\tencent\qqnt\qq.exe",
             &dock_qq
         ));
+    }
+
+    #[test]
+    fn matches_tray_apps_for_macos_wake_and_excludes_browsers_and_shell_hosts() {
+        let make_tray = |uid: u32, exe: &str, callback_msg: u32, hidden: bool| TrayIconItem {
+            id: TrayIconId {
+                hwnd_raw: 0x3000 + uid as isize,
+                uid,
+            },
+            pin_key: format!("tray#{}", uid),
+            target_hwnd: HWND((0x3000 + uid as isize) as *mut _),
+            uid,
+            callback_msg,
+            version: 4,
+            guid: None,
+            tooltip: "app".into(),
+            proc_name: "app".into(),
+            exe_path: Some(PathBuf::from(exe)),
+            hidden,
+            pixels: None,
+            last_valid_pixels: None,
+            icon_version: 1,
+            order_seq: uid as u64,
+        };
+        let make_dock_app =
+            |key: &str, launch: &str, target: Option<&str>, aumid: Option<&str>| DockAppEntry {
+                key: key.into(),
+                name: "app".into(),
+                pinned: true,
+                is_folder: false,
+                is_separator: false,
+                launch_path: Some(PathBuf::from(launch)),
+                target_exe: target.map(PathBuf::from),
+                aumid: aumid.map(str::to_string),
+                windows: Vec::new(),
+                is_foreground: false,
+                hover: Spring1D::new(0.0),
+                bounce_t: 0.0,
+                bounce_launch: false,
+            };
+
+        // 1. WeChat 4.x (.lnk inside isolated DockPins -> target_exe matches live tray Weixin.exe!)
+        let weixin_tray = make_tray(1, r"C:\Program Files\Tencent\Weixin\Weixin.exe", 0x0401, false);
+        let weixin_dock = make_dock_app(
+            r"c:\program files\tencent\weixin\weixin.exe",
+            r"C:\Users\u\AppData\Local\DeskPad\DockPins\微信.lnk",
+            Some(r"C:\Program Files\Tencent\Weixin\Weixin.exe"),
+            None,
+        );
+        assert!(tray_item_matches_dock_entry(&weixin_tray, &weixin_dock));
+
+        // 2. Discord Squirrel launcher (`Update.exe`) matches versioned runtime `app-1.0\Discord.exe` tray!
+        let discord_tray = make_tray(
+            2,
+            r"C:\Users\u\AppData\Local\Discord\app-1.0.9275\Discord.exe",
+            0x0401,
+            false,
+        );
+        let discord_dock = make_dock_app(
+            r"c:\users\u\appdata\local\discord\update.exe",
+            r"C:\Users\u\AppData\Local\DeskPad\DockPins\Discord.lnk",
+            Some(r"C:\Users\u\AppData\Local\Discord\Update.exe"),
+            None,
+        );
+        assert!(tray_item_matches_dock_entry(&discord_tray, &discord_dock));
+
+        // 3. Companion tray process (`LZTray.exe`) inside same install root matches `LegionZone.exe`!
+        let lz_tray = make_tray(3, r"C:\Program Files\Lenovo\LegionZone\LZTray.exe", 0x0401, false);
+        let lz_dock = make_dock_app(
+            r"c:\program files\lenovo\legionzone\legionzone.exe",
+            r"C:\Program Files\Lenovo\LegionZone\LegionZone.exe",
+            Some(r"C:\Program Files\Lenovo\LegionZone\LegionZone.exe"),
+            None,
+        );
+        assert!(tray_item_matches_dock_entry(&lz_tray, &lz_dock));
+
+        // 4. Hidden tray icon or non-interactive callback_msg==0 must NEVER match
+        let hidden_weixin = make_tray(4, r"C:\Program Files\Tencent\Weixin\Weixin.exe", 0x0401, true);
+        let nocb_weixin = make_tray(5, r"C:\Program Files\Tencent\Weixin\Weixin.exe", 0, false);
+        assert!(!tray_item_matches_dock_entry(&hidden_weixin, &weixin_dock));
+        assert!(!tray_item_matches_dock_entry(&nocb_weixin, &weixin_dock));
+
+        // 5. Browsers (Chrome) & Explorer must NEVER be diverted to tray-wake!
+        let chrome_tray = make_tray(
+            6,
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            0x0401,
+            false,
+        );
+        let chrome_dock = make_dock_app(
+            r"c:\program files\google\chrome\application\chrome.exe",
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            None,
+        );
+        assert!(!tray_item_matches_dock_entry(&chrome_tray, &chrome_dock));
+
+        // 6. Store / MSIX packaged app matches WindowsApps tray executable via PackageFamilyName!
+        let store_tray = make_tray(
+            7,
+            r"C:\Program Files\WindowsApps\TencentWeChatLimited.forWindows10_3.9.12.0_x64__sdtnhv12ztn7p\WeChatApp.exe",
+            0x0401,
+            false,
+        );
+        let store_dock = make_dock_app(
+            "aumid:tencentwechatlimited.forwindows10_sdtnhv12ztn7p!wechat",
+            r"shell:AppsFolder\TencentWeChatLimited.forWindows10_sdtnhv12ztn7p!WeChat",
+            None,
+            Some("tencentwechatlimited.forwindows10_sdtnhv12ztn7p!wechat"),
+        );
+        assert!(tray_item_matches_dock_entry(&store_tray, &store_dock));
     }
 }
