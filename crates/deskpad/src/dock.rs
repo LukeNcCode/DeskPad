@@ -52,7 +52,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::anim::{Spring1D, VsyncSubscription, WM_VSYNC_TICK};
+use crate::anim::{self, Spring1D, VsyncSubscription, WM_VSYNC_TICK};
 use crate::app_vault;
 use crate::brightness::{self, WM_BRIGHTNESS_UPDATED};
 use crate::connectivity::{self, WM_CONNECTIVITY_UPDATED};
@@ -75,7 +75,7 @@ use crate::status_flyout::{
     FlyoutAnchorEdge, FlyoutKind, SettingsAction, StatusFlyout, TrayFlyoutAction, WM_FLYOUT_CLOSED,
     WM_FLYOUT_SETTINGS_ACTION, WM_FLYOUT_STATUS_CHANGED, WM_FLYOUT_TRAY_ACTION,
 };
-use crate::system_status::{self, SystemStatus, WindowFullscreenTier};
+use crate::system_status::{self, MonitorDescriptor, SystemStatus, WindowFullscreenTier};
 use crate::taskbar_guard::TaskbarGuard;
 use crate::theme;
 use crate::top_bar::{TopBarAction, TopMenuBar, WM_TOPBAR_ACTION};
@@ -132,6 +132,7 @@ extern "system" {
 const WM_POWERBROADCAST: u32 = 0x0218;
 const PBT_APMSUSPEND: usize = 0x0004;
 const PBT_APMRESUMESUSPEND: usize = 0x0007;
+const PBT_APMPOWERSTATUSCHANGE: usize = 0x000A;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 
 const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
@@ -279,6 +280,7 @@ enum PendingContextMenu {
         from_top_bar: bool,
         click_x_dip: Option<f32>,
         toggle_game_exe: Option<String>,
+        anchor_mon: Option<(RECT, f32)>,
     },
 }
 
@@ -294,14 +296,17 @@ struct AppMessageAlert {
 pub struct LiquidGlassDock {
     pub dock_hwnd: HWND,
     pub sentinel_hwnd: HWND,
+    secondary_sentinels: Vec<HWND>,
     ipc_hwnd: HWND,
     taskbar_created_msg: u32,
 
     pub config: DockConfig,
     pub taskbar_guard: TaskbarGuard,
     tracker: WindowTracker,
+    shared_gpu: SharedGpuContext,
     renderer: LiquidGlassRenderer,
 
+    monitors: Vec<MonitorDescriptor>,
     mon_rect: RECT,
     dpi: f32,
     win_left_px: i32,
@@ -378,6 +383,7 @@ pub struct LiquidGlassDock {
 
     pub flyout: Option<Box<StatusFlyout>>,
     pub top_bar: Option<Box<TopMenuBar>>,
+    secondary_top_bars: Vec<Box<TopMenuBar>>,
     pub context_menu: Option<Box<AcrylicContextMenu>>,
     flyout_closed_at: Option<Instant>,
     preview: PreviewPopup,
@@ -425,7 +431,9 @@ impl LiquidGlassDock {
                 ..Default::default()
             });
 
-            let (mon_rect, dpi) = primary_monitor_info();
+            let monitors = system_status::enumerate_all_monitors();
+            let primary = monitors[0];
+            let (mon_rect, dpi) = (primary.rect, primary.dpi);
             let scale = dpi / 96.0;
             let init_canvas_h_dip = (config.dock_icon_size_dip.clamp(30.0, 50.0) + 22.0) + 56.0;
             let init_w_px = (960.0 * scale) as i32;
@@ -577,12 +585,15 @@ impl LiquidGlassDock {
             let mut dock = Box::new(Self {
                 dock_hwnd,
                 sentinel_hwnd,
+                secondary_sentinels: Vec::new(),
                 ipc_hwnd,
                 taskbar_created_msg,
                 config,
                 taskbar_guard,
                 tracker,
+                shared_gpu: shared_gpu.clone(),
                 renderer,
+                monitors,
                 mon_rect,
                 dpi,
                 win_left_px: init_x,
@@ -651,6 +662,7 @@ impl LiquidGlassDock {
                 pending_launch_focus: None,
                 flyout,
                 top_bar,
+                secondary_top_bars: Vec::new(),
                 context_menu,
                 flyout_closed_at: None,
                 preview: PreviewPopup {
@@ -680,12 +692,12 @@ impl LiquidGlassDock {
             }
 
             dock.refresh_running_apps();
+            dock.sync_power_saver_mode();
             dock.apply_config_state();
             dock.sync_spotlight_hotkey();
             dock.sync_control_states_ui();
-            if let Some(ref mut tb) = dock.top_bar {
-                tb.set_status(dock.status.clone());
-            }
+            let init_status = dock.status.clone();
+            dock.for_each_top_bar_mut(|tb| tb.set_status(init_status.clone()));
             dock.sync_top_bar_live_state();
             dock.sync_adaptive_theme();
 
@@ -706,12 +718,234 @@ impl LiquidGlassDock {
         }
     }
 
-    pub fn apply_config_state(&mut self) {
+    fn primary_monitor(&self) -> MonitorDescriptor {
+        self.monitors.first().copied().unwrap_or_else(|| {
+            let (rect, dpi) = primary_monitor_info();
+            MonitorDescriptor {
+                rect,
+                dpi,
+                is_primary: true,
+            }
+        })
+    }
+
+    fn for_each_top_bar_mut(&mut self, mut f: impl FnMut(&mut TopMenuBar)) {
         if let Some(ref mut tb) = self.top_bar {
-            tb.set_enabled(self.config.enabled && self.config.top_bar_enabled);
+            f(tb);
         }
+        for tb in &mut self.secondary_top_bars {
+            f(tb);
+        }
+    }
+
+    fn top_bar_bottom_for_monitor(&self, mon_rect: RECT, dpi: f32) -> i32 {
+        if let Some(ref tb) = self.top_bar {
+            if tb.mon_rect() == mon_rect {
+                return tb.bar_bottom_screen_y();
+            }
+        }
+        for tb in &self.secondary_top_bars {
+            if tb.mon_rect() == mon_rect {
+                return tb.bar_bottom_screen_y();
+            }
+        }
+        mon_rect.top + (30.0 * (dpi / 96.0)).round() as i32
+    }
+
+    /// Synchronizes deep battery power-saver across BOTH the VSync cadence engine (`anim.rs`)
+    /// and the Liquid Glass backdrop pipeline (`liquid_glass.rs`):
+    /// - Battery + saver ON: exact integer VSync stride (e.g. 240Hz -> 120Hz) + static GDI Liquid
+    ///   Glass refraction (drops ~19 MiB full-screen DXGI mirror, zero VRAM churn on battery!).
+    /// - AC power (or saver OFF): full native refresh rate + real-time DXGI desktop refraction.
+    fn sync_power_saver_mode(&mut self) {
+        let eco = !self.status.plugged_in && self.config.battery_saver_dock_fps;
+        anim::set_battery_power_saver(eco);
+        self.renderer.set_static_backdrop_only(eco);
+        if self.vis == DockVisibility::Shown && !self.anim_timer_fast {
+            self.set_anim_timer_idle();
+        }
+    }
+
+    /// Synchronizes secondary monitor Top Menu Bars with `self.monitors[1..]`.
+    /// On single-monitor setups (or when `multi_monitor_top_bar` is OFF), guarantees zero extra
+    /// windows and zero extra VRAM allocation!
+    fn sync_secondary_top_bars(&mut self) {
+        let want_secondary = self.config.enabled
+            && self.config.top_bar_enabled
+            && self.config.multi_monitor_top_bar
+            && self.monitors.len() > 1;
+        if !want_secondary {
+            for tb in &mut self.secondary_top_bars {
+                tb.restore_on_exit();
+            }
+            self.secondary_top_bars.clear();
+            return;
+        }
+
+        let target_mons: Vec<MonitorDescriptor> = self.monitors[1..].to_vec();
+        let mut existing = std::mem::take(&mut self.secondary_top_bars);
+        let mut next = Vec::with_capacity(target_mons.len());
+        let mut created_any = false;
+
+        let status = self.status.clone();
+        let tray_len = self.tray_icons.len();
+        let pinned_trays = self.pinned_tray_icons.clone();
+        let has_hidden_alert = has_collapsed_tray_alert(
+            &self.message_alerts,
+            &self.tray_icons,
+            &self.pinned_tray_icons,
+        );
+        let conn = connectivity::get_cached_snapshot().summary;
+        let bright = brightness::get_cached_snapshot();
+        let media = media_control::get_cached_snapshot();
+        let perf = perf_monitor::get_cached_snapshot();
+
+        for m in target_mons {
+            if let Some(pos) = existing.iter().position(|tb| tb.mon_rect() == m.rect) {
+                let mut tb = existing.remove(pos);
+                if (tb.dpi() - m.dpi).abs() >= 0.5 {
+                    tb.update_monitor(m.rect, m.dpi);
+                }
+                tb.set_enabled(true);
+                tb.set_auto_hide_in_fullscreen(self.config.top_bar_auto_hide_in_fullscreen);
+                tb.set_show_perf_monitor(self.config.top_bar_show_perf_monitor);
+                next.push(tb);
+            } else if let Ok(mut tb) = TopMenuBar::create(
+                &self.shared_gpu,
+                self.dock_hwnd,
+                m.rect,
+                m.dpi,
+                true,
+                self.config.top_bar_auto_hide_in_fullscreen,
+                self.config.top_bar_show_perf_monitor,
+                self.allow_global_hooks,
+            ) {
+                tb.set_status(status.clone());
+                tb.set_tray_state(tray_len, pinned_trays.clone());
+                tb.set_tray_alert(has_hidden_alert);
+                tb.set_control_states(self.keep_awake, self.do_not_disturb);
+                tb.set_connectivity(conn.clone());
+                tb.set_brightness(bright.available, bright.percent);
+                tb.set_media(media.clone());
+                tb.set_perf(perf);
+                tb.set_launchpad_open(self.launchpad_open);
+                next.push(tb);
+                created_any = true;
+            }
+        }
+
+        for mut obsolete in existing {
+            obsolete.restore_on_exit();
+        }
+        self.secondary_top_bars = next;
+        if created_any {
+            if let Some(ref proxy) = self.tray_proxy {
+                proxy.ensure_topmost();
+            }
+        }
+    }
+
+    fn destroy_secondary_sentinels(&mut self) {
+        unsafe {
+            for hwnd in self.secondary_sentinels.drain(..) {
+                if !hwnd.is_invalid() {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
+        }
+    }
+
+    fn sync_secondary_sentinels(&mut self) {
+        self.destroy_secondary_sentinels();
+        if !self.config.enabled
+            || !self.config.auto_hide
+            || !self.config.dock_follow_cursor_monitor
+            || self.monitors.len() <= 1
+        {
+            return;
+        }
+        let self_ptr = self as *mut LiquidGlassDock as isize;
+        unsafe {
+            let Ok(hinst) = GetModuleHandleW(None) else {
+                return;
+            };
+            for m in self.monitors.iter().skip(1) {
+                if let Ok(hwnd) = CreateWindowExW(
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+                    SENTINEL_CLASS,
+                    w!("DeskPad Secondary Sentinel"),
+                    WS_POPUP,
+                    m.rect.left,
+                    m.rect.bottom - 3,
+                    (m.rect.right - m.rect.left).max(1),
+                    3,
+                    None,
+                    None,
+                    hinst,
+                    None,
+                ) {
+                    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 1, LWA_ALPHA);
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, self_ptr);
+                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    self.secondary_sentinels.push(hwnd);
+                }
+            }
+        }
+    }
+
+    /// Seamlessly relocates the Liquid Glass Dock onto another connected monitor (`mon`) with exact
+    /// per-monitor DPI scaling and fresh Liquid Glass backdrop capture.
+    fn switch_dock_to_monitor(&mut self, mon: MonitorDescriptor) {
+        if self.mon_rect == mon.rect && (self.dpi - mon.dpi).abs() < 0.5 {
+            return;
+        }
+        self.mon_rect = mon.rect;
+        self.dpi = mon.dpi;
+        self.hide_preview();
+        self.renderer.end_capture_session();
+        if !self.is_flyout_open() {
+            if let Some(ref mut f) = self.flyout {
+                f.update_dpi(mon.dpi);
+            }
+        }
+        if !self.is_context_menu_open() {
+            if let Some(ref mut cm) = self.context_menu {
+                cm.update_dpi(mon.dpi);
+            }
+        }
+        self.update_dock_window_geometry();
+    }
+
+    pub fn set_multi_monitor_top_bar(&mut self, enabled: bool) {
+        self.config.multi_monitor_top_bar = enabled;
+        self.config.save();
+        self.monitors = system_status::enumerate_all_monitors();
+        self.sync_secondary_top_bars();
+        self.sync_top_bar_live_state();
+        self.sync_adaptive_theme();
+    }
+
+    pub fn set_dock_follow_cursor_monitor(&mut self, enabled: bool) {
+        self.config.dock_follow_cursor_monitor = enabled;
+        self.config.save();
+        self.monitors = system_status::enumerate_all_monitors();
+        self.sync_secondary_sentinels();
+        if !enabled {
+            let primary = self.primary_monitor();
+            self.switch_dock_to_monitor(primary);
+        }
+    }
+
+    pub fn apply_config_state(&mut self) {
+        let tb_on = self.config.enabled && self.config.top_bar_enabled;
+        if let Some(ref mut tb) = self.top_bar {
+            tb.set_enabled(tb_on);
+        }
+        self.sync_secondary_top_bars();
         if !self.config.enabled {
             self.hide_immediately();
+            self.destroy_secondary_sentinels();
             unsafe {
                 let _ = ShowWindow(self.sentinel_hwnd, SW_HIDE);
             }
@@ -732,6 +966,7 @@ impl LiquidGlassDock {
         }
 
         self.update_dock_window_geometry();
+        self.sync_secondary_sentinels();
         self.position_sentinel();
         if self.config.auto_hide {
             unsafe {
@@ -753,15 +988,19 @@ impl LiquidGlassDock {
     pub fn set_top_bar_enabled(&mut self, enabled: bool) {
         self.config.top_bar_enabled = enabled;
         self.config.save();
+        let active = self.config.enabled && enabled;
         if let Some(ref mut tb) = self.top_bar {
-            tb.set_enabled(self.config.enabled && enabled);
-            if self.config.enabled && enabled {
+            tb.set_enabled(active);
+            if active {
                 tb.set_status(self.status.clone());
                 tb.set_tray_state(self.tray_icons.len(), self.pinned_tray_icons.clone());
             }
         }
-        if self.config.enabled && enabled {
+        self.sync_secondary_top_bars();
+        if active {
             self.sync_alerts_ui();
+            self.sync_top_bar_live_state();
+            self.sync_adaptive_theme();
             if self.config.top_bar_show_perf_monitor {
                 perf_monitor::request_async_refresh(self.dock_hwnd);
             }
@@ -777,17 +1016,13 @@ impl LiquidGlassDock {
     pub fn set_top_bar_auto_hide_in_fullscreen(&mut self, auto_hide: bool) {
         self.config.top_bar_auto_hide_in_fullscreen = auto_hide;
         self.config.save();
-        if let Some(ref mut tb) = self.top_bar {
-            tb.set_auto_hide_in_fullscreen(auto_hide);
-        }
+        self.for_each_top_bar_mut(|tb| tb.set_auto_hide_in_fullscreen(auto_hide));
     }
 
     pub fn set_top_bar_show_perf_monitor(&mut self, show: bool) {
         self.config.top_bar_show_perf_monitor = show;
         self.config.save();
-        if let Some(ref mut tb) = self.top_bar {
-            tb.set_show_perf_monitor(show);
-        }
+        self.for_each_top_bar_mut(|tb| tb.set_show_perf_monitor(show));
         if show && self.is_top_bar_active() {
             perf_monitor::request_async_refresh(self.dock_hwnd);
         } else {
@@ -951,7 +1186,7 @@ impl LiquidGlassDock {
         self.panel_light_theme
     }
 
-    fn tick_hot_corners(&mut self, pt: POINT, tier: WindowFullscreenTier) {
+    fn tick_hot_corners(&mut self, pt: POINT, m: RECT, tier: WindowFullscreenTier) {
         // Stay 100% silent in fullscreen games, during UI menus/flyouts, during drags, or when DeskPad itself is focused
         if tier == WindowFullscreenTier::GameFullscreen
             || self.launchpad_open
@@ -983,7 +1218,6 @@ impl LiquidGlassDock {
             }
         }
 
-        let m = self.mon_rect;
         let zone = 10;
         let hysteresis = 28;
         let active_corner: Option<u8> = if pt.x <= m.left + zone && pt.y <= m.top + zone {
@@ -1106,11 +1340,11 @@ impl LiquidGlassDock {
     }
 
     fn sync_control_states_ui(&mut self) {
-        if let Some(ref mut tb) = self.top_bar {
-            tb.set_control_states(self.keep_awake, self.do_not_disturb);
-        }
+        let keep = self.keep_awake;
+        let dnd = self.do_not_disturb;
+        self.for_each_top_bar_mut(|tb| tb.set_control_states(keep, dnd));
         if let Some(ref mut f) = self.flyout {
-            f.set_control_states(self.keep_awake, self.do_not_disturb);
+            f.set_control_states(keep, dnd);
         }
     }
 
@@ -1169,11 +1403,7 @@ impl LiquidGlassDock {
     pub fn open_settings_panel(&mut self) {
         let top_active = self.is_top_bar_active();
         if top_active {
-            let bar_y = self
-                .top_bar
-                .as_ref()
-                .map(|tb| tb.bar_bottom_screen_y())
-                .unwrap_or(self.mon_rect.top + 36);
+            let bar_y = self.top_bar_bottom_for_monitor(self.mon_rect, self.dpi);
             let cx = (self.mon_rect.left + self.mon_rect.right) / 2;
             if let Some(ref mut f) = self.flyout {
                 f.set_settings_config(self.config.clone());
@@ -1193,7 +1423,7 @@ impl LiquidGlassDock {
     }
 
     pub fn restore_on_exit(&mut self) {
-        // Release keyboard hook, Spotlight hotkey, Keep-Awake, TopMenuBar AppBar & Shell_TrayWnd proxy first!
+        // Release keyboard hook, Spotlight hotkey, Keep-Awake, TopMenuBar AppBars & Shell_TrayWnd proxy first!
         if self.keep_awake {
             self.keep_awake = false;
             system_status::set_keep_awake(false);
@@ -1209,6 +1439,11 @@ impl LiquidGlassDock {
         if let Some(ref mut tb) = self.top_bar {
             tb.restore_on_exit();
         }
+        for tb in &mut self.secondary_top_bars {
+            tb.restore_on_exit();
+        }
+        self.secondary_top_bars.clear();
+        self.destroy_secondary_sentinels();
         self.tray_proxy = None;
         self.hide_preview();
         self.hide_immediately();
@@ -1256,22 +1491,38 @@ impl LiquidGlassDock {
         }
     }
 
-    /// Re-syncs all surfaces cleanly after monitor hot-plug, resolution change, or DPI scale change.
+    /// Re-syncs all surfaces cleanly after monitor hot-plug, disconnect, resolution change, or DPI change.
     pub fn handle_display_or_dpi_change(&mut self) {
-        let (mon, dpi) = primary_monitor_info();
-        self.mon_rect = mon;
-        self.dpi = dpi;
+        self.monitors = system_status::enumerate_all_monitors();
+        let primary = self.primary_monitor();
+
+        // Keep Dock on its current monitor if it is still connected (updating its DPI);
+        // otherwise recover smoothly back onto the primary monitor!
+        let target_dock_mon = if self.config.dock_follow_cursor_monitor {
+            self.monitors
+                .iter()
+                .copied()
+                .find(|m| m.rect == self.mon_rect)
+                .unwrap_or(primary)
+        } else {
+            primary
+        };
+        self.mon_rect = target_dock_mon.rect;
+        self.dpi = target_dock_mon.dpi;
+
         if let Some(ref mut tb) = self.top_bar {
-            tb.update_monitor(mon, dpi);
+            tb.update_monitor(primary.rect, primary.dpi);
         }
+        self.sync_secondary_top_bars();
         if let Some(ref mut f) = self.flyout {
-            f.update_dpi(dpi);
+            f.update_dpi(self.dpi);
         }
         if let Some(ref mut cm) = self.context_menu {
-            cm.update_dpi(dpi);
+            cm.update_dpi(self.dpi);
         }
         self.hide_preview();
         self.renderer.end_capture_session();
+        self.sync_secondary_sentinels();
         self.position_sentinel();
         self.update_dock_window_geometry();
         if self.vis == DockVisibility::Shown {
@@ -1279,6 +1530,8 @@ impl LiquidGlassDock {
                 .begin_capture_session(self.win_left_px, self.win_top_px, false);
             self.request_render();
         }
+        self.sync_top_bar_live_state();
+        self.sync_adaptive_theme();
         if let Some(ref mut proxy) = self.tray_proxy {
             proxy.sync_explorer_props();
         }
@@ -1288,7 +1541,7 @@ impl LiquidGlassDock {
     }
 
     /// Full self-healing pass after laptop sleep / Modern Standby / hibernate resume or lock-screen unlock:
-    /// re-hides native taskbar if Explorer popped it back, restores TopMenuBar AppBar & Acrylic,
+    /// re-hides native taskbar if Explorer popped it back, restores TopMenuBar AppBars & Acrylic,
     /// re-pins TrayProxy Z-order, resets stale DXGI output duplication, and refreshes system telemetry.
     fn recover_after_wake(&mut self) {
         hotkey_hook::reset_state();
@@ -1298,9 +1551,7 @@ impl LiquidGlassDock {
         }
         self.handle_display_or_dpi_change();
         self.taskbar_guard.on_explorer_restarted();
-        if let Some(ref mut tb) = self.top_bar {
-            tb.on_explorer_restarted();
-        }
+        self.for_each_top_bar_mut(|tb| tb.on_explorer_restarted());
         if let Some(ref mut proxy) = self.tray_proxy {
             proxy.on_explorer_restarted();
             proxy.request_refresh();
@@ -1310,9 +1561,9 @@ impl LiquidGlassDock {
             }
         }
         self.status = system_status::query_system_status();
-        if let Some(ref mut tb) = self.top_bar {
-            tb.set_status(self.status.clone());
-        }
+        let status_clone = self.status.clone();
+        self.for_each_top_bar_mut(|tb| tb.set_status(status_clone.clone()));
+        self.sync_power_saver_mode();
         self.refresh_running_apps();
         self.sync_desktop_docked_state();
         self.sync_top_bar_live_state();
@@ -1334,16 +1585,12 @@ impl LiquidGlassDock {
         self.launchpad_open = true;
         self.docked_on_desktop = false;
         self.hide_immediately();
-        if let Some(ref mut tb) = self.top_bar {
-            tb.set_launchpad_open(true);
-        }
+        self.for_each_top_bar_mut(|tb| tb.set_launchpad_open(true));
     }
 
     pub fn on_launchpad_closed(&mut self) {
         self.launchpad_open = false;
-        if let Some(ref mut tb) = self.top_bar {
-            tb.set_launchpad_open(false);
-        }
+        self.for_each_top_bar_mut(|tb| tb.set_launchpad_open(false));
         if self.config.enabled && !self.config.auto_hide {
             self.show_dock();
         } else {
@@ -1392,16 +1639,32 @@ impl LiquidGlassDock {
     }
 
     fn position_sentinel(&self) {
+        let primary_rect = self.primary_monitor().rect;
         unsafe {
             let _ = SetWindowPos(
                 self.sentinel_hwnd,
                 HWND_TOPMOST,
-                self.mon_rect.left,
-                self.mon_rect.bottom - 3,
-                self.mon_rect.right - self.mon_rect.left,
+                primary_rect.left,
+                primary_rect.bottom - 3,
+                (primary_rect.right - primary_rect.left).max(1),
                 3,
                 SWP_NOACTIVATE,
             );
+            for (hwnd, mon) in self
+                .secondary_sentinels
+                .iter()
+                .zip(self.monitors.iter().skip(1))
+            {
+                let _ = SetWindowPos(
+                    *hwnd,
+                    HWND_TOPMOST,
+                    mon.rect.left,
+                    mon.rect.bottom - 3,
+                    (mon.rect.right - mon.rect.left).max(1),
+                    3,
+                    SWP_NOACTIVATE,
+                );
+            }
         }
     }
 
@@ -1748,9 +2011,9 @@ impl LiquidGlassDock {
                 self.config.pinned_tray_keys.clone(),
             );
         }
-        if let Some(ref mut tb) = self.top_bar {
-            tb.set_tray_state(self.tray_icons.len(), self.pinned_tray_icons.clone());
-        }
+        let tray_len = self.tray_icons.len();
+        let pinned_trays = self.pinned_tray_icons.clone();
+        self.for_each_top_bar_mut(|tb| tb.set_tray_state(tray_len, pinned_trays.clone()));
         self.sync_alerts_ui();
         if pinned_count_changed && self.shows_inline_status() {
             self.update_dock_window_geometry();
@@ -2206,11 +2469,20 @@ impl LiquidGlassDock {
     }
 
     fn own_hwnds(&self) -> Vec<HWND> {
-        let mut v = vec![self.dock_hwnd, self.sentinel_hwnd, self.preview.hwnd];
+        let mut v = Vec::with_capacity(
+            6 + self.secondary_top_bars.len() + self.secondary_sentinels.len(),
+        );
+        v.push(self.dock_hwnd);
+        v.push(self.sentinel_hwnd);
+        v.extend(self.secondary_sentinels.iter().copied());
+        v.push(self.preview.hwnd);
         if let Some(ref f) = self.flyout {
             v.push(f.hwnd);
         }
         if let Some(ref tb) = self.top_bar {
+            v.push(tb.hwnd);
+        }
+        for tb in &self.secondary_top_bars {
             v.push(tb.hwnd);
         }
         if let Some(ref cm) = self.context_menu {
@@ -2266,71 +2538,101 @@ impl LiquidGlassDock {
         }
 
         let popup_open = self.is_flyout_open() || self.is_context_menu_open();
-        if let Some(ref mut tb) = self.top_bar {
-            // Freeze live top-strip luma sampling while a Flyout or ContextMenu hangs right below the TopBar
-            // so the popup itself (or its shadow) can NEVER cause the TopBar's auto theme to wobble!
-            if self.config.theme_mode == ThemeMode::Auto && popup_open {
-                return;
-            }
-            let luma = if self.config.theme_mode == ThemeMode::Auto
-                && self.config.top_bar_enabled
-                && !self.launchpad_open
-            {
-                let sample_y = self.mon_rect.top + tb.bar_height_px() + 2;
-                system_status::sample_screen_strip_luma(self.mon_rect, sample_y)
+        // Freeze live top-strip luma sampling while a Flyout or ContextMenu hangs right below a TopBar
+        // so the popup itself (or its shadow) can NEVER cause the TopBar's auto theme to wobble!
+        if self.config.theme_mode == ThemeMode::Auto && popup_open {
+            return;
+        }
+        let theme_mode = self.config.theme_mode;
+        let top_bar_enabled = self.config.top_bar_enabled;
+        let launchpad_open = self.launchpad_open;
+        self.for_each_top_bar_mut(|tb| {
+            let luma = if theme_mode == ThemeMode::Auto && top_bar_enabled && !launchpad_open {
+                let m = tb.mon_rect();
+                let sample_y = m.top + tb.bar_height_px() + 2;
+                system_status::sample_screen_strip_luma(m, sample_y)
             } else {
                 None
             };
             let tb_light = theme::resolve_topbar_is_light(
-                self.config.theme_mode,
+                theme_mode,
                 tb.is_light_theme(),
                 luma,
                 sys_light,
             );
             tb.set_light_theme(tb_light);
-        }
+        });
     }
 
-    /// Synchronizes Top Menu Bar visibility/Z-order, active foreground app label, and WinKeyHook
-    /// game state in a single unified pass (zero duplicate OS queries!).
+    /// Synchronizes Top Menu Bar visibility/Z-order (independently per connected monitor!),
+    /// active foreground app label, and WinKeyHook game state in a single unified pass.
     fn sync_top_bar_live_state(&mut self) {
         let own = self.own_hwnds();
-        let tier = system_status::classify_foreground_window(
+        let (fg_tier, fg_mon) = system_status::classify_foreground_window_with_monitor(
             &own,
             &self.config.game_fullscreen_blacklist,
         );
         let keep_open = self.top_bar_ui_active();
-        hotkey_hook::set_game_fullscreen_active(tier == WindowFullscreenTier::GameFullscreen);
-        if let Some(ref mut tb) = self.top_bar {
+        hotkey_hook::set_game_fullscreen_active(fg_tier == WindowFullscreenTier::GameFullscreen);
+        let (label, exe_lower) = system_status::query_foreground_app_label(&own);
+        self.for_each_top_bar_mut(|tb| {
+            let mon_tier =
+                system_status::fullscreen_tier_for_monitor(fg_tier, fg_mon, tb.mon_rect());
             tb.set_fullscreen_state(
-                tier == WindowFullscreenTier::GameFullscreen,
-                tier == WindowFullscreenTier::BorderlessFullscreen,
+                mon_tier == WindowFullscreenTier::GameFullscreen,
+                mon_tier == WindowFullscreenTier::BorderlessFullscreen,
                 keep_open,
             );
-            let (label, exe_lower) = system_status::query_foreground_app_label(&own);
-            tb.set_active_app(label, exe_lower);
-        }
+            tb.set_active_app(label.clone(), exe_lower.clone());
+        });
     }
 
     fn is_flyout_open(&self) -> bool {
         self.flyout.as_ref().map(|f| f.is_open()).unwrap_or(false)
     }
 
-    fn on_sentinel_mouse_move(&mut self) {
+    fn monitor_for_sentinel(&self, sentinel_hwnd: HWND) -> MonitorDescriptor {
+        if sentinel_hwnd == self.sentinel_hwnd {
+            return self.primary_monitor();
+        }
+        if let Some(idx) = self
+            .secondary_sentinels
+            .iter()
+            .position(|&h| h == sentinel_hwnd)
+        {
+            if let Some(&m) = self.monitors.get(idx + 1) {
+                return m;
+            }
+        }
+        self.primary_monitor()
+    }
+
+    fn on_sentinel_mouse_move(&mut self, sentinel_hwnd: HWND) {
         if !self.config.enabled || !self.config.auto_hide || self.taskbar_guard.is_tray_peeking() {
             return;
         }
-        match system_status::classify_foreground_window(
+        let target_mon = self.monitor_for_sentinel(sentinel_hwnd);
+        if !self.config.dock_follow_cursor_monitor && !target_mon.is_primary {
+            return;
+        }
+        let (fg_tier, fg_mon) = system_status::classify_foreground_window_with_monitor(
             &self.own_hwnds(),
             &self.config.game_fullscreen_blacklist,
-        ) {
+        );
+        match system_status::fullscreen_tier_for_monitor(fg_tier, fg_mon, target_mon.rect) {
             WindowFullscreenTier::GameFullscreen => return,
             WindowFullscreenTier::BorderlessFullscreen => {
-                // Fullscreen video / F11 browser: use macOS two-stage edge guard so video progress bars never misfire!
+                // Fullscreen video / F11 browser on this monitor: use macOS two-stage edge guard!
                 self.tick_edge_watch();
                 return;
             }
             WindowFullscreenTier::Normal => {}
+        }
+        if target_mon.rect != self.mon_rect {
+            if self.is_flyout_open() || self.is_context_menu_open() || self.drag.is_some() {
+                return;
+            }
+            self.switch_dock_to_monitor(target_mon);
         }
         match self.vis {
             DockVisibility::Hidden => {
@@ -2346,58 +2648,91 @@ impl LiquidGlassDock {
         }
     }
 
-    /// Passive zero-hook bottom-edge watcher (80ms interval, <0.01% CPU):
+    /// Passive zero-hook multi-monitor bottom-edge watcher (80ms interval, <0.01% CPU):
+    /// - Drives per-monitor TopBar fullscreen isolation across primary + all secondary displays.
     /// - Solves fullscreen apps (Bilibili/YouTube/Chrome F11/PotPlayer) covering `sentinel_hwnd` in Z-order!
-    /// - Implements true macOS two-stage fullscreen summon (prevents video progress bar conflicts):
-    ///   1) Hold cursor against the extreme bottom 1px edge (`y >= bottom - 1`) for 360ms, OR
-    ///   2) Push bottom edge -> lift slightly (>8px) -> push bottom edge again within 850ms (instant summon!).
-    /// - Stays 100% silent in 3D / Steam / Epic / FPS games (`GameFullscreen`).
+    /// - Implements true macOS two-stage fullscreen summon + multi-monitor cursor-following Dock.
+    /// - Stays 100% silent on any monitor running a 3D / Steam / Epic / FPS game (`GameFullscreen`).
     fn tick_edge_watch(&mut self) {
         // Keep Shell_TrayWnd proxy pinned at Z-rank #1 (~2µs O(1) check) and auto-recover missed icons!
         self.guard_tray_zorder();
 
-        // Always sync the pure-atomic game flag for WinKeyHook + TopBar non-game fullscreen Z-order!
+        // Always sync the pure-atomic game flag for WinKeyHook + per-monitor TopBar fullscreen state!
         let own = self.own_hwnds();
-        let tier = system_status::classify_foreground_window(
+        let (fg_tier, fg_mon) = system_status::classify_foreground_window_with_monitor(
             &own,
             &self.config.game_fullscreen_blacklist,
         );
         let keep_open = self.top_bar_ui_active();
-        hotkey_hook::set_game_fullscreen_active(tier == WindowFullscreenTier::GameFullscreen);
-        if let Some(ref mut tb) = self.top_bar {
+        hotkey_hook::set_game_fullscreen_active(fg_tier == WindowFullscreenTier::GameFullscreen);
+        self.for_each_top_bar_mut(|tb| {
+            let mon_tier =
+                system_status::fullscreen_tier_for_monitor(fg_tier, fg_mon, tb.mon_rect());
             tb.set_fullscreen_state(
-                tier == WindowFullscreenTier::GameFullscreen,
-                tier == WindowFullscreenTier::BorderlessFullscreen,
+                mon_tier == WindowFullscreenTier::GameFullscreen,
+                mon_tier == WindowFullscreenTier::BorderlessFullscreen,
                 keep_open,
             );
-        }
+        });
 
         let mut pt = POINT::default();
         if unsafe { GetCursorPos(&mut pt) }.is_err() {
             return;
         }
 
-        // Piggyback macOS Hot Corners onto this existing 80ms passive check (0 extra hooks, 0 extra timers!)
+        let cursor_mon = system_status::monitor_containing_point(&self.monitors, pt);
+        // Piggyback macOS Hot Corners on the cursor's active monitor (0 extra hooks, 0 extra timers!)
         if self.config.hot_corners.any_enabled() {
-            self.tick_hot_corners(pt, tier);
+            let hc_rect = cursor_mon.map(|m| m.rect).unwrap_or(self.mon_rect);
+            let hc_tier = system_status::fullscreen_tier_for_monitor(fg_tier, fg_mon, hc_rect);
+            self.tick_hot_corners(pt, hc_rect, hc_tier);
         }
 
-        if !self.config.enabled || !self.config.auto_hide || self.taskbar_guard.is_tray_peeking() {
+        if !self.config.enabled || self.taskbar_guard.is_tray_peeking() {
             self.fs_arm_since = None;
             self.fs_first_tap_at = None;
             self.fs_lifted_since_tap = false;
             return;
         }
+
+        let target_mon = if self.config.dock_follow_cursor_monitor {
+            cursor_mon.unwrap_or_else(|| self.primary_monitor())
+        } else {
+            self.primary_monitor()
+        };
+        let target_tier =
+            system_status::fullscreen_tier_for_monitor(fg_tier, fg_mon, target_mon.rect);
+
+        let in_x = pt.x >= target_mon.rect.left && pt.x <= target_mon.rect.right;
+        let at_extreme_bottom =
+            in_x && pt.y >= target_mon.rect.bottom - 1 && pt.y <= target_mon.rect.bottom + 2;
+        let at_normal_bottom = point_in_bottom_trigger_strip(pt, target_mon.rect);
+
+        // Even when Dock is already visible (always-shown OR docked on Desktop), pushing the bottom
+        // edge of ANOTHER connected monitor effortlessly summons the Dock over to that display!
         if self.vis == DockVisibility::Shown {
             self.fs_arm_since = None;
             self.fs_first_tap_at = None;
             self.fs_lifted_since_tap = false;
+            if self.config.dock_follow_cursor_monitor
+                && target_mon.rect != self.mon_rect
+                && at_normal_bottom
+                && target_tier == WindowFullscreenTier::Normal
+                && !self.is_flyout_open()
+                && !self.is_context_menu_open()
+                && self.drag.is_none()
+            {
+                self.switch_dock_to_monitor(target_mon);
+            }
             return;
         }
-        let in_x = pt.x >= self.mon_rect.left && pt.x <= self.mon_rect.right;
-        let at_extreme_bottom =
-            in_x && pt.y >= self.mon_rect.bottom - 1 && pt.y <= self.mon_rect.bottom + 2;
-        let at_normal_bottom = point_in_bottom_trigger_strip(pt, self.mon_rect);
+
+        if !self.config.auto_hide {
+            self.fs_arm_since = None;
+            self.fs_first_tap_at = None;
+            self.fs_lifted_since_tap = false;
+            return;
+        }
 
         if !at_normal_bottom {
             self.fs_arm_since = None;
@@ -2405,14 +2740,14 @@ impl LiquidGlassDock {
                 if t.elapsed() > Duration::from_millis(850) {
                     self.fs_first_tap_at = None;
                     self.fs_lifted_since_tap = false;
-                } else if pt.y < self.mon_rect.bottom - 8 {
+                } else if pt.y < target_mon.rect.bottom - 8 {
                     self.fs_lifted_since_tap = true;
                 }
             }
             return;
         }
 
-        match tier {
+        match target_tier {
             WindowFullscreenTier::GameFullscreen => {
                 self.fs_arm_since = None;
                 self.fs_first_tap_at = None;
@@ -2423,6 +2758,9 @@ impl LiquidGlassDock {
                 self.fs_arm_since = None;
                 self.fs_first_tap_at = None;
                 self.fs_lifted_since_tap = false;
+                if target_mon.rect != self.mon_rect {
+                    self.switch_dock_to_monitor(target_mon);
+                }
                 if self.vis == DockVisibility::Hidden {
                     self.vis = DockVisibility::Arming;
                     self.arm_since = Some(Instant::now());
@@ -2446,6 +2784,7 @@ impl LiquidGlassDock {
                     self.fs_arm_since = None;
                     self.fs_first_tap_at = None;
                     self.fs_lifted_since_tap = false;
+                    self.switch_dock_to_monitor(target_mon);
                     self.show_dock();
                     return;
                 }
@@ -2464,6 +2803,7 @@ impl LiquidGlassDock {
                         self.fs_arm_since = None;
                         self.fs_first_tap_at = None;
                         self.fs_lifted_since_tap = false;
+                        self.switch_dock_to_monitor(target_mon);
                         self.show_dock();
                     }
                     _ => {}
@@ -4328,11 +4668,14 @@ impl LiquidGlassDock {
     }
 
     fn handle_top_bar_actions(&mut self) {
-        let actions = self
+        let mut actions = self
             .top_bar
             .as_ref()
             .map(|tb| tb.take_actions())
             .unwrap_or_default();
+        for tb in &self.secondary_top_bars {
+            actions.extend(tb.take_actions());
+        }
         for act in actions {
             match act {
                 TopBarAction::OpenWindowsSettings => {
@@ -4343,6 +4686,8 @@ impl LiquidGlassDock {
                     kind,
                     anchor_screen_cx,
                     bar_bottom_screen_y,
+                    mon_rect,
+                    dpi,
                 } => {
                     if kind == FlyoutKind::Tray {
                         if let Some(ref proxy) = self.tray_proxy {
@@ -4361,8 +4706,8 @@ impl LiquidGlassDock {
                             FlyoutAnchorEdge::Top,
                             anchor_screen_cx,
                             bar_bottom_screen_y,
-                            self.mon_rect,
-                            self.dpi,
+                            mon_rect,
+                            dpi,
                         );
                     }
                 }
@@ -4382,9 +4727,8 @@ impl LiquidGlassDock {
                     let step = if delta > 0 { 4 } else { -4 };
                     system_status::adjust_master_volume(step);
                     self.status = system_status::query_system_status();
-                    if let Some(ref mut tb) = self.top_bar {
-                        tb.set_status(self.status.clone());
-                    }
+                    let st = self.status.clone();
+                    self.for_each_top_bar_mut(|tb| tb.set_status(st.clone()));
                     if self.vis == DockVisibility::Shown {
                         self.request_render();
                     }
@@ -4393,9 +4737,7 @@ impl LiquidGlassDock {
                     let cur = brightness::get_cached_snapshot().percent as i32;
                     let next = (cur + if delta > 0 { 5 } else { -5 }).clamp(5, 100) as u8;
                     let snap = brightness::optimistic_update(None, next);
-                    if let Some(ref mut tb) = self.top_bar {
-                        tb.set_brightness(snap.available, snap.percent);
-                    }
+                    self.for_each_top_bar_mut(|tb| tb.set_brightness(snap.available, snap.percent));
                     if let Some(ref mut f) = self.flyout {
                         f.set_brightness(snap);
                     }
@@ -4407,9 +4749,8 @@ impl LiquidGlassDock {
                 TopBarAction::ToggleMute => {
                     system_status::toggle_master_mute();
                     self.status = system_status::query_system_status();
-                    if let Some(ref mut tb) = self.top_bar {
-                        tb.set_status(self.status.clone());
-                    }
+                    let st = self.status.clone();
+                    self.for_each_top_bar_mut(|tb| tb.set_status(st.clone()));
                     if self.vis == DockVisibility::Shown {
                         self.request_render();
                     }
@@ -4437,11 +4778,14 @@ impl LiquidGlassDock {
                 TopBarAction::OpenContextMenu {
                     active_app_label,
                     active_exe_lower,
+                    mon_rect,
+                    dpi,
                 } => {
                     self.open_global_context_menu(
                         true,
                         None,
                         Some((active_app_label, active_exe_lower)),
+                        Some((mon_rect, dpi)),
                     );
                 }
                 TopBarAction::AppBarFullscreenPing => {
@@ -4673,9 +5017,7 @@ impl LiquidGlassDock {
             &self.tray_icons,
             &self.pinned_tray_icons,
         );
-        if let Some(ref mut tb) = self.top_bar {
-            tb.set_tray_alert(has_hidden_tray_alert);
-        }
+        self.for_each_top_bar_mut(|tb| tb.set_tray_alert(has_hidden_tray_alert));
         if self.vis == DockVisibility::Shown {
             self.request_render();
         }
@@ -4907,7 +5249,7 @@ impl LiquidGlassDock {
             }
         }
 
-        self.open_global_context_menu(false, Some(x), None);
+        self.open_global_context_menu(false, Some(x), None, None);
     }
 
     fn open_global_context_menu(
@@ -4915,6 +5257,7 @@ impl LiquidGlassDock {
         from_top_bar: bool,
         click_x_dip: Option<f32>,
         active_app_ctx: Option<(String, Option<String>)>,
+        anchor_mon: Option<(RECT, f32)>,
     ) {
         if let Some(ref mut f) = self.flyout {
             f.hide_immediately();
@@ -4974,18 +5317,20 @@ impl LiquidGlassDock {
         items.push(MenuItem::Separator);
         items.push(MenuItem::danger(209, "退出 DeskPad（并恢复原生任务栏）"));
 
+        let (ctx_mon, ctx_dpi) = anchor_mon.unwrap_or((self.mon_rect, self.dpi));
         self.pending_menu_ctx = PendingContextMenu::Global {
             from_top_bar,
             click_x_dip,
             toggle_game_exe,
+            anchor_mon,
         };
         self.menu_open = true;
         if let Some(ref mut cm) = self.context_menu {
             cm.show(
                 items,
                 pt,
-                self.mon_rect,
-                self.dpi,
+                ctx_mon,
+                ctx_dpi,
                 from_top_bar,
                 self.panel_light_theme,
             );
@@ -5090,6 +5435,7 @@ impl LiquidGlassDock {
                 from_top_bar,
                 click_x_dip,
                 toggle_game_exe,
+                anchor_mon,
             } => unsafe {
                 match cmd {
                     201 => {
@@ -5154,27 +5500,24 @@ impl LiquidGlassDock {
                         }
                     }
                     215 => {
-                        if let Some(ref mut f) = self.flyout {
-                            f.set_settings_config(self.config.clone());
-                            f.set_update_snapshot(updater::get_snapshot());
-                            if from_top_bar {
-                                let bar_y = self
-                                    .top_bar
-                                    .as_ref()
-                                    .map(|tb| tb.bar_bottom_screen_y())
-                                    .unwrap_or(self.mon_rect.top + 36);
-                                let cx = (self.mon_rect.left + self.mon_rect.right) / 2;
+                        let (ctx_mon, ctx_dpi) = anchor_mon.unwrap_or((self.mon_rect, self.dpi));
+                        let bar_y = self.top_bar_bottom_for_monitor(ctx_mon, ctx_dpi);
+                        if from_top_bar {
+                            if let Some(ref mut f) = self.flyout {
+                                f.set_settings_config(self.config.clone());
+                                f.set_update_snapshot(updater::get_snapshot());
+                                let cx = (ctx_mon.left + ctx_mon.right) / 2;
                                 f.open(
                                     FlyoutKind::Settings,
                                     FlyoutAnchorEdge::Top,
                                     cx,
                                     bar_y,
-                                    self.mon_rect,
-                                    self.dpi,
+                                    ctx_mon,
+                                    ctx_dpi,
                                 );
-                            } else {
-                                self.open_status_flyout(FlyoutKind::Settings);
                             }
+                        } else {
+                            self.open_status_flyout(FlyoutKind::Settings);
                         }
                     }
                     213 => {
@@ -5193,19 +5536,19 @@ impl LiquidGlassDock {
                         self.sync_do_not_disturb_now();
                         self.sync_control_states_ui();
                         if from_top_bar {
-                            if let Some(ref tb) = self.top_bar {
-                                let bottom_y = tb.bar_bottom_screen_y();
-                                let cx = self.mon_rect.right - 180;
-                                if let Some(ref mut flyout) = self.flyout {
-                                    flyout.toggle(
-                                        FlyoutKind::Battery,
-                                        FlyoutAnchorEdge::Top,
-                                        cx,
-                                        bottom_y,
-                                        self.mon_rect,
-                                        self.dpi,
-                                    );
-                                }
+                            let (ctx_mon, ctx_dpi) =
+                                anchor_mon.unwrap_or((self.mon_rect, self.dpi));
+                            let bottom_y = self.top_bar_bottom_for_monitor(ctx_mon, ctx_dpi);
+                            let cx = ctx_mon.right - (180.0 * (ctx_dpi / 96.0)).round() as i32;
+                            if let Some(ref mut flyout) = self.flyout {
+                                flyout.toggle(
+                                    FlyoutKind::Battery,
+                                    FlyoutAnchorEdge::Top,
+                                    cx,
+                                    bottom_y,
+                                    ctx_mon,
+                                    ctx_dpi,
+                                );
                             }
                         } else {
                             self.open_status_flyout(FlyoutKind::Battery);
@@ -5258,9 +5601,13 @@ impl LiquidGlassDock {
                 SettingsAction::ToggleBatterySaverFps => {
                     self.config.battery_saver_dock_fps = !self.config.battery_saver_dock_fps;
                     self.config.save();
-                    if self.vis == DockVisibility::Shown && !self.anim_timer_fast {
-                        self.set_anim_timer_idle();
-                    }
+                    self.sync_power_saver_mode();
+                }
+                SettingsAction::ToggleMultiMonitorTopBar => {
+                    self.set_multi_monitor_top_bar(!self.config.multi_monitor_top_bar);
+                }
+                SettingsAction::ToggleDockFollowCursorMonitor => {
+                    self.set_dock_follow_cursor_monitor(!self.config.dock_follow_cursor_monitor);
                 }
                 SettingsAction::ToggleWinKeyLaunchpad => {
                     self.set_win_key_launchpad(!self.config.win_key_launchpad);
@@ -5760,7 +6107,9 @@ impl Drop for LiquidGlassDock {
     fn drop(&mut self) {
         self.restore_on_exit();
         self.top_bar = None;
+        self.secondary_top_bars.clear();
         self.flyout = None;
+        self.destroy_secondary_sentinels();
         unsafe {
             let _ = KillTimer(self.dock_hwnd, DOCK_STATUS_TIMER);
             let _ = KillTimer(self.dock_hwnd, DOCK_PEEK_TIMER);
@@ -5800,7 +6149,7 @@ unsafe extern "system" fn sentinel_wnd_proc(
 ) -> LRESULT {
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut LiquidGlassDock;
     if !ptr.is_null() && msg == WM_MOUSEMOVE {
-        (*ptr).on_sentinel_mouse_move();
+        (*ptr).on_sentinel_mouse_move(hwnd);
         return LRESULT(0);
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -5829,11 +6178,9 @@ unsafe extern "system" fn dock_wnd_proc(
                     proxy.ensure_topmost();
                 }
             } else {
-                // Genuine Explorer start/restart: re-apply TaskbarGuard, TopMenuBar AppBar, and TrayProxy!
+                // Genuine Explorer start/restart: re-apply TaskbarGuard, TopMenuBar AppBars, and TrayProxy!
                 dock.taskbar_guard.on_explorer_restarted();
-                if let Some(ref mut tb) = dock.top_bar {
-                    tb.on_explorer_restarted();
-                }
+                dock.for_each_top_bar_mut(|tb| tb.on_explorer_restarted());
                 if let Some(ref mut proxy) = dock.tray_proxy {
                     proxy.on_explorer_restarted();
                     // Follow up 600ms later so any app that re-registered to Explorer before DeskPad
@@ -5890,9 +6237,8 @@ unsafe extern "system" fn dock_wnd_proc(
             }
             WM_FLYOUT_STATUS_CHANGED => {
                 dock.status = system_status::query_system_status();
-                if let Some(ref mut tb) = dock.top_bar {
-                    tb.set_status(dock.status.clone());
-                }
+                let st = dock.status.clone();
+                dock.for_each_top_bar_mut(|tb| tb.set_status(st.clone()));
                 if dock.vis == DockVisibility::Shown {
                     dock.request_render();
                 }
@@ -5904,9 +6250,8 @@ unsafe extern "system" fn dock_wnd_proc(
             }
             WM_CONNECTIVITY_UPDATED => {
                 let snap = connectivity::get_cached_snapshot();
-                if let Some(ref mut tb) = dock.top_bar {
-                    tb.set_connectivity(snap.summary.clone());
-                }
+                let summary = snap.summary.clone();
+                dock.for_each_top_bar_mut(|tb| tb.set_connectivity(summary.clone()));
                 if let Some(ref mut f) = dock.flyout {
                     f.set_connectivity(snap);
                 }
@@ -5914,9 +6259,7 @@ unsafe extern "system" fn dock_wnd_proc(
             }
             WM_BRIGHTNESS_UPDATED => {
                 let snap = brightness::get_cached_snapshot();
-                if let Some(ref mut tb) = dock.top_bar {
-                    tb.set_brightness(snap.available, snap.percent);
-                }
+                dock.for_each_top_bar_mut(|tb| tb.set_brightness(snap.available, snap.percent));
                 if let Some(ref mut f) = dock.flyout {
                     f.set_brightness(snap);
                 }
@@ -5924,9 +6267,7 @@ unsafe extern "system" fn dock_wnd_proc(
             }
             WM_MEDIA_UPDATED => {
                 let snap = media_control::get_cached_snapshot();
-                if let Some(ref mut tb) = dock.top_bar {
-                    tb.set_media(snap.clone());
-                }
+                dock.for_each_top_bar_mut(|tb| tb.set_media(snap.clone()));
                 if let Some(ref mut f) = dock.flyout {
                     f.set_media(snap);
                 }
@@ -5934,9 +6275,7 @@ unsafe extern "system" fn dock_wnd_proc(
             }
             WM_PERF_UPDATED => {
                 let snap = perf_monitor::get_cached_snapshot();
-                if let Some(ref mut tb) = dock.top_bar {
-                    tb.set_perf(snap);
-                }
+                dock.for_each_top_bar_mut(|tb| tb.set_perf(snap));
                 return LRESULT(0);
             }
             WM_CONTEXT_MENU_CMD => {
@@ -6030,18 +6369,23 @@ unsafe extern "system" fn dock_wnd_proc(
                     dock.sync_adaptive_theme();
                     dock.clear_foreground_and_stale_alerts();
                     dock.status = system_status::query_system_status();
-                    if let Some(ref mut tb) = dock.top_bar {
-                        tb.set_status(dock.status.clone());
-                    }
+                    let st = dock.status.clone();
+                    dock.for_each_top_bar_mut(|tb| tb.set_status(st.clone()));
+                    dock.sync_power_saver_mode();
                     dock.status_tick_count = dock.status_tick_count.wrapping_add(1);
                     media_control::request_async_refresh(dock.dock_hwnd);
+                    let any_tb_visible_for_perf = dock
+                        .top_bar
+                        .as_ref()
+                        .map(|tb| !tb.is_hidden_for_game())
+                        .unwrap_or(false)
+                        || dock
+                            .secondary_top_bars
+                            .iter()
+                            .any(|tb| !tb.is_hidden_for_game());
                     if dock.is_top_bar_active()
                         && dock.config.top_bar_show_perf_monitor
-                        && !dock
-                            .top_bar
-                            .as_ref()
-                            .map(|tb| tb.is_hidden_for_game())
-                            .unwrap_or(false)
+                        && any_tb_visible_for_perf
                     {
                         perf_monitor::request_async_refresh(dock.dock_hwnd);
                     }
@@ -6069,9 +6413,7 @@ unsafe extern "system" fn dock_wnd_proc(
                 } else if wparam.0 == DOCK_PEEK_TIMER {
                     dock.taskbar_guard.tick_tray_peek();
                     if let Some(updated) = media_control::tick_live_lyric(hwnd) {
-                        if let Some(ref mut tb) = dock.top_bar {
-                            tb.set_media(updated.clone());
-                        }
+                        dock.for_each_top_bar_mut(|tb| tb.set_media(updated.clone()));
                         if let Some(ref mut f) = dock.flyout {
                             f.set_media(updated);
                         }
@@ -6162,6 +6504,17 @@ unsafe extern "system" fn dock_wnd_proc(
                     }
                     PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC => {
                         dock.schedule_wake_recovery();
+                    }
+                    PBT_APMPOWERSTATUSCHANGE => {
+                        // Instant AC plug/unplug reaction: immediately toggles exact integer
+                        // VSync battery-saver cadence + zero-VRAM static Liquid Glass backdrop!
+                        dock.status = system_status::query_system_status();
+                        let st = dock.status.clone();
+                        dock.for_each_top_bar_mut(|tb| tb.set_status(st.clone()));
+                        dock.sync_power_saver_mode();
+                        if dock.vis == DockVisibility::Shown && dock.shows_inline_status() {
+                            dock.request_render();
+                        }
                     }
                     _ => {}
                 }

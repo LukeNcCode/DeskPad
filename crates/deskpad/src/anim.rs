@@ -3,19 +3,41 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::Graphics::Dwm::DwmFlush;
-#[cfg(test)]
-use windows::Win32::Graphics::Dwm::{DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
+use windows::Win32::Graphics::Dwm::{DwmFlush, DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
-/// Posted to subscribed UI windows on exact 1:1 hardware DWM VSync (`DwmFlush`).
-/// Locks DeskPad interactive animations 1:1 to the monitor's native refresh rate
-/// (60 / 120 / 144 / 165 / 240 / 360 Hz), completely bypassing Win32 `SetTimer`'s 10ms cap!
+/// Posted to subscribed UI windows on hardware DWM VSync (`DwmFlush`).
+/// - On AC power (or battery saver off): exact 1:1 native monitor refresh rate (60–360 Hz).
+/// - On battery power with battery saver enabled: exact integer VBlank divisor (e.g. 240/2 = 120 Hz,
+///   165/2 = 82.5 Hz, 120/2 = 60 Hz) — zero beat judder and ~50% lower laptop battery GPU draw!
 pub const WM_VSYNC_TICK: u32 = WM_APP + 64;
 
+static HIGH_RES_TIMER_REFCOUNT: AtomicUsize = AtomicUsize::new(0);
+static NEXT_VSYNC_ID: AtomicU64 = AtomicU64::new(1);
+static BATTERY_POWER_SAVER: AtomicBool = AtomicBool::new(false);
+
+/// Enables or disables exact integer VSync battery-saver pacing (e.g. 240Hz -> 120Hz on battery).
+/// Plugged-in (AC) always runs at 1:1 native monitor refresh rate (`false`).
+pub fn set_battery_power_saver(active: bool) {
+    BATTERY_POWER_SAVER.store(active, Ordering::Relaxed);
+}
+
+/// Computes the exact integer VBlank stride when battery power-saver is active:
+/// - `>= 200 Hz` (e.g. 240 / 360 Hz) -> `floor(hz / 120)` => exact `120.0 Hz` ProMotion cadence
+/// - `115..200 Hz` (e.g. 120 / 144 / 165 Hz) -> `2` => `60 / 72 / 82.5 Hz`
+/// - `< 115 Hz` (60 / 75 / 90 Hz) -> `1` (keep native smoothness)
+pub fn compute_battery_vsync_stride(refresh_hz: f64) -> u32 {
+    if !refresh_hz.is_finite() || refresh_hz < 115.0 {
+        1
+    } else if refresh_hz >= 200.0 {
+        (refresh_hz / 120.0).floor().max(2.0) as u32
+    } else {
+        2
+    }
+}
+
 /// Queries the active DWM hardware monitor refresh rate in Hz via `DwmGetCompositionTimingInfo`.
-#[cfg(test)]
 pub fn query_dwm_refresh_hz() -> f64 {
     unsafe {
         let mut info = DWM_TIMING_INFO {
@@ -33,9 +55,6 @@ pub fn query_dwm_refresh_hz() -> f64 {
     }
     60.0
 }
-
-static HIGH_RES_TIMER_REFCOUNT: AtomicUsize = AtomicUsize::new(0);
-static NEXT_VSYNC_ID: AtomicU64 = AtomicU64::new(1);
 
 struct VsyncTarget {
     id: u64,
@@ -66,9 +85,13 @@ fn vsync_hub() -> &'static Arc<VsyncHub> {
 
 fn vsync_worker_loop(hub: Arc<VsyncHub>) {
     let mut consecutive_fast: u32 = 0;
+    let mut cached_battery_stride: u32 = 1;
+    let mut last_rate_check = Instant::now() - Duration::from_secs(10);
+    let mut vblank_idx: u32 = 0;
 
     loop {
         // Sleep with 0% CPU whenever no UI window is actively animating!
+        let mut woke_from_idle = false;
         {
             let guard = match hub.targets.lock() {
                 Ok(g) => g,
@@ -76,6 +99,7 @@ fn vsync_worker_loop(hub: Arc<VsyncHub>) {
             };
             if guard.is_empty() {
                 consecutive_fast = 0;
+                woke_from_idle = true;
             }
             let _active = match hub.wake.wait_while(guard, |list| list.is_empty()) {
                 Ok(g) => g,
@@ -83,7 +107,22 @@ fn vsync_worker_loop(hub: Arc<VsyncHub>) {
             };
         }
 
-        // Block on exact 1:1 hardware VBlank (`DwmFlush`).
+        let eco = BATTERY_POWER_SAVER.load(Ordering::Relaxed);
+        let stride = if eco {
+            if woke_from_idle || last_rate_check.elapsed() >= Duration::from_secs(5) {
+                cached_battery_stride = compute_battery_vsync_stride(query_dwm_refresh_hz());
+                last_rate_check = Instant::now();
+            }
+            cached_battery_stride
+        } else {
+            1
+        };
+        if woke_from_idle {
+            // Fire the very first VBlank immediately with 0ms extra wake latency!
+            vblank_idx = stride.saturating_sub(1);
+        }
+
+        // Block on exact hardware VBlank (`DwmFlush`).
         // CRITICAL for 240Hz/360Hz panels (4.16ms/2.77ms period): a single short wait on wake
         // is 100% normal phase alignment and MUST NEVER sleep(16ms)! Only fall back to 16ms sleep
         // if `DwmFlush` fails OR returns instantaneously (<250µs) 4 times in a row (Win+L / RDP).
@@ -91,14 +130,20 @@ fn vsync_worker_loop(hub: Arc<VsyncHub>) {
         let dwm_ok = unsafe { DwmFlush() }.is_ok();
         if !dwm_ok {
             consecutive_fast = 0;
+            vblank_idx = 0;
             std::thread::sleep(Duration::from_millis(16));
         } else if t0.elapsed() < Duration::from_micros(250) {
             consecutive_fast = consecutive_fast.saturating_add(1);
             if consecutive_fast >= 4 {
+                vblank_idx = 0;
                 std::thread::sleep(Duration::from_millis(16));
             }
         } else {
             consecutive_fast = 0;
+            vblank_idx = vblank_idx.wrapping_add(1);
+            if stride > 1 && (vblank_idx % stride) != 0 {
+                continue;
+            }
         }
 
         // Snapshot targets without holding the lock across `PostMessageW`
@@ -323,6 +368,17 @@ mod tests {
         assert!(HIGH_RES_TIMER_REFCOUNT.load(Ordering::Acquire) >= 1);
         drop(t2);
         assert_eq!(HIGH_RES_TIMER_REFCOUNT.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn battery_vsync_stride_preserves_smooth_integer_cadence() {
+        assert_eq!(compute_battery_vsync_stride(60.0), 1);
+        assert_eq!(compute_battery_vsync_stride(90.0), 1);
+        assert_eq!(compute_battery_vsync_stride(120.0), 2); // 60.0 Hz
+        assert_eq!(compute_battery_vsync_stride(144.0), 2); // 72.0 Hz
+        assert_eq!(compute_battery_vsync_stride(165.0), 2); // 82.5 Hz
+        assert_eq!(compute_battery_vsync_stride(240.0), 2); // 120.0 Hz ProMotion
+        assert_eq!(compute_battery_vsync_stride(360.0), 3); // 120.0 Hz ProMotion
     }
 
     #[test]

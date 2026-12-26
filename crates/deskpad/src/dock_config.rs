@@ -195,6 +195,13 @@ pub struct DockConfig {
     /// keeping the bottom Liquid Glass Dock as a pure app dock).
     #[serde(default = "default_true")]
     pub top_bar_enabled: bool,
+    /// Show Top Menu Bar across all connected secondary monitors (with independent adaptive theme
+    /// and per-monitor fullscreen isolation).
+    #[serde(default = "default_true")]
+    pub multi_monitor_top_bar: bool,
+    /// Follow cursor to whichever connected monitor triggers the bottom edge on multi-monitor setups.
+    #[serde(default = "default_true")]
+    pub dock_follow_cursor_monitor: bool,
     /// Authentic macOS behavior: auto-hide Top Menu Bar during fullscreen videos & browser F11,
     /// sliding smoothly down on top-edge hover (while staying 100% silent in games).
     #[serde(default = "default_true")]
@@ -261,6 +268,8 @@ impl Default for DockConfig {
             dock_always_on_desktop: true,
             win_key_launchpad: true,
             top_bar_enabled: true,
+            multi_monitor_top_bar: true,
+            dock_follow_cursor_monitor: true,
             top_bar_auto_hide_in_fullscreen: true,
             top_bar_show_perf_monitor: true,
             theme_mode: ThemeMode::Auto,

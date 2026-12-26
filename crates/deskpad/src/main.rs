@@ -317,6 +317,8 @@ mod tests {
             top_bar_enabled: true,
             top_bar_auto_hide_in_fullscreen: true,
             top_bar_show_perf_monitor: true,
+            multi_monitor_top_bar: true,
+            dock_follow_cursor_monitor: true,
             theme_mode: dock_config::ThemeMode::Auto,
             dock_icon_size_dip: 36.0,
             battery_saver_dock_fps: true,

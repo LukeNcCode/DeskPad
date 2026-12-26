@@ -7,12 +7,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use windows::core::{GUID, HRESULT, IUnknown, Interface, PCWSTR, PWSTR, w};
-use windows::Win32::Foundation::{BOOL, CloseHandle, ERROR_SUCCESS, HLOCAL, HWND, LPARAM, LocalFree, MAX_PATH, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, CloseHandle, ERROR_SUCCESS, HLOCAL, HWND, LPARAM, LocalFree, MAX_PATH, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, MonitorFromWindow, ReleaseDC, SRCCOPY, SelectObject,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC, GetMonitorInfoW, HDC,
+    HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, MonitorFromWindow, ReleaseDC, SRCCOPY,
+    SelectObject,
 };
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, REG_DWORD, RRF_RT_REG_DWORD, RegGetValueW, RegSetKeyValueW,
 };
@@ -791,21 +793,158 @@ pub enum WindowFullscreenTier {
     GameFullscreen,
 }
 
+/// Physical geometry & DPI metadata for one connected Windows display monitor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MonitorDescriptor {
+    pub rect: RECT,
+    pub dpi: f32,
+    pub is_primary: bool,
+}
+
+/// Enumerates all currently connected Windows monitors with per-monitor effective DPI.
+/// Guaranteed to return at least 1 entry, with the primary monitor always at index 0 and
+/// secondary monitors sorted deterministically left-to-right (`left`, then `top`).
+pub fn enumerate_all_monitors() -> Vec<MonitorDescriptor> {
+    const MONITORINFOF_PRIMARY_FLAG: u32 = 1;
+
+    unsafe extern "system" fn enum_proc(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rc: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        let out = &mut *(data.0 as *mut Vec<MonitorDescriptor>);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            let mut dx = 96u32;
+            let mut dy = 96u32;
+            let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+            out.push(MonitorDescriptor {
+                rect: mi.rcMonitor,
+                dpi: dx.max(96) as f32,
+                is_primary: (mi.dwFlags & MONITORINFOF_PRIMARY_FLAG) != 0,
+            });
+        }
+        BOOL(1)
+    }
+
+    let mut monitors: Vec<MonitorDescriptor> = Vec::with_capacity(4);
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(enum_proc),
+            LPARAM(&mut monitors as *mut Vec<MonitorDescriptor> as isize),
+        );
+    }
+    if monitors.is_empty() {
+        monitors.push(MonitorDescriptor {
+            rect: RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            dpi: 96.0,
+            is_primary: true,
+        });
+    } else {
+        monitors.sort_by(|a, b| {
+            b.is_primary
+                .cmp(&a.is_primary)
+                .then_with(|| a.rect.left.cmp(&b.rect.left))
+                .then_with(|| a.rect.top.cmp(&b.rect.top))
+        });
+    }
+    monitors
+}
+
+/// Finds the monitor whose bounding `rect` contains physical screen point `pt`
+/// (with an inclusive 2px bottom tolerance for extreme-edge bottom-strip triggers).
+pub fn monitor_containing_point(
+    monitors: &[MonitorDescriptor],
+    pt: POINT,
+) -> Option<MonitorDescriptor> {
+    monitors
+        .iter()
+        .copied()
+        .find(|m| {
+            pt.x >= m.rect.left
+                && pt.x < m.rect.right
+                && pt.y >= m.rect.top
+                && pt.y <= m.rect.bottom + 2
+        })
+        .or_else(|| {
+            // Fallback for points right on the exclusive right edge (`x == rect.right`)
+            monitors.iter().copied().find(|m| {
+                pt.x >= m.rect.left
+                    && pt.x <= m.rect.right
+                    && pt.y >= m.rect.top
+                    && pt.y <= m.rect.bottom + 2
+            })
+        })
+}
+
+/// Resolves the effective fullscreen tier for a specific monitor `target_mon` given the global
+/// foreground classification `(fg_tier, fg_mon)`: a fullscreen game or video on Monitor A only
+/// hides/auto-hides DeskPad on Monitor A while keeping Monitor B's TopBar & Dock fully usable!
+pub fn fullscreen_tier_for_monitor(
+    fg_tier: WindowFullscreenTier,
+    fg_mon: Option<RECT>,
+    target_mon: RECT,
+) -> WindowFullscreenTier {
+    if fg_tier == WindowFullscreenTier::Normal {
+        return WindowFullscreenTier::Normal;
+    }
+    match fg_mon {
+        Some(m) if m == target_mon => fg_tier,
+        Some(_) => WindowFullscreenTier::Normal,
+        None => fg_tier,
+    }
+}
+
 pub fn classify_foreground_window(
     exclude_hwnds: &[HWND],
     custom_game_exes: &[String],
 ) -> WindowFullscreenTier {
+    classify_foreground_window_with_monitor(exclude_hwnds, custom_game_exes).0
+}
+
+/// Classifies the foreground window AND reports which monitor `RECT` it occupies (when fullscreen),
+/// enabling true per-monitor TopBar & Dock fullscreen isolation on multi-monitor setups!
+pub fn classify_foreground_window_with_monitor(
+    exclude_hwnds: &[HWND],
+    custom_game_exes: &[String],
+) -> (WindowFullscreenTier, Option<RECT>) {
     unsafe {
-        // 1. OS-reported exclusive Direct3D/Vulkan fullscreen game -> strictly silent!
+        let fg = GetForegroundWindow();
+        let fg_mon_rect = if !fg.is_invalid() {
+            let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                Some(mi.rcMonitor)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // 1. OS-reported exclusive Direct3D/Vulkan fullscreen game -> strictly silent on its monitor!
         if let Ok(state) = SHQueryUserNotificationState() {
             if state == QUNS_RUNNING_D3D_FULL_SCREEN {
-                return WindowFullscreenTier::GameFullscreen;
+                return (WindowFullscreenTier::GameFullscreen, fg_mon_rect);
             }
         }
 
-        let fg = GetForegroundWindow();
         if fg.is_invalid() || exclude_hwnds.contains(&fg) || IsIconic(fg).as_bool() {
-            return WindowFullscreenTier::Normal;
+            return (WindowFullscreenTier::Normal, None);
         }
 
         let mut cls_buf = [0u16; 64];
@@ -822,7 +961,7 @@ pub fn classify_foreground_window(
                 | "DeskPad_LiquidGlass_Dock_v3"
                 | "DeskPad_LiquidGlass_Flyout_v3"
         ) {
-            return WindowFullscreenTier::Normal;
+            return (WindowFullscreenTier::Normal, None);
         }
 
         // 2. Normal maximized windows (Chrome, VSCode, Explorer, QQ...) have WS_CAPTION + IsZoomed
@@ -833,29 +972,23 @@ pub fn classify_foreground_window(
 
         let mut win_rc = RECT::default();
         if GetWindowRect(fg, &mut win_rc).is_err() {
-            return WindowFullscreenTier::Normal;
+            return (WindowFullscreenTier::Normal, None);
         }
-        let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
+        let Some(m) = fg_mon_rect else {
+            return (WindowFullscreenTier::Normal, None);
         };
-        if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
-            return WindowFullscreenTier::Normal;
-        }
-        let m = mi.rcMonitor;
         let covers_monitor = win_rc.left <= m.left
             && win_rc.top <= m.top
             && win_rc.right >= m.right
             && win_rc.bottom >= m.bottom;
 
         if !covers_monitor {
-            return WindowFullscreenTier::Normal;
+            return (WindowFullscreenTier::Normal, None);
         }
 
         // Standard maximized window (has WS_CAPTION + WS_MAXIMIZE): normal window!
         if has_caption && is_zoomed {
-            return WindowFullscreenTier::Normal;
+            return (WindowFullscreenTier::Normal, None);
         }
 
         // 3. True fullscreen window (video / browser F11 / borderless game).
@@ -863,10 +996,10 @@ pub fn classify_foreground_window(
         // NOTE: Intentionally does NOT treat hidden cursor (CURSOR_SHOWING==0) as a game, because
         // fullscreen video players auto-hide the mouse after 3s which would cause TopBar to flicker!
         if is_likely_game_window(fg, &cls, custom_game_exes) {
-            return WindowFullscreenTier::GameFullscreen;
+            return (WindowFullscreenTier::GameFullscreen, Some(m));
         }
 
-        WindowFullscreenTier::BorderlessFullscreen
+        (WindowFullscreenTier::BorderlessFullscreen, Some(m))
     }
 }
 
@@ -1429,4 +1562,131 @@ pub fn set_do_not_disturb(enabled: bool) -> bool {
         );
     }
     enabled
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enumerate_all_monitors_returns_primary_first_with_valid_geometry() {
+        let mons = enumerate_all_monitors();
+        assert!(!mons.is_empty());
+        assert!(mons[0].is_primary);
+        for m in &mons {
+            assert!(m.rect.right > m.rect.left);
+            assert!(m.rect.bottom > m.rect.top);
+            assert!(m.dpi >= 96.0);
+        }
+    }
+
+    #[test]
+    fn monitor_containing_point_resolves_negative_left_primary_and_right_monitors() {
+        let primary = MonitorDescriptor {
+            rect: RECT {
+                left: 0,
+                top: 0,
+                right: 2560,
+                bottom: 1600,
+            },
+            dpi: 144.0,
+            is_primary: true,
+        };
+        let left_ext = MonitorDescriptor {
+            rect: RECT {
+                left: -1920,
+                top: 120,
+                right: 0,
+                bottom: 1200,
+            },
+            dpi: 96.0,
+            is_primary: false,
+        };
+        let right_ext = MonitorDescriptor {
+            rect: RECT {
+                left: 2560,
+                top: 0,
+                right: 6400,
+                bottom: 2160,
+            },
+            dpi: 192.0,
+            is_primary: false,
+        };
+        let mons = vec![primary, left_ext, right_ext];
+
+        // Primary interior & extreme bottom +2px tolerance
+        assert_eq!(
+            monitor_containing_point(&mons, POINT { x: 1280, y: 800 }),
+            Some(primary)
+        );
+        assert_eq!(
+            monitor_containing_point(&mons, POINT { x: 1280, y: 1601 }),
+            Some(primary)
+        );
+        // Left secondary (negative X coordinates)
+        assert_eq!(
+            monitor_containing_point(&mons, POINT { x: -500, y: 1199 }),
+            Some(left_ext)
+        );
+        // Right 4K secondary (higher DPI)
+        assert_eq!(
+            monitor_containing_point(&mons, POINT { x: 4000, y: 2160 }),
+            Some(right_ext)
+        );
+        // Right edge boundary x=0 belongs cleanly to primary (half-open left..right)
+        assert_eq!(
+            monitor_containing_point(&mons, POINT { x: 0, y: 500 }),
+            Some(primary)
+        );
+    }
+
+    #[test]
+    fn fullscreen_tier_isolates_per_monitor_so_secondary_stays_usable() {
+        let mon1 = RECT {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1600,
+        };
+        let mon2 = RECT {
+            left: 2560,
+            top: 0,
+            right: 4480,
+            bottom: 1080,
+        };
+
+        // 3D game on Monitor 1 hides Monitor 1, NEVER hides Monitor 2!
+        assert_eq!(
+            fullscreen_tier_for_monitor(WindowFullscreenTier::GameFullscreen, Some(mon1), mon1),
+            WindowFullscreenTier::GameFullscreen
+        );
+        assert_eq!(
+            fullscreen_tier_for_monitor(WindowFullscreenTier::GameFullscreen, Some(mon1), mon2),
+            WindowFullscreenTier::Normal
+        );
+
+        // Fullscreen YouTube/Bilibili video on Monitor 2 auto-hides Monitor 2 only!
+        assert_eq!(
+            fullscreen_tier_for_monitor(
+                WindowFullscreenTier::BorderlessFullscreen,
+                Some(mon2),
+                mon2
+            ),
+            WindowFullscreenTier::BorderlessFullscreen
+        );
+        assert_eq!(
+            fullscreen_tier_for_monitor(
+                WindowFullscreenTier::BorderlessFullscreen,
+                Some(mon2),
+                mon1
+            ),
+            WindowFullscreenTier::Normal
+        );
+
+        // Unknown monitor fallback conservatively applies to target
+        assert_eq!(
+            fullscreen_tier_for_monitor(WindowFullscreenTier::GameFullscreen, None, mon2),
+            WindowFullscreenTier::GameFullscreen
+        );
+    }
 }

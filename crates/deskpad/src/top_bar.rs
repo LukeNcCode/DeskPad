@@ -77,6 +77,8 @@ pub enum TopBarAction {
         kind: FlyoutKind,
         anchor_screen_cx: i32,
         bar_bottom_screen_y: i32,
+        mon_rect: RECT,
+        dpi: f32,
     },
     PinnedTrayMouse {
         id: TrayIconId,
@@ -101,6 +103,8 @@ pub enum TopBarAction {
     OpenContextMenu {
         active_app_label: String,
         active_exe_lower: Option<String>,
+        mon_rect: RECT,
+        dpi: f32,
     },
     AppBarFullscreenPing,
     DisplayChanged,
@@ -422,6 +426,14 @@ impl TopMenuBar {
 
     pub fn is_hidden_for_game(&self) -> bool {
         self.hidden_for_game
+    }
+
+    pub fn mon_rect(&self) -> RECT {
+        self.mon_rect
+    }
+
+    pub fn dpi(&self) -> f32 {
+        self.dpi
     }
 
     fn ink(&self, a: f32) -> D2D1_COLOR_F {
@@ -1110,6 +1122,8 @@ impl TopMenuBar {
                 ..Default::default()
             };
             SHAppBarMessage(ABM_QUERYPOS, &mut abd);
+            abd.rc.left = self.mon_rect.left;
+            abd.rc.right = self.mon_rect.right;
             abd.rc.top = self.mon_rect.top;
             abd.rc.bottom = abd.rc.top + self.bar_height_px;
             SHAppBarMessage(ABM_SETPOS, &mut abd);
@@ -1122,15 +1136,15 @@ impl TopMenuBar {
             let y_px = if self.is_fullscreen_auto_hide_active() {
                 self.current_slide_y_px()
             } else {
-                abd.rc.top
+                self.mon_rect.top
             };
             let _ = SetWindowPos(
                 self.hwnd,
                 HWND_TOPMOST,
-                abd.rc.left,
+                self.mon_rect.left,
                 y_px,
-                (abd.rc.right - abd.rc.left).max(320),
-                (abd.rc.bottom - abd.rc.top).max(24),
+                (self.mon_rect.right - self.mon_rect.left).max(320),
+                self.bar_height_px.max(24),
                 flags,
             );
         }
@@ -2131,6 +2145,8 @@ impl TopMenuBar {
                         kind: FlyoutKind::Media,
                         anchor_screen_cx: self.anchor_cx_screen(mr),
                         bar_bottom_screen_y: bottom_y,
+                        mon_rect: self.mon_rect,
+                        dpi: self.dpi,
                     });
                 }
             }
@@ -2138,6 +2154,8 @@ impl TopMenuBar {
                 kind: FlyoutKind::Tray,
                 anchor_screen_cx: self.anchor_cx_screen(layout.tray_btn),
                 bar_bottom_screen_y: bottom_y,
+                mon_rect: self.mon_rect,
+                dpi: self.dpi,
             }),
             Some(TopHit::PinnedTray(idx)) => {
                 if let Some(item) = self.pinned_tray_icons.get(idx).cloned() {
@@ -2159,11 +2177,15 @@ impl TopMenuBar {
                 kind: FlyoutKind::Bluetooth,
                 anchor_screen_cx: self.anchor_cx_screen(layout.bt_btn),
                 bar_bottom_screen_y: bottom_y,
+                mon_rect: self.mon_rect,
+                dpi: self.dpi,
             }),
             Some(TopHit::Network) => self.push_action(TopBarAction::OpenFlyout {
                 kind: FlyoutKind::Network,
                 anchor_screen_cx: self.anchor_cx_screen(layout.net_btn),
                 bar_bottom_screen_y: bottom_y,
+                mon_rect: self.mon_rect,
+                dpi: self.dpi,
             }),
             Some(TopHit::Brightness) => {
                 if let Some(br) = layout.bright_btn {
@@ -2171,6 +2193,8 @@ impl TopMenuBar {
                         kind: FlyoutKind::Brightness,
                         anchor_screen_cx: self.anchor_cx_screen(br),
                         bar_bottom_screen_y: bottom_y,
+                        mon_rect: self.mon_rect,
+                        dpi: self.dpi,
                     });
                 }
             }
@@ -2178,16 +2202,22 @@ impl TopMenuBar {
                 kind: FlyoutKind::Volume,
                 anchor_screen_cx: self.anchor_cx_screen(layout.vol_btn),
                 bar_bottom_screen_y: bottom_y,
+                mon_rect: self.mon_rect,
+                dpi: self.dpi,
             }),
             Some(TopHit::Battery) => self.push_action(TopBarAction::OpenFlyout {
                 kind: FlyoutKind::Battery,
                 anchor_screen_cx: self.anchor_cx_screen(layout.bat_btn),
                 bar_bottom_screen_y: bottom_y,
+                mon_rect: self.mon_rect,
+                dpi: self.dpi,
             }),
             Some(TopHit::Clock) => self.push_action(TopBarAction::OpenFlyout {
                 kind: FlyoutKind::Clock,
                 anchor_screen_cx: self.anchor_cx_screen(layout.clock_btn),
                 bar_bottom_screen_y: bottom_y,
+                mon_rect: self.mon_rect,
+                dpi: self.dpi,
             }),
             Some(TopHit::ShowDesktop) => self.push_action(TopBarAction::ShowDesktop),
             _ => {}
@@ -2236,6 +2266,8 @@ impl TopMenuBar {
         self.push_action(TopBarAction::OpenContextMenu {
             active_app_label: self.active_app_label.clone(),
             active_exe_lower: self.active_exe_lower.clone(),
+            mon_rect: self.mon_rect,
+            dpi: self.dpi,
         });
     }
 

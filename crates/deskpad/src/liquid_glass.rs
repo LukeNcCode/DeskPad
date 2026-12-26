@@ -421,9 +421,10 @@ pub struct LiquidGlassRenderer {
     blur_cbuffer: Option<ID3D11Buffer>,
     sampler: Option<ID3D11SamplerState>,
 
-    // Live DXGI Desktop Duplication (created lazily after reveal settles; released when hidden = 0% GPU!)
+    // Live DXGI Desktop Duplication (created lazily after reveal settles; skipped on battery eco -> 0 VRAM churn!)
     dupl: Option<IDXGIOutputDuplication>,
     dupl_deferred: bool,
+    static_backdrop_only: bool,
     dupl_failed: bool,
     dupl_retry_at: Option<Instant>,
     last_dupl_grab: Instant,
@@ -625,6 +626,7 @@ impl LiquidGlassRenderer {
                 sampler,
                 dupl: None,
                 dupl_deferred: false,
+                static_backdrop_only: false,
                 dupl_failed: false,
                 dupl_retry_at: None,
                 last_dupl_grab: Instant::now() - Duration::from_secs(1),
@@ -996,6 +998,25 @@ impl LiquidGlassRenderer {
         self.last_blur_scale = bs;
     }
 
+    /// Enables or disables battery eco static-backdrop mode:
+    /// - When `true` (laptop on battery with power-saver ON): immediately drops the ~19 MiB
+    ///   full-screen `IDXGIOutputDuplication` mirror while keeping the single-frame GDI Liquid
+    ///   Glass refraction + cached blur pyramid 100% intact (ZERO `+19 MiB` VRAM churn!).
+    /// - When `false` (plugged into AC power): permits live DXGI desktop refraction normally.
+    pub fn set_static_backdrop_only(&mut self, static_only: bool) {
+        let was_static = self.static_backdrop_only;
+        self.static_backdrop_only = static_only;
+        if static_only {
+            self.dupl = None;
+            self.dupl_deferred = false;
+            self.dupl_failed = false;
+            self.dupl_retry_at = None;
+        } else if was_static && self.has_bg_frame && self.dupl.is_none() {
+            // Re-plugged AC while Dock is already open: lazily promote live DXGI refraction
+            self.dupl_deferred = true;
+        }
+    }
+
     /// Starts real-time DXGI Desktop Duplication for the target monitor (Scheme A),
     /// with seamless single-frame GDI capture fallback (Scheme B) so Liquid Glass ALWAYS works.
     /// Set `defer_duplication = true` during auto-hide Dock reveal so spinning up DWM's
@@ -1010,13 +1031,16 @@ impl LiquidGlassRenderer {
         self.dupl_retry_at = None;
         self.has_bg_frame = false;
         self.bg_blur_dirty = true;
-        self.dupl_deferred = defer_duplication;
+        self.dupl_deferred = defer_duplication && !self.static_backdrop_only;
 
         // First seed 1 clean background strip immediately (~0.4ms) so frame 0 has live refraction
         // with zero blank/flash delay and zero DWM mirror spin-up spike!
         self.capture_gdi_fallback(win_left, win_top);
         self.last_dupl_grab = Instant::now();
-        if !defer_duplication && self.attach_duplication(win_left, win_top) {
+        if !self.static_backdrop_only
+            && !defer_duplication
+            && self.attach_duplication(win_left, win_top)
+        {
             self.last_dupl_grab = Instant::now() - Duration::from_millis(50);
             let _ = self.update_live_backdrop(win_left, win_top);
         }
@@ -1024,6 +1048,10 @@ impl LiquidGlassRenderer {
 
     /// Promotes a deferred DXGI Desktop Duplication session once the Dock reveal slide settles.
     pub fn promote_deferred_duplication(&mut self, win_left: i32, win_top: i32) {
+        if self.static_backdrop_only {
+            self.dupl_deferred = false;
+            return;
+        }
         if self.dupl_deferred && self.dupl.is_none() {
             self.dupl_deferred = false;
             let _ = self.attach_duplication(win_left, win_top);
@@ -1069,7 +1097,7 @@ impl LiquidGlassRenderer {
     /// hover/reveal animations over video never churn DXGI/blur passes) and copies ONLY the small
     /// Dock strip inside GPU VRAM! Returns `true` iff the desktop changed.
     pub fn update_live_backdrop(&mut self, win_left: i32, win_top: i32) -> bool {
-        if self.dupl_deferred {
+        if self.dupl_deferred || self.static_backdrop_only {
             return false;
         }
         // Cap live glass backdrop recapture to ~30Hz (33ms): visually indistinguishable behind

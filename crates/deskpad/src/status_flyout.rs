@@ -111,6 +111,8 @@ pub enum SettingsAction {
     ToggleShowDockTrash,
     ToggleSpotlightHotkey,
     ToggleAutoUpdate,
+    ToggleMultiMonitorTopBar,
+    ToggleDockFollowCursorMonitor,
     TriggerUpdateAction,
     CloneWindowsTaskbar,
     RestoreDockPinBackup,
@@ -961,8 +963,8 @@ impl StatusFlyout {
                         .div_ceil(2) as f32;
                     32.0 + rows * 26.0
                 };
-                // 11 toggles + Auto-Update card + Taskbar Clone Backup card + Hot Corners
-                (352.0, 652.0 + game_extra)
+                // 13 compact toggles + Auto-Update card + Taskbar Clone Backup card + Hot Corners
+                (352.0, 682.0 + game_extra)
             }
         }
     }
@@ -2120,15 +2122,17 @@ impl StatusFlyout {
         rect(p.left + 16.0, p.top + 124.0, p.right - 16.0, p.top + 142.0)
     }
 
-    fn settings_toggles(&self) -> [(&'static str, bool); 11] {
+    fn settings_toggles(&self) -> [(&'static str, bool); 13] {
         let c = &self.settings_cfg;
         [
             ("启用顶部 macOS 状态横条", c.top_bar_enabled),
+            ("多屏同步显示顶部状态横条", c.multi_monitor_top_bar),
             ("全屏视频 / F11 触顶滑出顶栏", c.top_bar_auto_hide_in_fullscreen),
             ("顶栏显示 CPU / 内存 / GPU 占用", c.top_bar_show_perf_monitor),
             ("自动隐藏底部软件坞", c.auto_hide),
+            ("多屏时软件坞跟随光标屏幕", c.dock_follow_cursor_monitor),
             ("回到桌面时常驻底部软件坞", c.dock_always_on_desktop),
-            ("离电省电动态降频（电池模式）", c.battery_saver_dock_fps),
+            ("离电省电（降帧 + 免全屏显存镜像）", c.battery_saver_dock_fps),
             ("Win 键呼出启动台（屏蔽开始菜单）", c.win_key_launchpad),
             ("屏蔽 Windows 原生任务栏", c.hide_native_taskbar),
             ("软件坞右侧显示废纸篓", c.show_dock_trash),
@@ -2138,14 +2142,14 @@ impl StatusFlyout {
     }
 
     fn settings_update_card_rects(&self, p: D2D_RECT_F) -> (D2D_RECT_F, D2D_RECT_F) {
-        let top = p.top + 162.0 + 11.0 * 28.0 + 6.0;
+        let top = p.top + 162.0 + 13.0 * 26.0 + 6.0;
         let card = rect(p.left + 16.0, top, p.right - 16.0, top + 34.0);
         let btn = rect(card.right - 82.0, card.top + 4.0, card.right - 6.0, card.bottom - 4.0);
         (card, btn)
     }
 
     fn settings_taskbar_clone_rects(&self, p: D2D_RECT_F) -> (D2D_RECT_F, D2D_RECT_F, Option<D2D_RECT_F>) {
-        let top = p.top + 162.0 + 11.0 * 28.0 + 46.0;
+        let top = p.top + 162.0 + 13.0 * 26.0 + 46.0;
         let card = rect(p.left + 16.0, top, p.right - 16.0, top + 34.0);
         if DockConfig::has_pre_clone_backup() {
             let clone_btn = rect(card.right - 72.0, card.top + 4.0, card.right - 6.0, card.bottom - 4.0);
@@ -2159,7 +2163,7 @@ impl StatusFlyout {
 
     fn settings_hot_corner_rects(&self, p: D2D_RECT_F) -> [(D2D_RECT_F, u8, &'static str, &'static str, bool); 4] {
         let hc = &self.settings_cfg.hot_corners;
-        let top = p.top + 162.0 + 11.0 * 28.0 + 88.0 + 26.0;
+        let top = p.top + 162.0 + 13.0 * 26.0 + 88.0 + 26.0;
         let gap = 8.0;
         let cw = (p.right - p.left - 32.0 - gap) * 0.5;
         let x0 = p.left + 16.0;
@@ -2241,8 +2245,8 @@ impl StatusFlyout {
 
         let list_top = div_y + 8.0;
         for (i, (label, on)) in self.settings_toggles().iter().enumerate() {
-            let ry = list_top + i as f32 * 28.0;
-            let rr = rect(p.left + 12.0, ry, p.right - 12.0, ry + 25.0);
+            let ry = list_top + i as f32 * 26.0;
+            let rr = rect(p.left + 12.0, ry, p.right - 12.0, ry + 23.0);
             let hov = self.hovered == Some(FlyoutHit::SettingsToggle(i));
             if hov {
                 self.renderer.fill_rr(rr, 8.0, self.surface(0.09, 0.07, alpha));
@@ -2401,7 +2405,7 @@ impl StatusFlyout {
         );
 
         // Hot Corners 2x2 selector
-        let hc_div = list_top + 11.0 * 28.0 + 88.0;
+        let hc_div = list_top + 13.0 * 26.0 + 88.0;
         self.renderer.draw_line(
             p.left + 16.0,
             hc_div,
@@ -3345,9 +3349,9 @@ impl StatusFlyout {
                     return Some(FlyoutHit::SettingsIconSlider);
                 }
                 let list_top = p.top + 162.0;
-                for i in 0..11 {
-                    let ry = list_top + i as f32 * 28.0;
-                    if point_in_rect(x, y, rect(p.left + 12.0, ry, p.right - 12.0, ry + 25.0)) {
+                for i in 0..13 {
+                    let ry = list_top + i as f32 * 26.0;
+                    if point_in_rect(x, y, rect(p.left + 12.0, ry, p.right - 12.0, ry + 23.0)) {
                         return Some(FlyoutHit::SettingsToggle(i));
                     }
                 }
@@ -3370,7 +3374,7 @@ impl StatusFlyout {
                     }
                 }
                 if !self.settings_cfg.game_fullscreen_blacklist.is_empty() {
-                    let chip_top = list_top + 11.0 * 28.0 + 88.0 + 88.0 + 24.0;
+                    let chip_top = list_top + 13.0 * 26.0 + 88.0 + 88.0 + 24.0;
                     let gap = 8.0;
                     let cw = (p.right - p.left - 32.0 - gap) * 0.5;
                     for i in 0..self.settings_cfg.game_fullscreen_blacklist.len().min(6) {
@@ -3809,43 +3813,53 @@ impl StatusFlyout {
                         SettingsAction::ToggleTopBar
                     }
                     1 => {
+                        self.settings_cfg.multi_monitor_top_bar =
+                            !self.settings_cfg.multi_monitor_top_bar;
+                        SettingsAction::ToggleMultiMonitorTopBar
+                    }
+                    2 => {
                         self.settings_cfg.top_bar_auto_hide_in_fullscreen =
                             !self.settings_cfg.top_bar_auto_hide_in_fullscreen;
                         SettingsAction::ToggleTopBarAutoHideFullscreen
                     }
-                    2 => {
+                    3 => {
                         self.settings_cfg.top_bar_show_perf_monitor =
                             !self.settings_cfg.top_bar_show_perf_monitor;
                         SettingsAction::ToggleTopBarPerfMonitor
                     }
-                    3 => {
+                    4 => {
                         self.settings_cfg.auto_hide = !self.settings_cfg.auto_hide;
                         SettingsAction::ToggleDockAutoHide
                     }
-                    4 => {
+                    5 => {
+                        self.settings_cfg.dock_follow_cursor_monitor =
+                            !self.settings_cfg.dock_follow_cursor_monitor;
+                        SettingsAction::ToggleDockFollowCursorMonitor
+                    }
+                    6 => {
                         self.settings_cfg.dock_always_on_desktop =
                             !self.settings_cfg.dock_always_on_desktop;
                         SettingsAction::ToggleDockAlwaysOnDesktop
                     }
-                    5 => {
+                    7 => {
                         self.settings_cfg.battery_saver_dock_fps =
                             !self.settings_cfg.battery_saver_dock_fps;
                         SettingsAction::ToggleBatterySaverFps
                     }
-                    6 => {
+                    8 => {
                         self.settings_cfg.win_key_launchpad = !self.settings_cfg.win_key_launchpad;
                         SettingsAction::ToggleWinKeyLaunchpad
                     }
-                    7 => {
+                    9 => {
                         self.settings_cfg.hide_native_taskbar =
                             !self.settings_cfg.hide_native_taskbar;
                         SettingsAction::ToggleHideNativeTaskbar
                     }
-                    8 => {
+                    10 => {
                         self.settings_cfg.show_dock_trash = !self.settings_cfg.show_dock_trash;
                         SettingsAction::ToggleShowDockTrash
                     }
-                    9 => {
+                    11 => {
                         self.settings_cfg.spotlight_hotkey_enabled =
                             !self.settings_cfg.spotlight_hotkey_enabled;
                         SettingsAction::ToggleSpotlightHotkey
