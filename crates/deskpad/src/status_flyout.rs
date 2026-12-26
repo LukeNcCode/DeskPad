@@ -112,6 +112,8 @@ pub enum SettingsAction {
     ToggleSpotlightHotkey,
     ToggleAutoUpdate,
     TriggerUpdateAction,
+    CloneWindowsTaskbar,
+    RestoreDockPinBackup,
     CycleHotCorner(u8),
     ToggleKeepAwake,
     ToggleDoNotDisturb,
@@ -195,6 +197,8 @@ enum FlyoutHit {
     SettingsIconSlider,
     SettingsToggle(usize),
     SettingsUpdateAction,
+    SettingsCloneTaskbar,
+    SettingsRestorePinBackup,
     SettingsHotCorner(u8),
     SettingsRemoveGame(usize),
 }
@@ -246,6 +250,7 @@ pub struct StatusFlyout {
     media_thumb_ver: u64,
     settings_cfg: DockConfig,
     update_snap: UpdateSnapshot,
+    pin_clone_notice: Option<(String, bool)>,
     audio_devices: Vec<AudioDeviceInfo>,
     power_plans: Vec<PowerPlanInfo>,
     power_confirm: Option<(PowerConfirmKind, Instant)>,
@@ -368,6 +373,7 @@ impl StatusFlyout {
                 media_thumb_ver: 0,
                 settings_cfg: DockConfig::default(),
                 update_snap: UpdateSnapshot::default(),
+                pin_clone_notice: None,
                 audio_devices: Vec::new(),
                 power_plans: Vec::new(),
                 power_confirm: None,
@@ -458,6 +464,13 @@ impl StatusFlyout {
         self.settings_cfg = cfg;
         if self.is_open_kind(FlyoutKind::Settings) {
             self.reposition_if_size_changed();
+            self.request_render();
+        }
+    }
+
+    pub fn set_pin_clone_notice(&mut self, msg: String, is_error: bool) {
+        self.pin_clone_notice = Some((msg, is_error));
+        if self.is_open_kind(FlyoutKind::Settings) {
             self.request_render();
         }
     }
@@ -861,7 +874,8 @@ impl StatusFlyout {
             FlyoutKind::Battery => {
                 self.power_plans = system_status::list_power_plans();
                 self.keep_awake = system_status::is_keep_awake_active();
-                self.do_not_disturb = system_status::query_do_not_disturb();
+                // Keep `self.do_not_disturb` strictly synchronized with `DockManager`'s single source of truth
+                // (pushed right before `toggle()` via `set_control_states`) so TopBar & Power panel never disagree!
             }
             FlyoutKind::Clock => {
                 if self.vis == FlyoutVis::Hidden {
@@ -943,8 +957,8 @@ impl StatusFlyout {
                         .div_ceil(2) as f32;
                     32.0 + rows * 26.0
                 };
-                // 10 toggles + Hot Corners + Auto-Update card
-                (352.0, 602.0 + game_extra)
+                // 10 toggles + Auto-Update card + Taskbar Clone Backup card + Hot Corners
+                (352.0, 624.0 + game_extra)
             }
         }
     }
@@ -2117,15 +2131,28 @@ impl StatusFlyout {
     }
 
     fn settings_update_card_rects(&self, p: D2D_RECT_F) -> (D2D_RECT_F, D2D_RECT_F) {
-        let top = p.top + 162.0 + 10.0 * 30.0 + 8.0;
-        let card = rect(p.left + 16.0, top, p.right - 16.0, top + 36.0);
-        let btn = rect(card.right - 82.0, card.top + 5.0, card.right - 6.0, card.bottom - 5.0);
+        let top = p.top + 162.0 + 10.0 * 28.0 + 6.0;
+        let card = rect(p.left + 16.0, top, p.right - 16.0, top + 34.0);
+        let btn = rect(card.right - 82.0, card.top + 4.0, card.right - 6.0, card.bottom - 4.0);
         (card, btn)
+    }
+
+    fn settings_taskbar_clone_rects(&self, p: D2D_RECT_F) -> (D2D_RECT_F, D2D_RECT_F, Option<D2D_RECT_F>) {
+        let top = p.top + 162.0 + 10.0 * 28.0 + 46.0;
+        let card = rect(p.left + 16.0, top, p.right - 16.0, top + 34.0);
+        if DockConfig::has_pre_clone_backup() {
+            let clone_btn = rect(card.right - 72.0, card.top + 4.0, card.right - 6.0, card.bottom - 4.0);
+            let restore_btn = rect(clone_btn.left - 64.0, card.top + 4.0, clone_btn.left - 5.0, card.bottom - 4.0);
+            (card, clone_btn, Some(restore_btn))
+        } else {
+            let clone_btn = rect(card.right - 82.0, card.top + 4.0, card.right - 6.0, card.bottom - 4.0);
+            (card, clone_btn, None)
+        }
     }
 
     fn settings_hot_corner_rects(&self, p: D2D_RECT_F) -> [(D2D_RECT_F, u8, &'static str, &'static str, bool); 4] {
         let hc = &self.settings_cfg.hot_corners;
-        let top = p.top + 162.0 + 10.0 * 30.0 + 50.0 + 30.0;
+        let top = p.top + 162.0 + 10.0 * 28.0 + 88.0 + 26.0;
         let gap = 8.0;
         let cw = (p.right - p.left - 32.0 - gap) * 0.5;
         let x0 = p.left + 16.0;
@@ -2207,8 +2234,8 @@ impl StatusFlyout {
 
         let list_top = div_y + 8.0;
         for (i, (label, on)) in self.settings_toggles().iter().enumerate() {
-            let ry = list_top + i as f32 * 30.0;
-            let rr = rect(p.left + 12.0, ry, p.right - 12.0, ry + 27.0);
+            let ry = list_top + i as f32 * 28.0;
+            let rr = rect(p.left + 12.0, ry, p.right - 12.0, ry + 25.0);
             let hov = self.hovered == Some(FlyoutHit::SettingsToggle(i));
             if hov {
                 self.renderer.fill_rr(rr, 8.0, self.surface(0.09, 0.07, alpha));
@@ -2219,7 +2246,7 @@ impl StatusFlyout {
                 rect(rr.left + 8.0, rr.top, rr.right - 52.0, rr.bottom),
                 self.ink(0.90 * alpha),
             );
-            let sw = rect(rr.right - 44.0, rr.top + 4.0, rr.right - 8.0, rr.bottom - 4.0);
+            let sw = rect(rr.right - 44.0, rr.top + 3.0, rr.right - 8.0, rr.bottom - 3.0);
             self.draw_toggle_pill(sw, if *on { 1.0 } else { 0.0 }, hov, alpha);
         }
 
@@ -2310,8 +2337,64 @@ impl StatusFlyout {
             );
         }
 
+        // Dock Pin Independent Backup & Windows Native Taskbar Clone bar
+        let (pin_card, clone_btn, restore_btn) = self.settings_taskbar_clone_rects(p);
+        self.renderer
+            .fill_rr(pin_card, 9.0, self.surface(0.075, 0.055, alpha));
+        self.renderer
+            .stroke_rr(pin_card, 9.0, 1.0, self.surface(0.13, 0.11, alpha));
+        let text_right = restore_btn.map(|r| r.left - 6.0).unwrap_or(clone_btn.left - 6.0);
+        let (pin_txt, pin_col) = match &self.pin_clone_notice {
+            Some((msg, true)) => (
+                msg.as_str(),
+                rgba(pal.danger.r, pal.danger.g, pal.danger.b, 0.92 * alpha),
+            ),
+            Some((msg, false)) => (msg.as_str(), self.accent_col(0.96 * alpha)),
+            None => ("独立备份 · 与系统任务栏互不影响", self.ink(0.74 * alpha)),
+        };
+        self.renderer.draw_text(
+            pin_txt,
+            &self.renderer.fmt_small,
+            rect(pin_card.left + 10.0, pin_card.top + 1.0, text_right, pin_card.bottom - 1.0),
+            pin_col,
+        );
+        if let Some(rb) = restore_btn {
+            let r_hov = self.hovered == Some(FlyoutHit::SettingsRestorePinBackup);
+            self.renderer.fill_rr(
+                rb,
+                7.0,
+                self.surface(
+                    if r_hov { 0.18 } else { 0.10 },
+                    if r_hov { 0.13 } else { 0.07 },
+                    alpha,
+                ),
+            );
+            self.renderer.draw_text(
+                "还原备份",
+                &self.renderer.fmt_small_center,
+                rb,
+                self.ink(0.88 * alpha),
+            );
+        }
+        let c_hov = self.hovered == Some(FlyoutHit::SettingsCloneTaskbar);
+        self.renderer.fill_rr(
+            clone_btn,
+            7.0,
+            self.surface(
+                if c_hov { 0.18 } else { 0.10 },
+                if c_hov { 0.13 } else { 0.07 },
+                alpha,
+            ),
+        );
+        self.renderer.draw_text(
+            "克隆任务栏",
+            &self.renderer.fmt_small_center,
+            clone_btn,
+            self.ink(0.90 * alpha),
+        );
+
         // Hot Corners 2x2 selector
-        let hc_div = list_top + 10.0 * 30.0 + 50.0;
+        let hc_div = list_top + 10.0 * 28.0 + 88.0;
         self.renderer.draw_line(
             p.left + 16.0,
             hc_div,
@@ -3256,8 +3339,8 @@ impl StatusFlyout {
                 }
                 let list_top = p.top + 162.0;
                 for i in 0..10 {
-                    let ry = list_top + i as f32 * 30.0;
-                    if point_in_rect(x, y, rect(p.left + 12.0, ry, p.right - 12.0, ry + 27.0)) {
+                    let ry = list_top + i as f32 * 28.0;
+                    if point_in_rect(x, y, rect(p.left + 12.0, ry, p.right - 12.0, ry + 25.0)) {
                         return Some(FlyoutHit::SettingsToggle(i));
                     }
                 }
@@ -3265,13 +3348,22 @@ impl StatusFlyout {
                 if point_in_rect(x, y, upd_btn) {
                     return Some(FlyoutHit::SettingsUpdateAction);
                 }
+                let (_, clone_btn, restore_btn) = self.settings_taskbar_clone_rects(p);
+                if point_in_rect(x, y, clone_btn) {
+                    return Some(FlyoutHit::SettingsCloneTaskbar);
+                }
+                if let Some(rb) = restore_btn {
+                    if point_in_rect(x, y, rb) {
+                        return Some(FlyoutHit::SettingsRestorePinBackup);
+                    }
+                }
                 for (cr, corner_id, _, _, _) in self.settings_hot_corner_rects(p) {
                     if point_in_rect(x, y, cr) {
                         return Some(FlyoutHit::SettingsHotCorner(corner_id));
                     }
                 }
                 if !self.settings_cfg.game_fullscreen_blacklist.is_empty() {
-                    let chip_top = list_top + 10.0 * 30.0 + 50.0 + 88.0 + 24.0;
+                    let chip_top = list_top + 10.0 * 28.0 + 88.0 + 88.0 + 24.0;
                     let gap = 8.0;
                     let cw = (p.right - p.left - 32.0 - gap) * 0.5;
                     for i in 0..self.settings_cfg.game_fullscreen_blacklist.len().min(6) {
@@ -3765,6 +3857,14 @@ impl StatusFlyout {
                     self.push_settings_action(SettingsAction::TriggerUpdateAction);
                     self.render_frame();
                 }
+            }
+            FlyoutHit::SettingsCloneTaskbar => {
+                self.push_settings_action(SettingsAction::CloneWindowsTaskbar);
+                self.render_frame();
+            }
+            FlyoutHit::SettingsRestorePinBackup => {
+                self.push_settings_action(SettingsAction::RestoreDockPinBackup);
+                self.render_frame();
             }
             FlyoutHit::SettingsHotCorner(corner_id) => {
                 match corner_id {

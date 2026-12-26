@@ -2048,9 +2048,17 @@ impl LaunchpadApp {
                 label: "以管理员身份运行".to_string(),
                 checked: false,
                 separator_before: false,
-                action: MenuAction::LaunchItem(target, true),
+                action: MenuAction::LaunchItem(target.clone(), true),
             });
         }
+        let dock_pin_path = file_path.clone().or_else(|| match &target {
+            LaunchTarget::AppsFolder { aumid, .. }
+                if !aumid.starts_with("::{") && !aumid.starts_with("deskpad.sys:") =>
+            {
+                Some(PathBuf::from(format!("shell:AppsFolder\\{}", aumid)))
+            }
+            _ => None,
+        });
         if let Some(ref fp) = file_path {
             entries.push(MenuEntry {
                 label: "打开文件所在位置".to_string(),
@@ -2058,20 +2066,22 @@ impl LaunchpadApp {
                 separator_before: true,
                 action: MenuAction::RevealItem(fp.clone()),
             });
+        }
+        if let Some(ref pin_p) = dock_pin_path {
             if let Some(ref dock) = self.dock {
-                if let Some(pinned_key) = dock.is_path_pinned(fp) {
+                if let Some(pinned_key) = dock.is_path_pinned(pin_p) {
                     entries.push(MenuEntry {
                         label: "从程序坞取消固定".to_string(),
                         checked: false,
-                        separator_before: false,
+                        separator_before: file_path.is_none(),
                         action: MenuAction::UnpinFromDock(pinned_key),
                     });
                 } else {
                     entries.push(MenuEntry {
                         label: "固定到程序坞".to_string(),
                         checked: false,
-                        separator_before: false,
-                        action: MenuAction::PinToDock(fp.clone(), item_name),
+                        separator_before: file_path.is_none(),
+                        action: MenuAction::PinToDock(pin_p.clone(), item_name),
                     });
                 }
             }

@@ -369,6 +369,7 @@ pub struct LiquidGlassDock {
     spotlight_hotkey_registered: bool,
     keep_awake: bool,
     do_not_disturb: bool,
+    dnd_ext_on_streak: u8,
     hc_corner: Option<u8>,
     hc_since: Option<Instant>,
     hc_fired: Option<u8>,
@@ -638,7 +639,9 @@ impl LiquidGlassDock {
                 allow_global_hooks: enable_tray_proxy,
                 spotlight_hotkey_registered: false,
                 keep_awake: false,
-                do_not_disturb: system_status::query_do_not_disturb(),
+                do_not_disturb: system_status::query_do_not_disturb()
+                    && !system_status::is_auto_fullscreen_quiet_context(&[]),
+                dnd_ext_on_streak: 0,
                 hc_corner: None,
                 hc_since: None,
                 hc_fired: None,
@@ -1099,11 +1102,39 @@ impl LiquidGlassDock {
     pub fn toggle_do_not_disturb(&mut self) {
         let next = !self.do_not_disturb;
         self.do_not_disturb = system_status::set_do_not_disturb(next);
+        self.dnd_ext_on_streak = 0;
         if self.do_not_disturb && !self.message_alerts.is_empty() {
             self.message_alerts.clear();
             self.sync_top_bar_alerts();
         }
         self.sync_control_states_ui();
+    }
+
+    /// Reconciles DeskPad's Do Not Disturb indicator with Windows 11 WNF while filtering out
+    /// transient automatic fullscreen Focus Assist activations (Launchpad, PixPin, fullscreen videos/games)
+    /// so ghost moon icons never flicker on TopBar and TopBar + Power Flyout NEVER disagree!
+    fn sync_do_not_disturb_now(&mut self) {
+        let live_dnd = system_status::query_do_not_disturb();
+        let in_auto_fs = if live_dnd && !self.do_not_disturb {
+            self.launchpad_open || system_status::is_auto_fullscreen_quiet_context(&self.own_hwnds())
+        } else {
+            false
+        };
+        let (next, next_streak) = reconcile_do_not_disturb_state(
+            self.do_not_disturb,
+            self.dnd_ext_on_streak,
+            live_dnd,
+            in_auto_fs,
+        );
+        self.dnd_ext_on_streak = next_streak;
+        if next != self.do_not_disturb {
+            self.do_not_disturb = next;
+            if self.do_not_disturb && !self.message_alerts.is_empty() {
+                self.message_alerts.clear();
+                self.sync_top_bar_alerts();
+            }
+            self.sync_control_states_ui();
+        }
     }
 
     pub fn empty_trash(&mut self) {
@@ -1532,10 +1563,16 @@ impl LiquidGlassDock {
             let live_icon_file = live_target.as_ref().unwrap_or(&effective_launch);
             let path_shifted = self.resolved_icon_paths.get(&p.match_key) != Some(live_icon_file);
             if !self.icon_cache.contains_key(&p.match_key) || path_shifted {
-                let src = live_target
-                    .as_ref()
-                    .map(|e| IconSource::TargetPath(e.clone()))
-                    .unwrap_or_else(|| IconSource::ShortcutFile(effective_launch.clone()));
+                let src = if let Some(raw_aumid) =
+                    crate::dock_config::extract_apps_folder_aumid(&effective_launch)
+                {
+                    IconSource::AppsFolder(raw_aumid)
+                } else {
+                    live_target
+                        .as_ref()
+                        .map(|e| IconSource::TargetPath(e.clone()))
+                        .unwrap_or_else(|| IconSource::ShortcutFile(effective_launch.clone()))
+                };
                 let px = icon_loader::load_shortcut_icon(&effective_launch, &src);
                 self.renderer.set_icon(&p.match_key, &px);
                 self.icon_cache.insert(p.match_key.clone(), px);
@@ -3896,18 +3933,8 @@ impl LiquidGlassDock {
                         if should_pin {
                             let insert_idx = self.pinned_cfg_insert_idx_for_app_pos(drag.slot_idx);
                             if let Some(app) = self.apps.get(drag.slot_idx).cloned() {
-                                if let Some(ref p) = app.launch_path {
-                                    self.config.insert_pinned_app_at(
-                                        insert_idx,
-                                        PinnedDockApp {
-                                            match_key: app.key.clone(),
-                                            name: app.name.clone(),
-                                            launch_path: p.clone(),
-                                            target_exe: Some(p.clone()),
-                                            aumid: app.aumid.clone(),
-                                            is_separator: false,
-                                        },
-                                    );
+                                if let Some(pinned_app) = pinned_app_from_dock_entry(&app) {
+                                    self.config.insert_pinned_app_at(insert_idx, pinned_app);
                                     self.refresh_running_apps();
                                 }
                             }
@@ -3956,7 +3983,7 @@ impl LiquidGlassDock {
                 }
                 if let Some((live, is_folder, name)) = launch_job {
                     self.begin_pending_launch_focus(is_folder, if is_folder { Some(&name) } else { None });
-                    shortcuts::launch_shortcut(&live, false);
+                    launch_dock_entry_path(&live);
                     self.start_anim_timer();
                 }
             }
@@ -4227,6 +4254,10 @@ impl LiquidGlassDock {
                             proxy.ensure_topmost_if_needed();
                         }
                         self.refresh_tray_icons();
+                    }
+                    if kind == FlyoutKind::Battery {
+                        self.sync_do_not_disturb_now();
+                        self.sync_control_states_ui();
                     }
                     self.hide_preview();
                     if let Some(ref mut flyout) = self.flyout {
@@ -4608,6 +4639,10 @@ impl LiquidGlassDock {
         let anchor_screen_cx = self.win_left_px + (anchor_dip * scale).round() as i32;
         let pill_top_screen_y = self.mon_rect.bottom
             - ((self.pill_height_dip() + PILL_BOTTOM_MARGIN_DIP) * scale).round() as i32;
+        if kind == FlyoutKind::Battery {
+            self.sync_do_not_disturb_now();
+            self.sync_control_states_ui();
+        }
         if let Some(ref mut flyout) = self.flyout {
             if kind == FlyoutKind::Settings {
                 flyout.set_settings_config(self.config.clone());
@@ -4638,7 +4673,7 @@ impl LiquidGlassDock {
                 }
                 if let Some((live, is_folder, name)) = mid_launch {
                     self.begin_pending_launch_focus(is_folder, if is_folder { Some(&name) } else { None });
-                    shortcuts::launch_shortcut(&live, false);
+                    launch_dock_entry_path(&live);
                     self.start_anim_timer();
                 }
             }
@@ -4835,6 +4870,10 @@ impl LiquidGlassDock {
         if !self.config.show_launchpad_divider || !self.config.show_trash_divider {
             items.push(MenuItem::action(218, "恢复默认分隔竖条"));
         }
+        items.push(MenuItem::action(220, "从系统任务栏克隆固定应用"));
+        if DockConfig::has_pre_clone_backup() {
+            items.push(MenuItem::action(221, "还原克隆前的软件坞备份"));
+        }
         items.push(MenuItem::action_with_trailing(215, "偏好设置...", "›"));
         items.push(MenuItem::Separator);
         items.push(MenuItem::action(205, "收纳桌面应用到启动台"));
@@ -4894,7 +4933,7 @@ impl LiquidGlassDock {
                             app.is_folder,
                             if app.is_folder { Some(&app.name) } else { None },
                         );
-                        shortcuts::launch_shortcut(&live, false);
+                        launch_dock_entry_path(&live);
                     }
                 }
                 102 => {
@@ -4902,19 +4941,9 @@ impl LiquidGlassDock {
                     self.refresh_running_apps();
                 }
                 103 => {
-                    if let Some(ref p) = app.launch_path {
+                    if let Some(pinned_app) = pinned_app_from_dock_entry(&app) {
                         let insert_idx = self.left_pinned_len();
-                        self.config.insert_pinned_app_at(
-                            insert_idx,
-                            PinnedDockApp {
-                                match_key: app.key.clone(),
-                                name: app.name.clone(),
-                                launch_path: p.clone(),
-                                target_exe: Some(p.clone()),
-                                aumid: app.aumid.clone(),
-                                is_separator: false,
-                            },
-                        );
+                        self.config.insert_pinned_app_at(insert_idx, pinned_app);
                         self.refresh_running_apps();
                     }
                 }
@@ -5037,6 +5066,12 @@ impl LiquidGlassDock {
                         updater::download_and_install_async(self.dock_hwnd);
                         self.open_settings_panel();
                     }
+                    220 => {
+                        self.clone_windows_taskbar_into_dock();
+                    }
+                    221 => {
+                        self.restore_dock_pin_backup();
+                    }
                     215 => {
                         if let Some(ref mut f) = self.flyout {
                             f.set_settings_config(self.config.clone());
@@ -5074,6 +5109,8 @@ impl LiquidGlassDock {
                         let _ = PostMessageW(self.ipc_hwnd, WM_DESKPAD_RESTORE, WPARAM(0), LPARAM(0));
                     }
                     207 => {
+                        self.sync_do_not_disturb_now();
+                        self.sync_control_states_ui();
                         if from_top_bar {
                             if let Some(ref tb) = self.top_bar {
                                 let bottom_y = tb.bar_bottom_screen_y();
@@ -5167,6 +5204,12 @@ impl LiquidGlassDock {
                     self.last_auto_update_check = Some(Instant::now());
                     updater::download_and_install_async(self.dock_hwnd);
                 }
+                SettingsAction::CloneWindowsTaskbar => {
+                    self.clone_windows_taskbar_into_dock();
+                }
+                SettingsAction::RestoreDockPinBackup => {
+                    self.restore_dock_pin_backup();
+                }
                 SettingsAction::CycleHotCorner(corner_id) => {
                     match corner_id {
                         0 => {
@@ -5211,6 +5254,46 @@ impl LiquidGlassDock {
         }
         if let Some(ref mut f) = self.flyout {
             f.set_settings_config(self.config.clone());
+        }
+    }
+
+    fn clone_windows_taskbar_into_dock(&mut self) {
+        let (msg, is_err) = match self.config.clone_from_windows_taskbar() {
+            Ok(n) => {
+                self.resolved_icon_paths.clear();
+                self.resolved_aumids.clear();
+                self.refresh_running_apps();
+                self.update_dock_window_geometry();
+                if self.vis == DockVisibility::Shown {
+                    self.request_render();
+                }
+                (format!("已克隆 {} 项（已备份原列表）", n), false)
+            }
+            Err(e) => (e, true),
+        };
+        if let Some(ref mut f) = self.flyout {
+            f.set_settings_config(self.config.clone());
+            f.set_pin_clone_notice(msg, is_err);
+        }
+    }
+
+    fn restore_dock_pin_backup(&mut self) {
+        let (msg, is_err) = match self.config.restore_pre_clone_backup() {
+            Ok(n) => {
+                self.resolved_icon_paths.clear();
+                self.resolved_aumids.clear();
+                self.refresh_running_apps();
+                self.update_dock_window_geometry();
+                if self.vis == DockVisibility::Shown {
+                    self.request_render();
+                }
+                (format!("已还原原软件坞备份（{} 项）", n), false)
+            }
+            Err(e) => (e, true),
+        };
+        if let Some(ref mut f) = self.flyout {
+            f.set_settings_config(self.config.clone());
+            f.set_pin_clone_notice(msg, is_err);
         }
     }
 
@@ -5859,17 +5942,7 @@ unsafe extern "system" fn dock_wnd_proc(
                     if dock.status_tick_count % 6 == 0 && dock.tray_proxy.is_some() {
                         brightness::request_async_refresh(dock.dock_hwnd);
                     }
-                    if dock.status_tick_count % 3 == 0 {
-                        let live_dnd = system_status::query_do_not_disturb();
-                        if live_dnd != dock.do_not_disturb {
-                            dock.do_not_disturb = live_dnd;
-                            if live_dnd && !dock.message_alerts.is_empty() {
-                                dock.message_alerts.clear();
-                                dock.sync_top_bar_alerts();
-                            }
-                            dock.sync_control_states_ui();
-                        }
-                    }
+                    dock.sync_do_not_disturb_now();
                     if dock.status_tick_count % 3 == 0 && dock.tray_proxy.is_some() {
                         let need_devices = dock
                             .flyout
@@ -6344,6 +6417,107 @@ fn point_in_dock_keep_alive_zone(
         && pt.y <= mon_rect.bottom + 2
 }
 
+/// Pure state machine reconciling DeskPad's Do Not Disturb indicator with Windows 11 WNF:
+/// - Disables immediately when Windows reports DND off (`live_dnd == false`).
+/// - Completely ignores transient automatic fullscreen Focus Assist activations (Launchpad,
+///   PixPin/Snipping Tool, fullscreen videos/games, `QUNS_BUSY`) so ghost moon icons NEVER appear.
+/// - Requires 2 consecutive normal-desktop readings before adopting an external `false -> true` change.
+fn reconcile_do_not_disturb_state(
+    current: bool,
+    ext_on_streak: u8,
+    live_dnd: bool,
+    in_auto_fullscreen: bool,
+) -> (bool, u8) {
+    if !live_dnd {
+        return (false, 0);
+    }
+    if current {
+        return (true, 0);
+    }
+    if in_auto_fullscreen {
+        return (false, 0);
+    }
+    let next_streak = ext_on_streak.saturating_add(1);
+    if next_streak >= 2 {
+        (true, next_streak)
+    } else {
+        (false, next_streak)
+    }
+}
+
+fn launch_dock_entry_path(path: &Path) {
+    if let Some(raw_aumid) = crate::dock_config::extract_apps_folder_aumid(path) {
+        crate::app_catalog::launch_apps_folder_app(&raw_aumid, None, false);
+    } else {
+        shortcuts::launch_shortcut(path, false);
+    }
+}
+
+fn pinned_app_from_dock_entry(app: &DockAppEntry) -> Option<PinnedDockApp> {
+    if let Some(ref p) = app.launch_path {
+        if let Some(raw_aumid) = crate::dock_config::extract_apps_folder_aumid(p) {
+            let a_lower = raw_aumid.to_ascii_lowercase();
+            return Some(PinnedDockApp {
+                match_key: if a_lower == "microsoft.windows.explorer" {
+                    r"c:\windows\explorer.exe".to_string()
+                } else {
+                    format!("aumid:{}", a_lower)
+                },
+                name: app.name.clone(),
+                launch_path: p.clone(),
+                target_exe: None,
+                aumid: Some(a_lower),
+                is_separator: false,
+            });
+        }
+        let is_uwp_host = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| {
+                let l = n.to_ascii_lowercase();
+                l == "applicationframehost.exe" || l == "wwahost.exe"
+            })
+            .unwrap_or(false);
+        if is_uwp_host {
+            if let Some(ref a) = app.aumid {
+                let a_lower = a.trim().to_ascii_lowercase();
+                if !a_lower.is_empty() {
+                    return Some(PinnedDockApp {
+                        match_key: format!("aumid:{}", a_lower),
+                        name: app.name.clone(),
+                        launch_path: PathBuf::from(format!("shell:AppsFolder\\{}", a.trim())),
+                        target_exe: None,
+                        aumid: Some(a_lower),
+                        is_separator: false,
+                    });
+                }
+            }
+        }
+        return Some(PinnedDockApp {
+            match_key: app.key.clone(),
+            name: app.name.clone(),
+            launch_path: p.clone(),
+            target_exe: Some(p.clone()),
+            aumid: app.aumid.clone(),
+            is_separator: false,
+        });
+    }
+    if let Some(ref a) = app.aumid {
+        let a_lower = a.trim().to_ascii_lowercase();
+        if !a_lower.is_empty() {
+            return Some(PinnedDockApp {
+                match_key: format!("aumid:{}", a_lower),
+                name: app.name.clone(),
+                launch_path: PathBuf::from(format!("shell:AppsFolder\\{}", a.trim())),
+                target_exe: None,
+                aumid: Some(a_lower),
+                is_separator: false,
+            });
+        }
+    }
+    None
+}
+
 /// Fallback matcher for Pass 2 & Pass 3 of `refresh_running_apps()`:
 /// Matches a pinned launcher/versioned/stub shortcut (such as Douyin `douyin_launcher.exe` ->
 /// `4.8.0\douyin.exe`, Steam `Steam.exe` -> `steamwebhelper.exe`, Firefox's Desktop `Firefox.exe`,
@@ -6721,5 +6895,148 @@ mod tests {
         let no_dividers = vec![mk_app("chrome.exe"), mk_app("steam.exe")];
         assert_eq!(compute_right_pinned_split(&no_dividers, true), 2);
         assert_eq!(compute_right_pinned_split(&no_dividers, false), 2);
+    }
+
+    #[test]
+    fn parses_taskband_favorites_pidl_stream_in_exact_order_and_rejects_corrupt_blobs() {
+        use crate::dock_config::parse_taskband_favorites_pidls;
+
+        // Valid minimal PIDL: 1 SHITEMID (cb=6, payload=[1,2,3,4]) + null terminator (0x0000) = 8 bytes
+        let pidl1: [u8; 8] = [6, 0, 1, 2, 3, 4, 0, 0];
+        let pidl2: [u8; 10] = [4, 0, 0xAA, 0xBB, 4, 0, 0xCC, 0xDD, 0, 0];
+
+        let mut blob = Vec::new();
+        blob.push(0x00);
+        blob.extend_from_slice(&(pidl1.len() as u32).to_le_bytes());
+        blob.extend_from_slice(&pidl1);
+        blob.push(0x00);
+        blob.extend_from_slice(&(pidl2.len() as u32).to_le_bytes());
+        blob.extend_from_slice(&pidl2);
+        blob.push(0xFF);
+
+        let parsed = parse_taskband_favorites_pidls(&blob);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0], &pidl1);
+        assert_eq!(parsed[1], &pidl2);
+
+        // Empty terminator-only blob (0 pinned taskbar items)
+        assert!(parse_taskband_favorites_pidls(&[0xFF]).is_empty());
+        assert!(parse_taskband_favorites_pidls(&[]).is_empty());
+
+        // Truncated / malformed PIDL (missing 0x0000 terminator) must be rejected cleanly
+        let bad_blob = [0x00, 4, 0, 0, 0, 10, 0, 1, 2, 0xFF];
+        assert!(parse_taskband_favorites_pidls(&bad_blob).is_empty());
+    }
+
+    #[test]
+    fn clones_taskbar_shortcuts_into_isolated_backup_and_survives_source_deletion() {
+        use crate::dock_config::{
+            clone_windows_pinned_taskbar_into, extract_apps_folder_aumid,
+            is_under_windows_taskbar_pins_dir, mirror_shortcut_into_dir,
+        };
+
+        let root = std::env::temp_dir().join(format!(
+            "deskpad_pin_isolation_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let fake_tb = root
+            .join("Microsoft")
+            .join("Internet Explorer")
+            .join("Quick Launch")
+            .join("User Pinned")
+            .join("TaskBar");
+        let pins_dir = root.join("DockPins");
+        std::fs::create_dir_all(&fake_tb).unwrap();
+
+        let src_a = fake_tb.join("AppA.url");
+        let src_b = fake_tb.join("AppA.url"); // same filename collision test via second dir
+        let fake_tb2 = root.join("Other");
+        std::fs::create_dir_all(&fake_tb2).unwrap();
+        let src_b_other = fake_tb2.join("AppA.url");
+        std::fs::write(&src_a, b"[InternetShortcut]\r\nURL=https://example.com/a\r\n").unwrap();
+        std::fs::write(&src_b_other, b"[InternetShortcut]\r\nURL=https://example.com/b\r\n").unwrap();
+        assert!(is_under_windows_taskbar_pins_dir(&src_a));
+        assert!(!is_under_windows_taskbar_pins_dir(&pins_dir.join("AppA.url")));
+
+        // 1. Mirror into DeskPad's isolated DockPins dir
+        let mirrored_a = mirror_shortcut_into_dir(&src_a, &pins_dir, "AppA", "key:a");
+        assert!(mirrored_a.starts_with(&pins_dir));
+        assert!(mirrored_a.exists());
+
+        // 2. Deleting original shortcut from native TaskBar must NOT break DeskPad's cloned copy!
+        std::fs::remove_file(&src_a).unwrap();
+        assert!(!src_b.exists());
+        assert!(mirrored_a.exists());
+
+        // 3. Different shortcut with identical filename gets deterministic hashed filename (zero clobber)
+        let mirrored_b = mirror_shortcut_into_dir(&src_b_other, &pins_dir, "AppA", "key:b");
+        assert!(mirrored_b.starts_with(&pins_dir));
+        assert_ne!(mirrored_a, mirrored_b);
+        assert!(mirrored_a.exists() && mirrored_b.exists());
+
+        // 4. Snapshot backup save/load roundtrip + AppsFolder AUMID extraction
+        let snap_path = root.join("dock_pins_backup.json");
+        let uwp_path = PathBuf::from(r"shell:AppsFolder\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App");
+        assert_eq!(
+            extract_apps_folder_aumid(&uwp_path).as_deref(),
+            Some("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App")
+        );
+        let sample = vec![PinnedDockApp {
+            match_key: "aumid:microsoft.windowsterminal_8wekyb3d8bbwe!app".to_string(),
+            name: "终端".to_string(),
+            launch_path: uwp_path,
+            target_exe: None,
+            aumid: Some("microsoft.windowsterminal_8wekyb3d8bbwe!app".to_string()),
+            is_separator: false,
+        }];
+        DockConfig::save_snapshot(&snap_path, "test_backup", &sample);
+        let loaded = DockConfig::load_snapshot(&snap_path).expect("snapshot loads cleanly");
+        assert_eq!(loaded.source, "test_backup");
+        assert_eq!(loaded.pinned.len(), 1);
+        assert_eq!(loaded.pinned[0].name, "终端");
+
+        // 5. Live read-only Windows Taskbar cloner smoke test (must never reference native TaskBar dir)
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let live_cloned = clone_windows_pinned_taskbar_into(&pins_dir);
+        for item in &live_cloned {
+            assert!(
+                !is_under_windows_taskbar_pins_dir(&item.launch_path),
+                "cloned taskbar item {:?} must NEVER directly reference native User Pinned\\TaskBar!",
+                item.launch_path
+            );
+        }
+        unsafe {
+            CoUninitialize();
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn suppresses_ghost_dnd_during_fullscreen() {
+        // 1. Transient Windows 11 auto-fullscreen Focus Assist (Launchpad / video / game)
+        //    must NEVER flip DeskPad's DND indicator from false -> true!
+        let (dnd, streak) = reconcile_do_not_disturb_state(false, 0, true, true);
+        assert!(!dnd && streak == 0);
+        let (dnd, streak) = reconcile_do_not_disturb_state(false, 1, true, true);
+        assert!(!dnd && streak == 0);
+
+        // 2. Single transient blip right as fullscreen exits also gets filtered (needs 2 normal ticks)
+        let (dnd, streak) = reconcile_do_not_disturb_state(false, 0, true, false);
+        assert!(!dnd && streak == 1);
+        let (dnd, streak) = reconcile_do_not_disturb_state(false, streak, false, false);
+        assert!(!dnd && streak == 0);
+
+        // 3. Genuine persistent Windows Settings manual DND (2 consecutive non-fullscreen ticks) adopts true
+        let (dnd, streak) = reconcile_do_not_disturb_state(false, 0, true, false);
+        assert!(!dnd && streak == 1);
+        let (dnd, streak) = reconcile_do_not_disturb_state(dnd, streak, true, false);
+        assert!(dnd && streak == 2);
+
+        // 4. Turning DND off turns off IMMEDIATELY (0 hysteresis)
+        let (dnd, streak) = reconcile_do_not_disturb_state(true, 0, false, false);
+        assert!(!dnd && streak == 0);
     }
 }

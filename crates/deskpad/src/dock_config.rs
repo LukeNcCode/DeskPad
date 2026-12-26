@@ -1,3 +1,4 @@
+use std::ffi::c_void;
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -5,13 +6,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use windows::core::{GUID, Interface, PCWSTR};
+use windows::core::{GUID, HRESULT, IUnknown, Interface, PCWSTR};
 use windows::Win32::Foundation::MAX_PATH;
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ,
+    CLSCTX_ALL, CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IPersistFile, STGM_READ,
 };
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RegGetValueW};
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, PROPERTYKEY};
-use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+use windows::Win32::UI::Shell::{
+    IEnumFullIDList, IShellItem, IShellItem2, IShellLinkW, SHCreateItemFromIDList,
+    SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, ShellLink,
+};
 
 /// `System.AppUserModel.ID` (`{9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}`, pid 5) —
 /// the native Windows 11 Taskbar identity binding `.lnk` shortcuts, PWAs, UWP/MSIX apps,
@@ -20,6 +26,35 @@ pub const PKEY_APP_USER_MODEL_ID: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3),
     pid: 5,
 };
+
+/// Windows Shell Taskband pinned list COM coclass (`CLSID_TaskbandPin`).
+const CLSID_TASKBAND_PIN: GUID = GUID::from_u128(0x90AA3A4E_1CBA_4233_B8BB_535773D48449);
+/// Windows 10 1809+ / Windows 11 `IPinnedList3` IID (slot 3 = `EnumObjects(IEnumFullIDList**)`).
+const IID_IPINNED_LIST3: GUID = GUID::from_u128(0x0DD79AE2_D156_45D4_9EEB_3B549769E940);
+/// Windows 7 / early Windows 10 `IPinnedList2` fallback IID (slot 3 = `EnumObjects`).
+const IID_IPINNED_LIST2: GUID = GUID::from_u128(0xBBD20037_BC0E_42F1_913F_E2936BB0EA0C);
+
+/// Extracts the raw AUMID if `path` uses DeskPad's `shell:AppsFolder\<AUMID>` notation
+/// (used for cloned Windows 11 Store/UWP/MSIX taskbar pins so they launch & show crisp icons
+/// with zero filesystem dependency on the native Windows taskbar).
+pub fn extract_apps_folder_aumid(path: &Path) -> Option<String> {
+    let s = path.to_string_lossy();
+    let lower = s.to_ascii_lowercase();
+    let rest = lower.strip_prefix("shell:appsfolder\\")?;
+    let raw = s[s.len() - rest.len()..].trim();
+    if raw.is_empty() {
+        None
+    } else {
+        Some(raw.to_string())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DockPinSnapshot {
+    pub saved_at_unix: u64,
+    pub source: String,
+    pub pinned: Vec<PinnedDockApp>,
+}
 
 static SEP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -249,18 +284,168 @@ impl DockConfig {
         base.join("DeskPad").join("dock_config.json")
     }
 
+    /// Isolated DeskPad-owned directory storing cloned `.lnk`/`.url`/`.appref-ms` files for pinned
+    /// Dock items so edits or unpins on the native Windows taskbar NEVER break DeskPad (and vice versa).
+    pub fn dock_pins_dir() -> PathBuf {
+        Self::config_path()
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("DockPins")
+    }
+
+    /// Clean untouched snapshot of the Windows native taskbar pinned apps cloned by DeskPad.
+    pub fn taskbar_clone_backup_path() -> PathBuf {
+        Self::config_path()
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("dock_taskbar_clone.json")
+    }
+
+    /// Automatic backup of DeskPad's customized pinned list taken before a manual taskbar re-clone.
+    pub fn pre_clone_backup_path() -> PathBuf {
+        Self::config_path()
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("dock_pins_backup.json")
+    }
+
+    pub fn has_pre_clone_backup() -> bool {
+        Self::pre_clone_backup_path().exists()
+    }
+
     pub fn load() -> Self {
         let path = Self::config_path();
         if let Ok(text) = fs::read_to_string(&path) {
-            if let Ok(cfg) = serde_json::from_str::<DockConfig>(&text) {
+            if let Ok(mut cfg) = serde_json::from_str::<DockConfig>(&text) {
+                // Upgrade safety: migrate any legacy pins whose `launch_path` still points inside
+                // `%APPDATA%\...\User Pinned\TaskBar` into DeskPad's own isolated `DockPins\` folder.
+                if cfg.isolate_external_taskbar_pins() {
+                    cfg.save();
+                }
                 return cfg;
             }
         }
-        // First-run smart seeding: import user's existing Windows Taskbar pinned shortcuts!
+        // First-run smart clone: clone user's existing Windows native Taskbar pinned apps
+        // (in exact Win11 order, Win32 + UWP/Store) into DeskPad's own isolated backup directory!
         let mut cfg = Self::default();
-        cfg.pinned = seed_from_windows_pinned_taskbar();
+        let mut cloned = clone_windows_pinned_taskbar_into(&Self::dock_pins_dir());
+        if !cloned.is_empty() {
+            Self::save_snapshot(
+                &Self::taskbar_clone_backup_path(),
+                "windows_taskbar_clone",
+                &cloned,
+            );
+        } else {
+            // Ensure File Explorer is handy when the native Windows taskbar has zero pinned items
+            let explorer = PathBuf::from(r"C:\Windows\explorer.exe");
+            if explorer.exists() {
+                cloned.push(PinnedDockApp {
+                    match_key: explorer.to_string_lossy().to_lowercase(),
+                    name: "文件资源管理器".to_string(),
+                    launch_path: explorer.clone(),
+                    target_exe: Some(explorer),
+                    aumid: Some("microsoft.windows.explorer".to_string()),
+                    is_separator: false,
+                });
+            }
+        }
+        cfg.pinned = cloned;
         cfg.save();
         cfg
+    }
+
+    /// Copies any pinned `.lnk`/`.url` still referencing Windows's `User Pinned\TaskBar` directory
+    /// into DeskPad's isolated `DockPins\` folder so DeskPad and Windows Taskbar never interfere.
+    pub fn isolate_external_taskbar_pins(&mut self) -> bool {
+        let pins_dir = Self::dock_pins_dir();
+        let mut changed = false;
+        for p in &mut self.pinned {
+            if p.is_divider() || extract_apps_folder_aumid(&p.launch_path).is_some() {
+                continue;
+            }
+            if is_under_windows_taskbar_pins_dir(&p.launch_path) && p.launch_path.exists() {
+                let mirrored = mirror_shortcut_into_dir(
+                    &p.launch_path,
+                    &pins_dir,
+                    &p.name,
+                    &p.match_key,
+                );
+                if mirrored != p.launch_path {
+                    p.launch_path = mirrored;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// Clones the current Windows native Taskbar pinned apps (strictly READ-ONLY on Windows)
+    /// into DeskPad's isolated `DockPins\` backup and updates DeskPad's pinned list.
+    /// Automatically backs up DeskPad's previous pinned list to `dock_pins_backup.json` first.
+    pub fn clone_from_windows_taskbar(&mut self) -> Result<usize, String> {
+        let pins_dir = Self::dock_pins_dir();
+        let cloned = clone_windows_pinned_taskbar_into(&pins_dir);
+        if cloned.is_empty() {
+            return Err("系统任务栏暂无固定应用，已保留当前列表".to_string());
+        }
+        if !self.pinned.is_empty() {
+            Self::save_snapshot(
+                &Self::pre_clone_backup_path(),
+                "pre_clone_backup",
+                &self.pinned,
+            );
+        }
+        Self::save_snapshot(
+            &Self::taskbar_clone_backup_path(),
+            "windows_taskbar_clone",
+            &cloned,
+        );
+        let count = cloned.len();
+        self.pinned = cloned;
+        self.save();
+        Ok(count)
+    }
+
+    /// Restores DeskPad's independent pinned backup saved prior to the last taskbar re-clone.
+    pub fn restore_pre_clone_backup(&mut self) -> Result<usize, String> {
+        let snap = Self::load_snapshot(&Self::pre_clone_backup_path())
+            .ok_or_else(|| "未找到可还原的软件坞备份".to_string())?;
+        if snap.pinned.is_empty() {
+            return Err("备份列表为空".to_string());
+        }
+        let count = snap.pinned.len();
+        self.pinned = snap.pinned;
+        let _ = self.isolate_external_taskbar_pins();
+        self.save();
+        Ok(count)
+    }
+
+    pub fn save_snapshot(path: &Path, source: &str, pinned: &[PinnedDockApp]) {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let snap = DockPinSnapshot {
+            saved_at_unix: now,
+            source: source.to_string(),
+            pinned: pinned.to_vec(),
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&snap) {
+            let tmp = path.with_extension("json.tmp");
+            if fs::write(&tmp, &json).is_ok() {
+                let _ = fs::rename(&tmp, path);
+            } else {
+                let _ = fs::write(path, &json);
+            }
+        }
+    }
+
+    pub fn load_snapshot(path: &Path) -> Option<DockPinSnapshot> {
+        let text = fs::read_to_string(path).ok()?;
+        serde_json::from_str::<DockPinSnapshot>(&text).ok()
     }
 
     pub fn save(&self) {
@@ -311,6 +496,22 @@ impl DockConfig {
     /// Finds an already-pinned Dock item matching `path` (by exact path, resolved `.lnk` target,
     /// live Desktop<->Vault path, or non-generic `.exe` basename such as Firefox's Desktop stub).
     pub fn find_matching_pinned_key(&self, path: &Path) -> Option<String> {
+        if let Some(raw_aumid) = extract_apps_folder_aumid(path) {
+            let aumid_lower = raw_aumid.to_ascii_lowercase();
+            let key = if aumid_lower == "microsoft.windows.explorer" {
+                r"c:\windows\explorer.exe".to_string()
+            } else {
+                format!("aumid:{}", aumid_lower)
+            };
+            return self
+                .pinned
+                .iter()
+                .find(|p| {
+                    !p.is_divider()
+                        && (p.match_key == key || p.aumid.as_deref() == Some(aumid_lower.as_str()))
+                })
+                .map(|p| p.match_key.clone());
+        }
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
@@ -366,6 +567,44 @@ impl DockConfig {
         custom_name: Option<&str>,
         insert_idx: usize,
     ) -> Option<String> {
+        // Support `shell:AppsFolder\<AUMID>` paths directly (for UWP / Store / MSIX apps)
+        if let Some(raw_aumid) = extract_apps_folder_aumid(dropped) {
+            let aumid_lower = raw_aumid.to_ascii_lowercase();
+            let match_key = if aumid_lower == "microsoft.windows.explorer" {
+                r"c:\windows\explorer.exe".to_string()
+            } else {
+                format!("aumid:{}", aumid_lower)
+            };
+            if let Some(existing) = self.pinned.iter().find(|p| {
+                p.match_key == match_key || p.aumid.as_deref() == Some(aumid_lower.as_str())
+            }) {
+                return Some(existing.match_key.clone());
+            }
+            let name = custom_name
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| raw_aumid.clone());
+            let (launch_path, target_exe) = if aumid_lower == "microsoft.windows.explorer" {
+                let ex = PathBuf::from(r"C:\Windows\explorer.exe");
+                (ex.clone(), Some(ex))
+            } else {
+                (PathBuf::from(format!("shell:AppsFolder\\{}", raw_aumid)), None)
+            };
+            self.insert_pinned_app_at(
+                insert_idx,
+                PinnedDockApp {
+                    match_key: match_key.clone(),
+                    name,
+                    launch_path,
+                    target_exe,
+                    aumid: Some(aumid_lower),
+                    is_separator: false,
+                },
+            );
+            return Some(match_key);
+        }
+
         if !dropped.exists() {
             return None;
         }
@@ -429,52 +668,18 @@ impl DockConfig {
             None
         };
 
-        // Safely mirror `.lnk` / `.url` / `.appref-ms` into DockPins so moving/vaulting the Desktop file never breaks the pin!
+        let preliminary_key = compute_pin_match_key(dropped, target_exe.as_deref(), aumid.as_deref());
+
+        // Safely mirror `.lnk` / `.url` / `.appref-ms` into DeskPad's isolated `DockPins\` folder
+        // with collision-safe naming so deleting/modifying the Desktop or Windows Taskbar copy
+        // NEVER breaks the pinned Dock icon!
         let launch_path = if matches!(ext.as_str(), "lnk" | "url" | "appref-ms") {
-            let pins_dir = Self::config_path()
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join("DockPins");
-            let _ = fs::create_dir_all(&pins_dir);
-            let file_name = dropped
-                .file_name()
-                .map(|n| n.to_os_string())
-                .unwrap_or_else(|| format!("{}.{}", name, ext).into());
-            let dest = pins_dir.join(file_name);
-            if fs::copy(dropped, &dest).is_ok() {
-                dest
-            } else {
-                dropped.to_path_buf()
-            }
+            mirror_shortcut_into_dir(dropped, &Self::dock_pins_dir(), &name, &preliminary_key)
         } else {
             dropped.to_path_buf()
         };
 
-        let match_key = if let Some(ref a) = aumid {
-            // For browser PWAs (chrome_proxy.exe / msedge_proxy.exe), key by AUMID so multiple PWAs never collide!
-            let is_proxy = target_exe
-                .as_deref()
-                .and_then(|p| p.file_name())
-                .and_then(|n| n.to_str())
-                .map(|n| {
-                    let l = n.to_ascii_lowercase();
-                    l == "chrome_proxy.exe" || l == "msedge_proxy.exe"
-                })
-                .unwrap_or(false);
-            if is_proxy {
-                format!("aumid:{}", a)
-            } else {
-                target_exe
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().to_lowercase())
-                    .unwrap_or_else(|| launch_path.to_string_lossy().to_lowercase())
-            }
-        } else {
-            target_exe
-                .as_ref()
-                .map(|p| p.to_string_lossy().to_lowercase())
-                .unwrap_or_else(|| launch_path.to_string_lossy().to_lowercase())
-        };
+        let match_key = compute_pin_match_key(&launch_path, target_exe.as_deref(), aumid.as_deref());
 
         let app = PinnedDockApp {
             match_key: match_key.clone(),
@@ -948,85 +1153,574 @@ pub fn are_same_app_exes(
     false
 }
 
-fn seed_from_windows_pinned_taskbar() -> Vec<PinnedDockApp> {
-    let mut items = Vec::new();
-    let Some(appdata) = std::env::var_os("APPDATA") else {
-        return items;
-    };
-    let pin_dir = PathBuf::from(appdata)
-        .join("Microsoft")
-        .join("Internet Explorer")
-        .join("Quick Launch")
-        .join("User Pinned")
-        .join("TaskBar");
+fn fnv1a_hash32(s: &str) -> u32 {
+    let mut h: u32 = 0x811c9dc5;
+    for b in s.as_bytes() {
+        h ^= *b as u32;
+        h = h.wrapping_mul(0x01000193);
+    }
+    h
+}
 
-    let Ok(rd) = fs::read_dir(&pin_dir) else {
-        return items;
-    };
+pub(crate) fn is_under_windows_taskbar_pins_dir(path: &Path) -> bool {
+    let norm = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    norm.contains("\\microsoft\\internet explorer\\quick launch\\user pinned\\")
+}
 
-    let mut entries: Vec<PathBuf> = rd
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.eq_ignore_ascii_case("lnk"))
-                .unwrap_or(false)
+fn compute_pin_match_key(
+    launch_path: &Path,
+    target_exe: Option<&Path>,
+    aumid: Option<&str>,
+) -> String {
+    if let Some(a) = aumid {
+        let a_lower = a.trim().to_ascii_lowercase();
+        if a_lower == "microsoft.windows.explorer" {
+            return r"c:\windows\explorer.exe".to_string();
+        }
+        let is_proxy = target_exe
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .map(|n| {
+                let l = n.to_ascii_lowercase();
+                l == "chrome_proxy.exe" || l == "msedge_proxy.exe"
+            })
+            .unwrap_or(false);
+        if is_proxy || target_exe.is_none() && extract_apps_folder_aumid(launch_path).is_some() {
+            return format!("aumid:{}", a_lower);
+        }
+    }
+    target_exe
+        .map(|p| p.to_string_lossy().to_lowercase())
+        .unwrap_or_else(|| launch_path.to_string_lossy().to_lowercase())
+}
+
+fn sanitize_filename_component(s: &str) -> String {
+    let cleaned: String = s
+        .chars()
+        .map(|c| {
+            if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
         })
         .collect();
-    entries.sort();
+    let trimmed = cleaned.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        "Pin".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
 
-    for path in entries {
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("App")
-            .to_string();
-        // Skip DeskPad itself since Launchpad is permanently anchored as the leftmost Dock icon
-        if stem.to_lowercase().contains("deskpad") {
-            continue;
+/// Copies a shortcut (`.lnk` / `.url` / `.appref-ms`) into DeskPad's own isolated `pins_dir`
+/// with collision-safe naming so deleting or modifying the original shortcut on the Windows
+/// Taskbar or Desktop NEVER breaks the cloned Dock pin (and vice versa).
+pub(crate) fn mirror_shortcut_into_dir(
+    source: &Path,
+    pins_dir: &Path,
+    fallback_name: &str,
+    match_key: &str,
+) -> PathBuf {
+    if let Some(parent) = source.parent() {
+        if parent
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&pins_dir.to_string_lossy())
+        {
+            return source.to_path_buf();
         }
-        let target_exe = resolve_lnk_target(&path);
-        if let Some(ref exe) = target_exe {
-            if exe
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n.eq_ignore_ascii_case("deskpad.exe"))
-                .unwrap_or(false)
-            {
-                continue;
+    }
+    let _ = fs::create_dir_all(pins_dir);
+    let ext = source
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty())
+        .unwrap_or("lnk");
+    let stem = source
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(sanitize_filename_component)
+        .unwrap_or_else(|| sanitize_filename_component(fallback_name));
+
+    let primary = pins_dir.join(format!("{}.{}", stem, ext));
+    let dest = if primary.exists() {
+        // Reuse `primary` only if it is already the same shortcut/app; otherwise use a deterministic hashed name
+        let same_bytes = match (fs::read(source), fs::read(&primary)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        };
+        let same_app = if same_bytes {
+            true
+        } else if ext.eq_ignore_ascii_case("lnk") {
+            let src_t = resolve_lnk_target(source);
+            let dst_t = resolve_lnk_target(&primary);
+            let src_a = resolve_lnk_aumid(source);
+            let dst_a = resolve_lnk_aumid(&primary);
+            match (src_a.as_deref(), dst_a.as_deref()) {
+                (Some(sa), Some(da)) => sa == da,
+                _ => match (src_t.as_deref(), dst_t.as_deref()) {
+                    (Some(st), Some(dt)) => st
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&dt.to_string_lossy()),
+                    _ => false,
+                },
+            }
+        } else {
+            false
+        };
+        if same_app {
+            primary
+        } else {
+            pins_dir.join(format!("{}_{:08x}.{}", stem, fnv1a_hash32(match_key), ext))
+        }
+    } else {
+        primary
+    };
+
+    if fs::copy(source, &dest).is_ok() {
+        dest
+    } else {
+        source.to_path_buf()
+    }
+}
+
+fn is_valid_pidl_bytes(bytes: &[u8]) -> bool {
+    let mut off = 0usize;
+    while off + 2 <= bytes.len() {
+        let cb = u16::from_le_bytes([bytes[off], bytes[off + 1]]) as usize;
+        if cb == 0 {
+            return off > 0;
+        }
+        if cb < 2 || off + cb > bytes.len() {
+            return false;
+        }
+        off += cb;
+    }
+    false
+}
+
+/// Parses the Windows 7/10/11 `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband`
+/// `Favorites` `REG_BINARY` stream (`[0x00][u32 LE len][ITEMIDLIST bytes]... [0xFF]`) into
+/// validated PIDL byte slices in exact left-to-right taskbar order.
+pub(crate) fn parse_taskband_favorites_pidls(blob: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < blob.len() {
+        let tag = blob[pos];
+        if tag == 0xFF {
+            break;
+        }
+        if tag != 0x00 || pos + 5 > blob.len() {
+            break;
+        }
+        let len = u32::from_le_bytes([
+            blob[pos + 1],
+            blob[pos + 2],
+            blob[pos + 3],
+            blob[pos + 4],
+        ]) as usize;
+        pos += 5;
+        if len < 2 || pos + len > blob.len() {
+            break;
+        }
+        let slice = &blob[pos..pos + len];
+        if is_valid_pidl_bytes(slice) {
+            out.push(slice);
+        }
+        pos += len;
+    }
+    out
+}
+
+fn read_taskband_favorites_reg() -> Option<Vec<u8>> {
+    unsafe {
+        let subkey: Vec<u16> = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let val_name: Vec<u16> = "Favorites"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut size: u32 = 0;
+        let rc = RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(val_name.as_ptr()),
+            RRF_RT_REG_BINARY,
+            None,
+            None,
+            Some(&mut size),
+        );
+        if rc.is_err() || size == 0 || size > 2 * 1024 * 1024 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        let rc = RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(val_name.as_ptr()),
+            RRF_RT_REG_BINARY,
+            None,
+            Some(buf.as_mut_ptr() as *mut c_void),
+            Some(&mut size),
+        );
+        if rc.is_err() {
+            return None;
+        }
+        buf.truncate(size as usize);
+        Some(buf)
+    }
+}
+
+fn strip_shortcut_suffix(name: &str) -> String {
+    let trimmed = name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for suf in [".lnk", ".url", ".exe", ".appref-ms"] {
+        if lower.ends_with(suf) && trimmed.len() > suf.len() {
+            return trimmed[..trimmed.len() - suf.len()].trim().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn is_deskpad_item(name: &str, target_exe: Option<&Path>, aumid: Option<&str>) -> bool {
+    if name.to_ascii_lowercase().contains("deskpad") {
+        return true;
+    }
+    if let Some(exe) = target_exe {
+        if exe
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.eq_ignore_ascii_case("deskpad.exe"))
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    if let Some(a) = aumid {
+        if a.to_ascii_lowercase().contains("deskpad") {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_file_explorer_shortcut(name: &str, src_path: Option<&Path>, aumid: Option<&str>) -> bool {
+    if let Some(a) = aumid {
+        if a.eq_ignore_ascii_case("microsoft.windows.explorer") {
+            return true;
+        }
+    }
+    let name_l = name.trim().to_ascii_lowercase();
+    if name_l == "file explorer" || name_l == "windows explorer" || name.trim() == "文件资源管理器" {
+        return true;
+    }
+    if let Some(p) = src_path {
+        if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+            let sl = stem.trim().to_ascii_lowercase();
+            if sl == "file explorer" || sl == "windows explorer" || stem.trim() == "文件资源管理器" {
+                return true;
             }
         }
-        let aumid = resolve_lnk_aumid(&path);
-        let match_key = target_exe
-            .as_ref()
-            .map(|p| p.to_string_lossy().to_lowercase())
-            .unwrap_or_else(|| path.to_string_lossy().to_lowercase());
-        if items.iter().any(|it: &PinnedDockApp| it.match_key == match_key) {
-            continue;
-        }
-        items.push(PinnedDockApp {
-            match_key,
-            name: stem,
-            launch_path: path,
-            target_exe,
-            aumid,
-            is_separator: false,
-        });
+    }
+    false
+}
+
+fn clone_shortcut_file_to_pinned(
+    src_path: &Path,
+    display_name: Option<String>,
+    shell_aumid: Option<String>,
+    pins_dir: &Path,
+) -> Option<PinnedDockApp> {
+    if !src_path.exists() {
+        return None;
+    }
+    let ext = src_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let stem = src_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("App")
+        .to_string();
+    let name = display_name
+        .map(|s| strip_shortcut_suffix(&s))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(stem);
+
+    let mut target_exe = if ext == "lnk" {
+        resolve_lnk_target(src_path)
+    } else if ext == "exe" {
+        Some(src_path.to_path_buf())
+    } else {
+        None
+    };
+    let mut aumid = if ext == "lnk" {
+        resolve_lnk_aumid(src_path).or(shell_aumid)
+    } else {
+        shell_aumid
+    };
+
+    if is_deskpad_item(&name, target_exe.as_deref(), aumid.as_deref()) {
+        return None;
     }
 
-    // Ensure File Explorer is always handy if user had no pinned apps
-    if items.is_empty() {
+    if target_exe.is_none() && is_file_explorer_shortcut(&name, Some(src_path), aumid.as_deref()) {
         let explorer = PathBuf::from(r"C:\Windows\explorer.exe");
         if explorer.exists() {
-            items.push(PinnedDockApp {
+            target_exe = Some(explorer);
+            if aumid.is_none() {
+                aumid = Some("microsoft.windows.explorer".to_string());
+            }
+        }
+    }
+
+    let prelim_key = compute_pin_match_key(src_path, target_exe.as_deref(), aumid.as_deref());
+    let launch_path = if matches!(ext.as_str(), "lnk" | "url" | "appref-ms") {
+        mirror_shortcut_into_dir(src_path, pins_dir, &name, &prelim_key)
+    } else {
+        src_path.to_path_buf()
+    };
+    let match_key = compute_pin_match_key(&launch_path, target_exe.as_deref(), aumid.as_deref());
+
+    Some(PinnedDockApp {
+        match_key,
+        name,
+        launch_path,
+        target_exe,
+        aumid,
+        is_separator: false,
+    })
+}
+
+fn parse_aumid_from_parsing_name(parsing: &str) -> Option<String> {
+    let trimmed = parsing.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    // Standard AppsFolder parsing forms:
+    //   `::{4234D49B-0245-4DF3-B780-3893943456E1}\Microsoft.WindowsStore_8wekyb3d8bbwe!App`
+    //   `shell:AppsFolder\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App`
+    if let Some(pos) = lower.find("4234d49b-0245-4df3-b780-3893943456e1}\\") {
+        let rest = trimmed[pos + "4234d49b-0245-4df3-b780-3893943456e1}\\".len()..].trim();
+        if !rest.is_empty() {
+            return Some(rest.to_string());
+        }
+    }
+    if let Some(rest) = lower.strip_prefix("shell:appsfolder\\") {
+        let raw = trimmed[trimmed.len() - rest.len()..].trim();
+        if !raw.is_empty() {
+            return Some(raw.to_string());
+        }
+    }
+    // Packaged AppUserModelID directly (e.g. `Vendor.App_hash!App`)
+    if trimmed.contains('!') && !trimmed.contains('\\') && !trimmed.contains('/') {
+        return Some(trimmed.to_string());
+    }
+    None
+}
+
+unsafe fn shell_item_display_name(
+    item: &IShellItem,
+    sigdn: windows::Win32::UI::Shell::SIGDN,
+) -> Option<String> {
+    let pwstr = item.GetDisplayName(sigdn).ok()?;
+    let s = pwstr.to_string().ok();
+    CoTaskMemFree(Some(pwstr.0 as *const c_void));
+    s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+unsafe fn pinned_item_from_pidl(
+    pidl: *const ITEMIDLIST,
+    pins_dir: &Path,
+) -> Option<PinnedDockApp> {
+    if pidl.is_null() {
+        return None;
+    }
+    let item: IShellItem = SHCreateItemFromIDList(pidl).ok()?;
+    let display_name = shell_item_display_name(&item, SIGDN_NORMALDISPLAY);
+    let raw_shell_aumid = item.cast::<IShellItem2>().ok().and_then(|item2| {
+        let pwstr = item2.GetString(&PKEY_APP_USER_MODEL_ID).ok()?;
+        let s = pwstr.to_string().ok();
+        CoTaskMemFree(Some(pwstr.0 as *const c_void));
+        s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+    });
+    let shell_aumid_lower = raw_shell_aumid.as_deref().map(|s| s.to_ascii_lowercase());
+
+    // 1. Filesystem shortcut / executable (Win32 apps pinned under User Pinned\TaskBar)
+    if let Some(fs_path) = shell_item_display_name(&item, SIGDN_FILESYSPATH) {
+        let p = PathBuf::from(&fs_path);
+        if p.exists() {
+            return clone_shortcut_file_to_pinned(&p, display_name, shell_aumid_lower, pins_dir);
+        }
+    }
+
+    // 2. Packaged UWP / MSIX / Store / AppsFolder app (no `.lnk` file on disk!)
+    let raw_aumid = raw_shell_aumid.or_else(|| {
+        shell_item_display_name(&item, SIGDN_DESKTOPABSOLUTEPARSING)
+            .and_then(|p| parse_aumid_from_parsing_name(&p))
+    })?;
+    let aumid_lower = raw_aumid.to_ascii_lowercase();
+    let name = display_name
+        .map(|s| strip_shortcut_suffix(&s))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| raw_aumid.clone());
+
+    if is_deskpad_item(&name, None, Some(&aumid_lower)) {
+        return None;
+    }
+
+    if aumid_lower == "microsoft.windows.explorer"
+        || is_file_explorer_shortcut(&name, None, Some(&aumid_lower))
+    {
+        let explorer = PathBuf::from(r"C:\Windows\explorer.exe");
+        if explorer.exists() {
+            return Some(PinnedDockApp {
                 match_key: explorer.to_string_lossy().to_lowercase(),
-                name: "文件资源管理器".to_string(),
+                name,
                 launch_path: explorer.clone(),
                 target_exe: Some(explorer),
-                aumid: None,
+                aumid: Some("microsoft.windows.explorer".to_string()),
                 is_separator: false,
             });
+        }
+    }
+
+    Some(PinnedDockApp {
+        match_key: format!("aumid:{}", aumid_lower),
+        name,
+        launch_path: PathBuf::from(format!("shell:AppsFolder\\{}", raw_aumid)),
+        target_exe: None,
+        aumid: Some(aumid_lower),
+        is_separator: false,
+    })
+}
+
+/// Tier 1 (Gold Standard): Enumerates Windows 10/11 native Taskbar pinned items in exact
+/// left-to-right order via Shell COM `CLSID_TaskbandPin` -> `IPinnedList3::EnumObjects`.
+/// Strictly READ-ONLY: never modifies the native Windows taskbar.
+fn enumerate_via_ipinned_list3(pins_dir: &Path) -> Option<Vec<PinnedDockApp>> {
+    unsafe {
+        let unk: IUnknown = CoCreateInstance(&CLSID_TASKBAND_PIN, None, CLSCTX_ALL).ok()?;
+        let mut raw_pinned: *mut c_void = std::ptr::null_mut();
+        let qi = unk.vtable().QueryInterface;
+        let mut hr = qi(unk.as_raw(), &IID_IPINNED_LIST3, &mut raw_pinned);
+        if hr.is_err() || raw_pinned.is_null() {
+            raw_pinned = std::ptr::null_mut();
+            hr = qi(unk.as_raw(), &IID_IPINNED_LIST2, &mut raw_pinned);
+        }
+        if hr.is_err() || raw_pinned.is_null() {
+            return None;
+        }
+
+        let vtbl = *(raw_pinned as *const *const *const c_void);
+        let enum_objects: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(*vtbl.add(3));
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+            std::mem::transmute(*vtbl.add(2));
+
+        let mut raw_enum: *mut c_void = std::ptr::null_mut();
+        let hr_enum = enum_objects(raw_pinned, &mut raw_enum);
+        release(raw_pinned);
+        if hr_enum.is_err() || raw_enum.is_null() {
+            return None;
+        }
+
+        let enum_list = IEnumFullIDList::from_raw(raw_enum);
+        let mut items = Vec::new();
+        loop {
+            let mut slot: [*mut ITEMIDLIST; 1] = [std::ptr::null_mut()];
+            let mut fetched: u32 = 0;
+            let res = enum_list.Next(&mut slot, Some(&mut fetched));
+            if res.is_err() || fetched == 0 || slot[0].is_null() {
+                break;
+            }
+            let pidl = slot[0];
+            if let Some(item) = pinned_item_from_pidl(pidl as *const ITEMIDLIST, pins_dir) {
+                items.push(item);
+            }
+            CoTaskMemFree(Some(pidl as *const c_void));
+            if res.0 != 0 {
+                // S_FALSE (1) means end of enumeration
+                break;
+            }
+        }
+        Some(items)
+    }
+}
+
+fn push_unique_cloned_item(items: &mut Vec<PinnedDockApp>, cand: PinnedDockApp) {
+    let dup = items.iter().any(|existing| {
+        if existing.match_key == cand.match_key {
+            return true;
+        }
+        if let (Some(ea), Some(ca)) = (existing.aumid.as_deref(), cand.aumid.as_deref()) {
+            return ea == ca;
+        }
+        let ep = existing.target_exe.as_deref().unwrap_or(&existing.launch_path);
+        let cp = cand.target_exe.as_deref().unwrap_or(&cand.launch_path);
+        are_same_app_exes(ep, existing.aumid.as_deref(), cp, cand.aumid.as_deref())
+    });
+    if !dup {
+        items.push(cand);
+    }
+}
+
+/// Clones all applications currently pinned to the native Windows 11 Taskbar into DeskPad's
+/// isolated `pins_dir` backup directory in exact left-to-right order (Win32 `.lnk` + UWP/Store).
+/// Strictly read-only on Windows Taskbar — subsequent edits in either taskbar never affect the other!
+pub fn clone_windows_pinned_taskbar_into(pins_dir: &Path) -> Vec<PinnedDockApp> {
+    let mut items = Vec::new();
+
+    // Tier 1: Windows Shell COM `IPinnedList3::EnumObjects` (authoritative order + UWP + Win32)
+    if let Some(com_items) = enumerate_via_ipinned_list3(pins_dir) {
+        for it in com_items {
+            push_unique_cloned_item(&mut items, it);
+        }
+    }
+
+    // Tier 2: Registry `Taskband\Favorites` PIDL stream fallback
+    if items.is_empty() {
+        if let Some(blob) = read_taskband_favorites_reg() {
+            for pidl_bytes in parse_taskband_favorites_pidls(&blob) {
+                if let Some(it) = unsafe {
+                    pinned_item_from_pidl(pidl_bytes.as_ptr() as *const ITEMIDLIST, pins_dir)
+                } {
+                    push_unique_cloned_item(&mut items, it);
+                }
+            }
+        }
+    }
+
+    // Tier 3: Filesystem `%APPDATA%\...\User Pinned\TaskBar\*.lnk` fallback & completeness merge
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let pin_dir = PathBuf::from(appdata)
+            .join("Microsoft")
+            .join("Internet Explorer")
+            .join("Quick Launch")
+            .join("User Pinned")
+            .join("TaskBar");
+        if let Ok(rd) = fs::read_dir(&pin_dir) {
+            let mut entries: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("lnk"))
+                        .unwrap_or(false)
+                })
+                .collect();
+            entries.sort();
+            for path in entries {
+                if let Some(it) = clone_shortcut_file_to_pinned(&path, None, None, pins_dir) {
+                    push_unique_cloned_item(&mut items, it);
+                }
+            }
         }
     }
 

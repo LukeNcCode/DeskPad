@@ -42,9 +42,9 @@ use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 use windows::Win32::UI::Shell::{
     FileOpenDialog, FO_COPY, FO_DELETE, FO_MOVE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI,
     FOF_SILENT, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, IFileOpenDialog,
-    IShellDispatch4, QUNS_RUNNING_D3D_FULL_SCREEN, SHEmptyRecycleBinW, SHFILEOPSTRUCTW,
-    SHFileOperationW, SHQUERYRBINFO, SHQueryRecycleBinW, SHQueryUserNotificationState,
-    SIGDN_FILESYSPATH, Shell,
+    IShellDispatch4, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+    SHEmptyRecycleBinW, SHFILEOPSTRUCTW, SHFileOperationW, SHQUERYRBINFO, SHQueryRecycleBinW,
+    SHQueryUserNotificationState, SIGDN_FILESYSPATH, Shell,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowW, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow,
@@ -868,6 +868,33 @@ pub fn classify_foreground_window(
 
         WindowFullscreenTier::BorderlessFullscreen
     }
+}
+
+/// Returns true when Windows 11 is currently in a fullscreen/presentation state where its built-in
+/// automatic Focus Assist rule ("When I'm using an app in full-screen mode") temporarily asserts
+/// `WNF_SHEL_QUIETHOURS_ACTIVE_PROFILE_CHANGED` even though the user NEVER enabled Do Not Disturb!
+/// Covers DeskPad's own fullscreen Launchpad, fullscreen videos, presentation mode, and games.
+pub fn is_auto_fullscreen_quiet_context(exclude_hwnds: &[HWND]) -> bool {
+    unsafe {
+        if let Ok(state) = SHQueryUserNotificationState() {
+            if state == QUNS_BUSY
+                || state == QUNS_RUNNING_D3D_FULL_SCREEN
+                || state == QUNS_PRESENTATION_MODE
+            {
+                return true;
+            }
+        }
+        let fg = GetForegroundWindow();
+        if !fg.is_invalid() {
+            let mut cls_buf = [0u16; 64];
+            let cls_len = GetClassNameW(fg, &mut cls_buf) as usize;
+            let cls = String::from_utf16_lossy(&cls_buf[..cls_len]);
+            if cls == "DeskPad_Launchpad_Overlay_v1" {
+                return true;
+            }
+        }
+    }
+    classify_foreground_window(exclude_hwnds, &[]) != WindowFullscreenTier::Normal
 }
 
 fn is_likely_game_window(hwnd: HWND, cls: &str, custom_game_exes: &[String]) -> bool {
