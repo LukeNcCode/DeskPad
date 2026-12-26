@@ -1,0 +1,1375 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use windows::core::{w, GUID, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{
+    BOOL, CloseHandle, HWND, LPARAM, LRESULT, MAX_PATH, POINT, RECT, WPARAM,
+};
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{
+    AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    ASFW_ANY, AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW,
+    DefWindowProcW, DestroyWindow, EnumWindows, FindWindowW, GetClassNameW, GetCursorPos,
+    GetForegroundWindow, GetPropW, GetWindowLongPtrW, GetWindowThreadProcessId, GWLP_USERDATA,
+    HICON, HWND_BROADCAST, HWND_TOPMOST, IsWindow, MSGFLT_ALLOW, PostMessageW, RegisterClassW,
+    RegisterWindowMessageW, RemovePropW, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SendMessageTimeoutW, SendNotifyMessageW, SetPropW, SetWindowLongPtrW, SetWindowPos,
+    UnregisterClassW, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_USER, WNDCLASSW, WS_CHILD,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+
+use crate::icon_loader::{self, IconPixels};
+use crate::shortcuts::IconSource;
+
+/// Posted to `dock_hwnd` whenever system tray icons are added, modified, or removed.
+pub const WM_TRAY_ICONS_CHANGED: u32 = WM_APP + 26;
+/// Posted to `dock_hwnd` whenever a tray app signals an unread message (blank-frame blink,
+/// 2-frame A↔B ping-pong blink like QQ NT / WeChat, or `NIF_INFO` balloon notification).
+pub const WM_TRAY_ALERT: u32 = WM_APP + 45;
+
+const SHELLTRAYDATA_SIGNATURE: u32 = 0x3475_3423;
+const NIM_ADD: u32 = 0;
+const NIM_MODIFY: u32 = 1;
+const NIM_DELETE: u32 = 2;
+const NIM_SETVERSION: u32 = 4;
+
+const NIF_MESSAGE: u32 = 0x01;
+const NIF_ICON: u32 = 0x02;
+const NIF_TIP: u32 = 0x04;
+const NIF_STATE: u32 = 0x08;
+const NIF_INFO: u32 = 0x10;
+const NIF_GUID: u32 = 0x20;
+const NIF_SHOWTIP: u32 = 0x80;
+const NIS_HIDDEN: u32 = 0x01;
+
+const NIN_SELECT: u32 = 0x0400;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TrayIconId {
+    pub hwnd_raw: isize,
+    pub uid: u32,
+}
+
+/// Authentic 1:1 physical mouse event transitions forwarded directly like `explorer.exe`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayMouseEvent {
+    LeftDown,
+    LeftUp,
+    LeftDoubleClick,
+    RightDown,
+    RightUp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayClickResult {
+    Sent,
+    ElevationBlocked,
+    DeadWindow,
+}
+
+#[derive(Debug, Clone)]
+pub struct TrayAlertEvent {
+    pub id: TrayIconId,
+    pub pin_key: String,
+    pub exe_path: Option<PathBuf>,
+    pub pixels: Option<IconPixels>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TrayIconItem {
+    pub id: TrayIconId,
+    /// Stable cross-reboot persistence key used for pinning tray icons onto the Dock bar.
+    pub pin_key: String,
+    pub target_hwnd: HWND,
+    pub uid: u32,
+    pub callback_msg: u32,
+    pub version: u32,
+    pub guid: Option<GUID>,
+    pub tooltip: String,
+    pub proc_name: String,
+    pub exe_path: Option<PathBuf>,
+    pub hidden: bool,
+    pub pixels: Option<IconPixels>,
+    /// Last non-blank icon pixels remembered across blank-frame message blinks (WeChat/QQ/TIM).
+    pub last_valid_pixels: Option<IconPixels>,
+    pub icon_version: u64,
+    pub order_seq: u64,
+}
+
+impl TrayIconItem {
+    pub fn display_label(&self) -> String {
+        let t = self.tooltip.trim();
+        if !t.is_empty() {
+            t.to_string()
+        } else if !self.proc_name.is_empty() {
+            self.proc_name.clone()
+        } else {
+            "后台程序".to_string()
+        }
+    }
+
+    pub fn bitmap_key(&self) -> String {
+        format!("tray:{:x}:{}", self.id.hwnd_raw, self.id.uid)
+    }
+}
+
+#[derive(Default)]
+struct BlinkTracker {
+    recent_hashes: Vec<(u64, Instant)>,
+    last_fired: Option<Instant>,
+}
+
+impl BlinkTracker {
+    /// Records an icon pixel hash update and returns `true` if a 2-frame A↔B↔A↔B ping-pong
+    /// blink pattern is detected within 2.6 seconds (used by QQ NT / WeChat / Feishu / DingTalk).
+    fn record_and_check_pingpong(&mut self, hash: u64, now: Instant) -> bool {
+        // Ignore duplicate consecutive identical frames
+        if self.recent_hashes.last().map(|(h, _)| *h) == Some(hash) {
+            return false;
+        }
+        self.recent_hashes.push((hash, now));
+        if self.recent_hashes.len() > 6 {
+            let excess = self.recent_hashes.len() - 6;
+            self.recent_hashes.drain(0..excess);
+        }
+        if self.recent_hashes.len() >= 4 {
+            let n = self.recent_hashes.len();
+            let (h0, t0) = self.recent_hashes[n - 4];
+            let (h1, _) = self.recent_hashes[n - 3];
+            let (h2, _) = self.recent_hashes[n - 2];
+            let (h3, t3) = self.recent_hashes[n - 1];
+            if h0 == h2
+                && h1 == h3
+                && h0 != h1
+                && t3.duration_since(t0) <= Duration::from_millis(2600)
+                && t3.duration_since(t0) >= Duration::from_millis(350)
+            {
+                let cooldown_ok = self
+                    .last_fired
+                    .map(|prev| now.duration_since(prev) >= Duration::from_millis(900))
+                    .unwrap_or(true);
+                if cooldown_ok {
+                    self.last_fired = Some(now);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+#[derive(Default)]
+struct TrayStore {
+    items: HashMap<TrayIconId, TrayIconItem>,
+    last_anchor_rects: HashMap<TrayIconId, RECT>,
+    blink_trackers: HashMap<TrayIconId, BlinkTracker>,
+    pending_alerts: Vec<TrayAlertEvent>,
+    next_seq: u64,
+    next_icon_ver: u64,
+}
+
+#[derive(Debug)]
+struct ParsedTrayPacket {
+    nim: u32,
+    target_hwnd: HWND,
+    uid: u32,
+    flags: u32,
+    callback_msg: u32,
+    hicon: HICON,
+    tooltip: Option<String>,
+    has_balloon_info: bool,
+    state: u32,
+    state_mask: u32,
+    version: u32,
+    guid: Option<GUID>,
+}
+
+/// Zero-injection transparent `Shell_TrayWnd` proxy implementing the authentic Windows 11
+/// `Shell_NotifyIconW` (`dwData=1`) & `Shell_NotifyIconGetRect` (`dwData=3`) wire protocols:
+/// - Captures live third-party tray icons (`HICON`, tooltips, `uVersion`, `GUID`, callback handles)
+///   while transparently forwarding 100% of packets to real `explorer.exe`.
+/// - Zero DLL injection into `explorer.exe`; clean restoration on `Drop`.
+/// Cross-process-safe shell properties on real Explorer's `Shell_TrayWnd` that Windows DLLs
+/// (especially `explorerframe.dll`'s `ITaskbarList::HrInit()`, WPF `TaskbarItemInfo`, Squirrel /
+/// Discord / Electron installers, and DPI/monitor queries) read directly via `GetPropW`.
+const MIRRORED_TRAY_PROPS: &[PCWSTR] = &[
+    w!("TaskbandHWND"),
+    w!("TaskbarMonitor"),
+    w!("TaskbarDPI_NotificationArea"),
+    w!("TaskbarDPI_Deskband"),
+    w!("TaskbarDPI_AllTaskbars"),
+    w!("AllowConsentToStealFocus"),
+    w!("IsAutoHideEnabled"),
+    w!("LastAutoHideBarStuckMonitor"),
+];
+
+pub struct TrayProxy {
+    pub proxy_hwnd: HWND,
+    child_notify_hwnd: HWND,
+    real_explorer_tray: HWND,
+    notify_hwnd: HWND,
+    store: Arc<Mutex<TrayStore>>,
+    last_self_broadcast: Option<Instant>,
+    own_pid: u32,
+    in_forward: bool,
+}
+
+impl TrayProxy {
+    /// Creates the proxy window WITHOUT immediately broadcasting `TaskbarCreated`, so callers
+    /// can finish blocking initialization & `SHAppBarMessage` first before triggering `request_refresh()`.
+    pub fn start(notify_hwnd: HWND) -> windows::core::Result<Box<Self>> {
+        unsafe {
+            let own_pid = GetCurrentProcessId();
+            let real_explorer_tray = find_explorer_shell_tray(own_pid).unwrap_or_default();
+            let hinst = GetModuleHandleW(None)?;
+
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(proxy_wnd_proc),
+                hInstance: hinst.into(),
+                lpszClassName: w!("Shell_TrayWnd"),
+                ..Default::default()
+            };
+            RegisterClassW(&wc);
+
+            let child_wc = WNDCLASSW {
+                lpfnWndProc: Some(child_def_wnd_proc),
+                hInstance: hinst.into(),
+                lpszClassName: w!("TrayNotifyWnd"),
+                ..Default::default()
+            };
+            RegisterClassW(&child_wc);
+
+            let proxy_hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("Shell_TrayWnd"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                hinst,
+                None,
+            )?;
+
+            let child_notify_hwnd = CreateWindowExW(
+                Default::default(),
+                w!("TrayNotifyWnd"),
+                w!(""),
+                WS_CHILD,
+                0,
+                0,
+                0,
+                0,
+                proxy_hwnd,
+                None,
+                hinst,
+                None,
+            )
+            .unwrap_or_default();
+
+            let _ = SetWindowPos(
+                proxy_hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            );
+            // Allow even cross-integrity apps (both Medium & Admin) to deliver WM_COPYDATA & WM_COMMAND
+            let _ = ChangeWindowMessageFilterEx(proxy_hwnd, WM_COPYDATA, MSGFLT_ALLOW, None);
+            let _ = ChangeWindowMessageFilterEx(proxy_hwnd, WM_COMMAND, MSGFLT_ALLOW, None);
+
+            let mut proxy = Box::new(Self {
+                proxy_hwnd,
+                child_notify_hwnd,
+                real_explorer_tray,
+                notify_hwnd,
+                store: Arc::new(Mutex::new(TrayStore::default())),
+                last_self_broadcast: None,
+                own_pid,
+                in_forward: false,
+            });
+
+            let ptr = &mut *proxy as *mut TrayProxy as isize;
+            SetWindowLongPtrW(proxy_hwnd, GWLP_USERDATA, ptr);
+            proxy.sync_explorer_props();
+            Ok(proxy)
+        }
+    }
+
+    /// Mirrors critical cross-process-safe window properties (especially `TaskbandHWND`, pointing to
+    /// Explorer's real `MSTaskSwWClass`) from `real_explorer_tray` onto `proxy_hwnd` so
+    /// `explorerframe.dll`'s `ITaskbarList / ITaskbarList3::HrInit()` (used by WPF, Squirrel/Discord,
+    /// Electron, Chrome, 7-Zip, etc.) resolves cleanly and NEVER returns `E_NOTIMPL (0x80004001)`!
+    pub fn sync_explorer_props(&mut self) {
+        unsafe {
+            if self.real_explorer_tray.is_invalid() || !IsWindow(self.real_explorer_tray).as_bool() {
+                if let Some(h) = find_explorer_shell_tray(self.own_pid) {
+                    if h != self.proxy_hwnd {
+                        self.real_explorer_tray = h;
+                    }
+                }
+            }
+            if self.real_explorer_tray.is_invalid() || !IsWindow(self.real_explorer_tray).as_bool() {
+                return;
+            }
+            for &prop in MIRRORED_TRAY_PROPS {
+                let val = GetPropW(self.real_explorer_tray, prop);
+                if !val.is_invalid() {
+                    let _ = SetPropW(self.proxy_hwnd, prop, val);
+                } else {
+                    let _ = RemovePropW(self.proxy_hwnd, prop);
+                }
+            }
+        }
+    }
+
+    /// Re-asserts Z-rank #1 above Explorer's `Shell_TrayWnd` (must be called after `SHAppBarMessage`).
+    pub fn ensure_topmost(&self) {
+        unsafe {
+            let _ = SetWindowPos(
+                self.proxy_hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            );
+        }
+    }
+
+    /// Cheap O(1) Z-order & property guard (~2µs): only calls `SetWindowPos` if Explorer jumped
+    /// above our proxy, and self-heals `TaskbandHWND` if Explorer set it after early logon.
+    pub fn ensure_topmost_if_needed(&self) {
+        unsafe {
+            let top = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).unwrap_or_default();
+            if top != self.proxy_hwnd {
+                self.ensure_topmost();
+            }
+            if GetPropW(self.proxy_hwnd, w!("TaskbandHWND")).is_invalid()
+                && !self.real_explorer_tray.is_invalid()
+                && IsWindow(self.real_explorer_tray).as_bool()
+            {
+                for &prop in MIRRORED_TRAY_PROPS {
+                    let val = GetPropW(self.real_explorer_tray, prop);
+                    if !val.is_invalid() {
+                        let _ = SetPropW(self.proxy_hwnd, prop, val);
+                    }
+                }
+            }
+        }
+    }
+
+    /// True shortly after we broadcast `TaskbarCreated` ourselves, so `dock_wnd_proc` does not
+    /// mistakenly invoke `taskbar_guard.on_explorer_restarted()` (which triggers `SHAppBarMessage`
+    /// and causes Explorer to jump back above our proxy right before slow apps like Wallpaper Engine register!).
+    pub fn is_self_broadcast_active(&self) -> bool {
+        self.last_self_broadcast
+            .map(|t| t.elapsed() < Duration::from_millis(2000))
+            .unwrap_or(false)
+    }
+
+    /// Broadcasts `TaskbarCreated` once the main message loop is actively pumping and `TaskbarGuard`
+    /// has settled, so even slow / window-recreating apps (like Wallpaper Engine) register cleanly!
+    pub fn request_refresh(&mut self) {
+        self.last_self_broadcast = Some(Instant::now());
+        self.ensure_topmost();
+        unsafe {
+            let msg = RegisterWindowMessageW(w!("TaskbarCreated"));
+            if msg != 0 {
+                let _ = SendNotifyMessageW(HWND_BROADCAST, msg, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    pub fn on_explorer_restarted(&mut self) {
+        if let Some(h) = find_explorer_shell_tray(self.own_pid) {
+            if h != self.proxy_hwnd {
+                self.real_explorer_tray = h;
+            }
+        }
+        self.sync_explorer_props();
+        self.ensure_topmost();
+    }
+
+    pub fn prune_dead_icons(&self) -> bool {
+        let Ok(mut st) = self.store.lock() else {
+            return false;
+        };
+        let before = st.items.len();
+        st.items
+            .retain(|_, item| unsafe { IsWindow(item.target_hwnd).as_bool() });
+        let changed = st.items.len() != before;
+        if changed {
+            let TrayStore {
+                ref items,
+                ref mut last_anchor_rects,
+                ref mut blink_trackers,
+                ..
+            } = *st;
+            last_anchor_rects.retain(|k, _| items.contains_key(k));
+            blink_trackers.retain(|k, _| items.contains_key(k));
+        }
+        changed
+    }
+
+    pub fn take_alert_events(&self) -> Vec<TrayAlertEvent> {
+        let Ok(mut st) = self.store.lock() else {
+            return Vec::new();
+        };
+        std::mem::take(&mut st.pending_alerts)
+    }
+
+    pub fn find_tray_id_for_exe(&self, exe_lower: &str) -> Option<TrayIconId> {
+        let st = self.store.lock().ok()?;
+        st.items
+            .values()
+            .find(|it| {
+                !it.hidden
+                    && it
+                        .exe_path
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().to_lowercase() == exe_lower)
+                        .unwrap_or(false)
+            })
+            .map(|it| it.id)
+    }
+
+    pub fn snapshot_visible_icons(&self) -> Vec<TrayIconItem> {
+        self.prune_dead_icons();
+        let Ok(st) = self.store.lock() else {
+            return Vec::new();
+        };
+        let mut list: Vec<TrayIconItem> = st
+            .items
+            .values()
+            .filter(|it| !it.hidden)
+            .cloned()
+            .collect();
+        list.sort_by_key(|it| it.order_seq);
+        list
+    }
+
+    pub fn set_icon_anchor_rect(&self, id: TrayIconId, rc: RECT) {
+        if let Ok(mut st) = self.store.lock() {
+            st.last_anchor_rects.insert(id, rc);
+        }
+    }
+
+    /// Forwards an authentic 1:1 physical mouse event to the owning tray app matching real `explorer.exe`:
+    /// - Re-asserts Z-rank #1 first so any `Shell_NotifyIconGetRect` (`dwData=3`) lands on our proxy.
+    /// - Grants foreground permission via `AllowSetForegroundWindow` WITHOUT calling `SetForegroundWindow(target_hwnd)`
+    ///   (avoids the cross-process async activation race that immediately closes WPF/Hardcodet/XAML/Qt popups!).
+    /// - Delivers via `PostMessageW` (`InSendMessage() == FALSE`, FIFO-ordered, safe for modal menus & WPF capture).
+    pub fn send_mouse_event(
+        &self,
+        id: TrayIconId,
+        ev: TrayMouseEvent,
+        anchor_rect: Option<RECT>,
+    ) -> TrayClickResult {
+        self.ensure_topmost_if_needed();
+        if let Some(rc) = anchor_rect {
+            self.set_icon_anchor_rect(id, rc);
+        }
+        let item = {
+            let Ok(st) = self.store.lock() else {
+                return TrayClickResult::DeadWindow;
+            };
+            st.items.get(&id).cloned()
+        };
+        let Some(item) = item else {
+            return TrayClickResult::DeadWindow;
+        };
+
+        unsafe {
+            if !IsWindow(item.target_hwnd).as_bool() {
+                self.prune_dead_icons();
+                return TrayClickResult::DeadWindow;
+            }
+
+            let msg_id = item.callback_msg;
+            if msg_id == 0 {
+                return TrayClickResult::Sent;
+            }
+
+            // Grant foreground activation permission to the owning app AND companion processes
+            // (e.g. LZTray -> LegionZone, Electron/WinUI popup hosts). NEVER call SetForegroundWindow(target_hwnd)
+            // directly here: the target app calls SetForegroundWindow on its own menu/popup HWND, and an async
+            // SetForegroundWindow(hidden_sink_hwnd) steals focus right back from WPF/XAML/Qt popups and closes them!
+            let mut target_pid: u32 = 0;
+            GetWindowThreadProcessId(item.target_hwnd, Some(&mut target_pid));
+
+            let fg = GetForegroundWindow();
+            let mut fg_pid: u32 = 0;
+            let fg_tid = if !fg.is_invalid() {
+                GetWindowThreadProcessId(fg, Some(&mut fg_pid))
+            } else {
+                0
+            };
+            let cur_tid = GetCurrentThreadId();
+            let attached = fg_pid != 0
+                && fg_pid != self.own_pid
+                && fg_tid != 0
+                && fg_tid != cur_tid
+                && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+
+            if target_pid != 0 {
+                let _ = AllowSetForegroundWindow(target_pid);
+            }
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+
+            if attached {
+                let _ = AttachThreadInput(cur_tid, fg_tid, false);
+            }
+
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+
+            let deliver = |mouse_msg: u32| -> windows::core::Result<()> {
+                let (wp, lp) = if item.version >= 4 {
+                    let w = (((pt.y as i16) as u16 as usize) << 16)
+                        | ((pt.x as i16) as u16 as usize);
+                    let l = (((item.uid & 0xFFFF) as usize) << 16)
+                        | ((mouse_msg & 0xFFFF) as usize);
+                    (WPARAM(w), LPARAM(l as isize))
+                } else {
+                    (WPARAM(item.uid as usize), LPARAM(mouse_msg as isize))
+                };
+                // PostMessageW matches explorer.exe: FIFO-ordered, non-blocking, InSendMessage()==FALSE!
+                PostMessageW(item.target_hwnd, msg_id, wp, lp)
+            };
+
+            let res = match ev {
+                TrayMouseEvent::LeftDown => deliver(WM_LBUTTONDOWN),
+                TrayMouseEvent::LeftUp => {
+                    let r = deliver(WM_LBUTTONUP);
+                    if item.version >= 4 {
+                        let _ = deliver(NIN_SELECT);
+                    }
+                    r
+                }
+                TrayMouseEvent::LeftDoubleClick => deliver(WM_LBUTTONDBLCLK),
+                TrayMouseEvent::RightDown => deliver(WM_RBUTTONDOWN),
+                TrayMouseEvent::RightUp => {
+                    let r = deliver(WM_RBUTTONUP);
+                    if item.version >= 4 {
+                        let _ = deliver(WM_CONTEXTMENU);
+                    }
+                    r
+                }
+            };
+
+            if let Err(e) = res {
+                let code = e.code().0 as u32;
+                if code == 0x8007_0005 || code == 5 {
+                    return TrayClickResult::ElevationBlocked;
+                }
+            }
+            TrayClickResult::Sent
+        }
+    }
+
+    fn handle_copy_data(&mut self, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        let mut handled_rect_reply: Option<LRESULT> = None;
+
+        unsafe {
+            let cds_ptr = lparam.0 as *const COPYDATASTRUCT;
+            if !cds_ptr.is_null() {
+                let cds = &*cds_ptr;
+                if !cds.lpData.is_null() && cds.cbData > 0 {
+                    let bytes = std::slice::from_raw_parts(
+                        cds.lpData as *const u8,
+                        cds.cbData as usize,
+                    );
+                    match cds.dwData {
+                        1 => {
+                            if let Some(pkt) = parse_shell_tray_data(bytes) {
+                                self.apply_tray_packet(pkt);
+                            }
+                        }
+                        3 => {
+                            // Shell_NotifyIconGetRect query (`SHELLTRAYICONPOSITION`, 40 bytes)
+                            handled_rect_reply = self.try_answer_icon_rect(bytes);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            // Always forward transparently to real Explorer Shell_TrayWnd so native state stays 100% synced!
+            let mut fwd_res = 0usize;
+            if !self.real_explorer_tray.is_invalid()
+                && IsWindow(self.real_explorer_tray).as_bool()
+            {
+                let _ = SendMessageTimeoutW(
+                    self.real_explorer_tray,
+                    WM_COPYDATA,
+                    wparam,
+                    lparam,
+                    SMTO_ABORTIFHUNG,
+                    250,
+                    Some(&mut fwd_res),
+                );
+            } else if let Some(h) = find_explorer_shell_tray(self.own_pid) {
+                if h != self.proxy_hwnd {
+                    self.real_explorer_tray = h;
+                    let _ = SendMessageTimeoutW(
+                        h,
+                        WM_COPYDATA,
+                        wparam,
+                        lparam,
+                        SMTO_ABORTIFHUNG,
+                        250,
+                        Some(&mut fwd_res),
+                    );
+                }
+            }
+
+            handled_rect_reply.unwrap_or(LRESULT(fwd_res as isize))
+        }
+    }
+
+    fn try_answer_icon_rect(&self, bytes: &[u8]) -> Option<LRESULT> {
+        let q = parse_icon_rect_query(bytes)?;
+        let st = self.store.lock().ok()?;
+
+        // Per MSDN: if guidItem != GUID_NULL, look up by GUID first; otherwise by (hWnd, uID)
+        let target_id = if let Some(g) = q.guid {
+            st.items
+                .iter()
+                .find(|(_, it)| it.guid == Some(g))
+                .map(|(&id, _)| id)
+                .unwrap_or(TrayIconId {
+                    hwnd_raw: q.hwnd_raw,
+                    uid: q.uid,
+                })
+        } else {
+            TrayIconId {
+                hwnd_raw: q.hwnd_raw,
+                uid: q.uid,
+            }
+        };
+
+        let rc = *st.last_anchor_rects.get(&target_id)?;
+        Some(encode_icon_rect_reply(q.msg_type, rc))
+    }
+
+    fn apply_tray_packet(&self, pkt: ParsedTrayPacket) {
+        if pkt.target_hwnd.is_invalid() {
+            return;
+        }
+        let (proc_name, exe_path) = query_window_process_info(pkt.target_hwnd);
+
+        // Exclude Windows Explorer built-in status icons (Speaker/Battery/Clock/Network/Location) & DeskPad itself
+        let proc_lower = proc_name.to_lowercase();
+        if matches!(
+            proc_lower.as_str(),
+            "explorer"
+                | "shellexperiencehost"
+                | "locationnotificationwindows"
+                | "deskpad"
+                | "sihost"
+                | "textinputhost"
+        ) {
+            return;
+        }
+
+        // Synchronously extract HICON pixels BEFORE WM_COPYDATA returns (sender may DestroyIcon right after!)
+        let extracted_pixels = if (pkt.flags & NIF_ICON) != 0 && !pkt.hicon.is_invalid() {
+            icon_loader::pixels_from_hicon(pkt.hicon)
+        } else {
+            None
+        };
+
+        let mut changed = false;
+        let mut fired_alert = false;
+        if let Ok(mut st) = self.store.lock() {
+            let mut key = TrayIconId {
+                hwnd_raw: pkt.target_hwnd.0 as isize,
+                uid: pkt.uid,
+            };
+            if !st.items.contains_key(&key) {
+                if let Some(g) = pkt.guid {
+                    if let Some((&existing_k, _)) =
+                        st.items.iter().find(|(_, it)| it.guid == Some(g))
+                    {
+                        key = existing_k;
+                    }
+                }
+            }
+
+            match pkt.nim {
+                NIM_DELETE => {
+                    if st.items.remove(&key).is_some() {
+                        st.last_anchor_rects.remove(&key);
+                        st.blink_trackers.remove(&key);
+                        changed = true;
+                    }
+                }
+                NIM_SETVERSION => {
+                    if let Some(item) = st.items.get_mut(&key) {
+                        item.version = pkt.version;
+                    }
+                }
+                NIM_ADD | NIM_MODIFY => {
+                    let is_new = !st.items.contains_key(&key);
+                    if is_new {
+                        st.next_seq += 1;
+                    }
+                    let seq = st.next_seq;
+                    let next_ver = if extracted_pixels.is_some() {
+                        st.next_icon_ver += 1;
+                        st.next_icon_ver
+                    } else {
+                        0
+                    };
+
+                    let pin_key = if let Some(g) = pkt.guid {
+                        format!("guid:{:?}", g)
+                    } else {
+                        let exe_id = exe_path
+                            .as_ref()
+                            .map(|p| p.to_string_lossy().to_lowercase())
+                            .unwrap_or_else(|| proc_lower.clone());
+                        format!("exe:{}|uid:{}", exe_id, pkt.uid)
+                    };
+
+                    let mut alert_triggered_here = false;
+                    let now = Instant::now();
+
+                    let entry = st.items.entry(key).or_insert_with(|| TrayIconItem {
+                        id: key,
+                        pin_key,
+                        target_hwnd: pkt.target_hwnd,
+                        uid: pkt.uid,
+                        callback_msg: 0,
+                        version: 0,
+                        guid: pkt.guid,
+                        tooltip: String::new(),
+                        proc_name: proc_name.clone(),
+                        exe_path: exe_path.clone(),
+                        hidden: false,
+                        pixels: None,
+                        last_valid_pixels: None,
+                        icon_version: 0,
+                        order_seq: seq,
+                    });
+
+                    // Universal uVersion inference: many modern apps (Qt, WinUI, Electron, etc.)
+                    // carry uVersion=3 or 4 directly inside NIM_ADD / NIM_MODIFY (or set NIF_SHOWTIP=0x80)
+                    // without resending a separate NIM_SETVERSION after TaskbarCreated!
+                    if (pkt.flags & NIF_INFO) == 0 && (pkt.version == 3 || pkt.version == 4) {
+                        entry.version = pkt.version;
+                    }
+                    if (pkt.flags & NIF_SHOWTIP) != 0 && entry.version < 4 {
+                        entry.version = 4;
+                    }
+
+                    if (pkt.flags & NIF_MESSAGE) != 0 && pkt.callback_msg != 0 {
+                        entry.callback_msg = pkt.callback_msg;
+                    }
+                    if (pkt.flags & NIF_GUID) != 0 && pkt.guid.is_some() {
+                        entry.guid = pkt.guid;
+                    }
+                    if (pkt.flags & NIF_TIP) != 0 {
+                        if let Some(tip) = pkt.tooltip {
+                            entry.tooltip = tip;
+                        }
+                    }
+                    if (pkt.flags & NIF_STATE) != 0 && (pkt.state_mask & NIS_HIDDEN) != 0 {
+                        entry.hidden = (pkt.state & NIS_HIDDEN) != 0;
+                    }
+
+                    let mut icon_hash_for_blink: Option<u64> = None;
+                    if let Some(px) = extracted_pixels {
+                        let blank = is_mostly_transparent(&px);
+                        if blank {
+                            // Classic messaging blink (WeChat / QQ / TIM / DingTalk swapping to blank HICON)!
+                            if !is_new && entry.last_valid_pixels.is_some() {
+                                alert_triggered_here = true;
+                            }
+                            icon_hash_for_blink = Some(0);
+                            // Keep last valid non-blank icon visible in our tray & top bar so icons never vanish!
+                            if entry.pixels.is_none() {
+                                entry.pixels = entry.last_valid_pixels.clone();
+                            }
+                        } else {
+                            icon_hash_for_blink = Some(hash_icon_pixels(&px));
+                            entry.last_valid_pixels = Some(px.clone());
+                            entry.pixels = Some(px);
+                            entry.icon_version = next_ver;
+                        }
+                    } else if entry.pixels.is_none() {
+                        if let Some(ref ep) = entry.exe_path {
+                            let px = icon_loader::load_shortcut_icon(
+                                ep,
+                                &IconSource::TargetPath(ep.clone()),
+                            );
+                            entry.last_valid_pixels = Some(px.clone());
+                            entry.pixels = Some(px);
+                            entry.icon_version = 1;
+                        }
+                    }
+
+                    // Balloon tip notification (NIF_INFO with non-empty szInfo or szInfoTitle)
+                    if pkt.has_balloon_info {
+                        alert_triggered_here = true;
+                    }
+
+                    let alert_snapshot = (
+                        entry.id,
+                        entry.pin_key.clone(),
+                        entry.exe_path.clone(),
+                        entry.last_valid_pixels.clone().or_else(|| entry.pixels.clone()),
+                        entry.hidden,
+                    );
+
+                    // 2-frame A↔B↔A↔B ping-pong blink detector (catches QQ NT / WeChat 4.0 avatar/badge flashes)
+                    if !is_new && pkt.nim == NIM_MODIFY {
+                        if let Some(h) = icon_hash_for_blink {
+                            let tracker = st.blink_trackers.entry(key).or_default();
+                            if tracker.record_and_check_pingpong(h, now) {
+                                alert_triggered_here = true;
+                            }
+                        }
+                    }
+
+                    if alert_triggered_here && !alert_snapshot.4 {
+                        st.pending_alerts.push(TrayAlertEvent {
+                            id: alert_snapshot.0,
+                            pin_key: alert_snapshot.1,
+                            exe_path: alert_snapshot.2,
+                            pixels: alert_snapshot.3,
+                        });
+                        fired_alert = true;
+                    }
+
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+
+        if changed && !self.notify_hwnd.is_invalid() {
+            unsafe {
+                let _ = PostMessageW(self.notify_hwnd, WM_TRAY_ICONS_CHANGED, WPARAM(0), LPARAM(0));
+            }
+        }
+        if fired_alert && !self.notify_hwnd.is_invalid() {
+            unsafe {
+                let _ = PostMessageW(self.notify_hwnd, WM_TRAY_ALERT, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+    /// Transparently forwards any `WM_USER..=0xFFFF` or `WM_COMMAND` message sent to `Shell_TrayWnd`
+    /// by Windows shell DLLs / third-party apps straight to real Explorer's `Shell_TrayWnd`.
+    fn forward_shell_message(&mut self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if self.in_forward {
+            return LRESULT(0);
+        }
+        unsafe {
+            if self.real_explorer_tray.is_invalid() || !IsWindow(self.real_explorer_tray).as_bool() {
+                if let Some(h) = find_explorer_shell_tray(self.own_pid) {
+                    if h != self.proxy_hwnd {
+                        self.real_explorer_tray = h;
+                        self.sync_explorer_props();
+                    }
+                }
+            }
+            if self.real_explorer_tray.is_invalid() || !IsWindow(self.real_explorer_tray).as_bool() {
+                return LRESULT(0);
+            }
+            self.in_forward = true;
+            let mut fwd_res = 0usize;
+            let _ = SendMessageTimeoutW(
+                self.real_explorer_tray,
+                msg,
+                wparam,
+                lparam,
+                SMTO_ABORTIFHUNG,
+                250,
+                Some(&mut fwd_res),
+            );
+            self.in_forward = false;
+            LRESULT(fwd_res as isize)
+        }
+    }
+}
+
+impl Drop for TrayProxy {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.child_notify_hwnd.is_invalid() {
+                let _ = DestroyWindow(self.child_notify_hwnd);
+            }
+            if !self.proxy_hwnd.is_invalid() {
+                for &prop in MIRRORED_TRAY_PROPS {
+                    let _ = RemovePropW(self.proxy_hwnd, prop);
+                }
+                SetWindowLongPtrW(self.proxy_hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(self.proxy_hwnd);
+            }
+            if let Ok(hinst) = GetModuleHandleW(None) {
+                let _ = UnregisterClassW(w!("TrayNotifyWnd"), hinst);
+                let _ = UnregisterClassW(w!("Shell_TrayWnd"), hinst);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn child_def_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+unsafe extern "system" fn proxy_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayProxy;
+    if !ptr.is_null() {
+        let proxy = &mut *ptr;
+        if msg == WM_COPYDATA {
+            return proxy.handle_copy_data(wparam, lparam);
+        }
+        // Forward all shell/user/registered messages (WM_USER..=0xFFFF) and WM_COMMAND transparently
+        // to real Explorer's Shell_TrayWnd so native Shell APIs behave 100% identically!
+        if msg >= WM_USER || msg == WM_COMMAND {
+            return proxy.forward_shell_message(msg, wparam, lparam);
+        }
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct IconRectQuery {
+    msg_type: u32, // 1 = top-left (left, top), 2 = size (width, height)
+    hwnd_raw: isize,
+    uid: u32,
+    guid: Option<GUID>,
+}
+
+/// Parses the exact 40-byte `WM_COPYDATA (dwData=3)` wire packet sent by `shell32.dll`'s
+/// `Shell_NotifyIconGetRect` on Windows 10/11:
+/// - `+0..4`: signature `0x34753423`
+/// - `+4..8`: `msg_type` (`1` = top-left, `2` = width/height)
+/// - `+8..12`: `cbSize` (`32`)
+/// - `+12..16`: reserved padding (`0`)
+/// - `+16..20`: 32-bit `hWnd`
+/// - `+20..24`: `uID`
+/// - `+24..40`: `guidItem` (16-byte GUID)
+fn parse_icon_rect_query(bytes: &[u8]) -> Option<IconRectQuery> {
+    if bytes.len() < 40 {
+        return None;
+    }
+    if read_u32_le(bytes, 0)? != SHELLTRAYDATA_SIGNATURE {
+        return None;
+    }
+    let msg_type = read_u32_le(bytes, 4)?;
+    if msg_type != 1 && msg_type != 2 {
+        return None;
+    }
+    let hwnd_raw = read_i32_le(bytes, 16)? as isize;
+    let uid = read_u32_le(bytes, 20)?;
+    let g = read_guid(bytes, 24)?;
+    let guid = if g == GUID::zeroed() { None } else { Some(g) };
+    Some(IconRectQuery {
+        msg_type,
+        hwnd_raw,
+        uid,
+        guid,
+    })
+}
+
+/// Encodes the exact `LRESULT` expected by `shell32.dll`'s `Shell_NotifyIconGetRect`:
+/// - `msg_type == 1`: `MAKELONG(left, top)`
+/// - `msg_type == 2`: `MAKELONG(width, height)` (`shell32` computes `right = left + width, bottom = top + height`!)
+fn encode_icon_rect_reply(msg_type: u32, rc: RECT) -> LRESULT {
+    let (lo, hi) = if msg_type == 1 {
+        (rc.left, rc.top)
+    } else {
+        ((rc.right - rc.left).max(16), (rc.bottom - rc.top).max(16))
+    };
+    let packed = (((hi as i16) as u16 as isize) << 16) | ((lo as i16) as u16 as isize);
+    LRESULT(packed)
+}
+
+/// Parses raw 32-bit wire `SHELLTRAYDATA` bytes sent by `shell32.dll` inside `WM_COPYDATA (dwData=1)`.
+fn parse_shell_tray_data(buf: &[u8]) -> Option<ParsedTrayPacket> {
+    if buf.len() < 32 {
+        return None;
+    }
+    let sig = read_u32_le(buf, 0)?;
+    if sig != SHELLTRAYDATA_SIGNATURE {
+        return None;
+    }
+    let nim = read_u32_le(buf, 4)?;
+    let cb_size = read_u32_le(buf, 8)?;
+    let hwnd_raw = read_i32_le(buf, 12)? as isize;
+    let uid = read_u32_le(buf, 16)?;
+    let flags = read_u32_le(buf, 20)?;
+    let callback_msg = read_u32_le(buf, 24)?;
+    let hicon_raw = read_i32_le(buf, 28)? as isize;
+
+    let tooltip = if (flags & NIF_TIP) != 0 && buf.len() >= 32 + 128 {
+        let max_chars = if cb_size >= 488 && buf.len() >= 32 + 256 {
+            128
+        } else {
+            64
+        };
+        let slice = &buf[32..32 + max_chars * 2];
+        let u16s: Vec<u16> = slice
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .take_while(|&w| w != 0)
+            .collect();
+        let cleaned = String::from_utf16_lossy(&u16s)
+            .replace(['\r', '\n'], " ")
+            .trim()
+            .to_string();
+        Some(cleaned)
+    } else {
+        None
+    };
+
+    let state = read_u32_le(buf, 288).unwrap_or(0);
+    let state_mask = read_u32_le(buf, 292).unwrap_or(0);
+    // szInfo[256] at buf[296..808], szInfoTitle[64] at buf[812..940]
+    let has_balloon_info = if (flags & NIF_INFO) != 0 && buf.len() >= 808 {
+        let info_non_empty = read_utf16_non_empty(&buf[296..808]);
+        let title_non_empty = buf.len() >= 940 && read_utf16_non_empty(&buf[812..940]);
+        info_non_empty || title_non_empty
+    } else {
+        false
+    };
+    let version = read_u32_le(buf, 808).unwrap_or(0);
+
+    let guid = if (flags & NIF_GUID) != 0 && buf.len() >= 960 {
+        let g = read_guid(buf, 944)?;
+        if g == GUID::zeroed() { None } else { Some(g) }
+    } else {
+        None
+    };
+
+    Some(ParsedTrayPacket {
+        nim,
+        target_hwnd: HWND(hwnd_raw as *mut _),
+        uid,
+        flags,
+        callback_msg,
+        hicon: HICON(hicon_raw as *mut _),
+        tooltip,
+        has_balloon_info,
+        state,
+        state_mask,
+        version,
+        guid,
+    })
+}
+
+fn read_utf16_non_empty(slice: &[u8]) -> bool {
+    slice
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .take_while(|&w| w != 0)
+        .any(|w| w != b' ' as u16 && w != b'\t' as u16 && w != b'\r' as u16 && w != b'\n' as u16)
+}
+
+/// Returns true if an icon bitmap is practically empty/transparent (used by WeChat/QQ/TIM tray blinks).
+pub fn is_mostly_transparent(px: &IconPixels) -> bool {
+    let total = (px.width as usize).saturating_mul(px.height as usize);
+    if total == 0 || px.bgra.len() < total * 4 {
+        return true;
+    }
+    let visible = px
+        .bgra
+        .chunks_exact(4)
+        .filter(|p| p[3] >= 24)
+        .count();
+    visible * 50 < total // < 2% visible pixels -> blank flash icon
+}
+
+/// Fast FNV-1a hash of icon pixels for detecting 2-frame A↔B↔A↔B ping-pong blinks.
+fn hash_icon_pixels(px: &IconPixels) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    h ^= px.width as u64;
+    h = h.wrapping_mul(0x0100_0000_01b3);
+    h ^= px.height as u64;
+    h = h.wrapping_mul(0x0100_0000_01b3);
+    // Stride by 4 bytes (or 8 for large icons) for <2µs hashing
+    let step = if px.bgra.len() > 4096 { 8 } else { 4 };
+    let mut i = 0;
+    while i + 3 < px.bgra.len() {
+        let word = u32::from_le_bytes([px.bgra[i], px.bgra[i + 1], px.bgra[i + 2], px.bgra[i + 3]]);
+        h ^= word as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+        i += step;
+    }
+    h
+}
+
+fn read_guid(buf: &[u8], off: usize) -> Option<GUID> {
+    if buf.len() < off + 16 {
+        return None;
+    }
+    let d1 = read_u32_le(buf, off)?;
+    let d2 = u16::from_le_bytes([buf[off + 4], buf[off + 5]]);
+    let d3 = u16::from_le_bytes([buf[off + 6], buf[off + 7]]);
+    let mut d4 = [0u8; 8];
+    d4.copy_from_slice(&buf[off + 8..off + 16]);
+    Some(GUID::from_values(d1, d2, d3, d4))
+}
+
+fn read_u32_le(buf: &[u8], off: usize) -> Option<u32> {
+    let b = buf.get(off..off + 4)?;
+    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn read_i32_le(buf: &[u8], off: usize) -> Option<i32> {
+    let b = buf.get(off..off + 4)?;
+    Some(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn find_explorer_shell_tray(own_pid: u32) -> Option<HWND> {
+    struct Ctx {
+        own_pid: u32,
+        explorer_found: Option<HWND>,
+        fallback_found: Option<HWND>,
+    }
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut Ctx);
+        let mut cls = [0u16; 64];
+        let len = GetClassNameW(hwnd, &mut cls) as usize;
+        if len == 13 && String::from_utf16_lossy(&cls[..len]) == "Shell_TrayWnd" {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid != 0 && pid != ctx.own_pid {
+                let (proc_name, _) = query_window_process_info(hwnd);
+                if proc_name.eq_ignore_ascii_case("explorer") {
+                    ctx.explorer_found = Some(hwnd);
+                    return BOOL(0);
+                }
+                if ctx.fallback_found.is_none() {
+                    ctx.fallback_found = Some(hwnd);
+                }
+            }
+        }
+        BOOL(1)
+    }
+    let mut ctx = Ctx {
+        own_pid,
+        explorer_found: None,
+        fallback_found: None,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    ctx.explorer_found.or(ctx.fallback_found)
+}
+
+fn query_window_process_info(hwnd: HWND) -> (String, Option<PathBuf>) {
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return (String::new(), None);
+        }
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return (String::new(), None);
+        };
+        let mut buf = vec![0u16; MAX_PATH as usize * 2];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        if ok && len > 0 {
+            let p = PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
+            let stem = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            (stem, Some(p))
+        } else {
+            (String::new(), None)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_shelltraydata_wire_packet_and_embedded_version_correctly() {
+        let mut buf = vec![0u8; 964];
+        buf[0..4].copy_from_slice(&SHELLTRAYDATA_SIGNATURE.to_le_bytes());
+        buf[4..8].copy_from_slice(&NIM_ADD.to_le_bytes());
+        buf[8..12].copy_from_slice(&956u32.to_le_bytes());
+        buf[12..16].copy_from_slice(&0x1234i32.to_le_bytes());
+        buf[16..20].copy_from_slice(&42u32.to_le_bytes());
+        buf[20..24].copy_from_slice(&(NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP).to_le_bytes());
+        buf[24..28].copy_from_slice(&0x8385u32.to_le_bytes());
+        buf[28..32].copy_from_slice(&0x5678i32.to_le_bytes());
+        buf[808..812].copy_from_slice(&4u32.to_le_bytes());
+
+        let tip: Vec<u16> = "微信".encode_utf16().collect();
+        for (i, w) in tip.iter().enumerate() {
+            buf[32 + i * 2..32 + i * 2 + 2].copy_from_slice(&w.to_le_bytes());
+        }
+
+        let pkt = parse_shell_tray_data(&buf).expect("valid SHELLTRAYDATA should parse");
+        assert_eq!(pkt.nim, NIM_ADD);
+        assert_eq!(pkt.uid, 42);
+        assert_eq!(pkt.callback_msg, 0x8385);
+        assert_eq!(pkt.version, 4);
+        assert_eq!(pkt.tooltip.as_deref(), Some("微信"));
+        assert!(!pkt.has_balloon_info);
+
+        // Verify NIF_INFO balloon tip detection
+        buf[20..24].copy_from_slice(&(NIF_INFO).to_le_bytes());
+        let msg: Vec<u16> = "收到一条新消息".encode_utf16().collect();
+        for (i, w) in msg.iter().enumerate() {
+            buf[296 + i * 2..296 + i * 2 + 2].copy_from_slice(&w.to_le_bytes());
+        }
+        let pkt_info = parse_shell_tray_data(&buf).expect("NIF_INFO should parse");
+        assert!(pkt_info.has_balloon_info);
+    }
+
+    #[test]
+    fn detects_blank_icon_and_pingpong_blinks_without_false_positives() {
+        let blank = IconPixels {
+            width: 16,
+            height: 16,
+            bgra: vec![0u8; 16 * 16 * 4],
+        };
+        assert!(is_mostly_transparent(&blank));
+
+        let mut solid = IconPixels {
+            width: 16,
+            height: 16,
+            bgra: vec![0u8; 16 * 16 * 4],
+        };
+        for px in solid.bgra.chunks_exact_mut(4) {
+            px[2] = 255;
+            px[3] = 255;
+        }
+        assert!(!is_mostly_transparent(&solid));
+
+        // 2-frame A↔B↔A↔B ping-pong triggers alert cleanly
+        let mut tr = BlinkTracker::default();
+        let t0 = Instant::now();
+        assert!(!tr.record_and_check_pingpong(111, t0));
+        assert!(!tr.record_and_check_pingpong(222, t0 + Duration::from_millis(400)));
+        assert!(!tr.record_and_check_pingpong(111, t0 + Duration::from_millis(800)));
+        assert!(tr.record_and_check_pingpong(222, t0 + Duration::from_millis(1200)));
+
+        // Non-repeating live status icons (A -> B -> C -> D) must NOT false-trigger!
+        let mut tr2 = BlinkTracker::default();
+        assert!(!tr2.record_and_check_pingpong(1, t0));
+        assert!(!tr2.record_and_check_pingpong(2, t0 + Duration::from_millis(400)));
+        assert!(!tr2.record_and_check_pingpong(3, t0 + Duration::from_millis(800)));
+        assert!(!tr2.record_and_check_pingpong(4, t0 + Duration::from_millis(1200)));
+    }
+
+    #[test]
+    fn parses_and_encodes_win11_shell_notify_icon_get_rect_wire_format() {
+        // Exact 40-byte wire packet empirically captured from Win11 22621 shell32.dll!
+        let mut buf = [0u8; 40];
+        buf[0..4].copy_from_slice(&SHELLTRAYDATA_SIGNATURE.to_le_bytes());
+        buf[4..8].copy_from_slice(&1u32.to_le_bytes()); // top-left query
+        buf[8..12].copy_from_slice(&32u32.to_le_bytes());
+        buf[16..20].copy_from_slice(&0x11223344i32.to_le_bytes());
+        buf[20..24].copy_from_slice(&0x55667788u32.to_le_bytes());
+        buf[24..28].copy_from_slice(&0x11112222u32.to_le_bytes());
+
+        let q = parse_icon_rect_query(&buf).expect("dwData=3 query should parse");
+        assert_eq!(q.msg_type, 1);
+        assert_eq!(q.hwnd_raw, 0x11223344);
+        assert_eq!(q.uid, 0x55667788);
+        assert!(q.guid.is_some());
+
+        let rc = RECT {
+            left: 100,
+            top: 200,
+            right: 138,
+            bottom: 238,
+        };
+        let tl = encode_icon_rect_reply(1, rc).0;
+        assert_eq!(tl & 0xFFFF, 100);
+        assert_eq!((tl >> 16) & 0xFFFF, 200);
+        let wh = encode_icon_rect_reply(2, rc).0;
+        assert_eq!(wh & 0xFFFF, 38); // width, NOT right!
+        assert_eq!((wh >> 16) & 0xFFFF, 38); // height, NOT bottom!
+    }
+
+    #[test]
+    fn itaskbarlist3_hrinit_and_progress_succeed_with_tray_proxy_at_zrank_1() {
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+        };
+        use windows::Win32::UI::Shell::{ITaskbarList3, TaskbarList, TBPF_NOPROGRESS, TBPF_NORMAL};
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+
+        // Start a real Shell_TrayWnd proxy pinned at Z-rank #1 above Explorer (AND any running app!)
+        let proxy = TrayProxy::start(HWND::default()).expect("TrayProxy::start failed");
+        proxy.ensure_topmost();
+
+        unsafe {
+            let top = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).unwrap_or_default();
+            assert_eq!(
+                top, proxy.proxy_hwnd,
+                "Test proxy Shell_TrayWnd must be Z-rank #1 hit by FindWindowW"
+            );
+            let taskband = GetPropW(proxy.proxy_hwnd, w!("TaskbandHWND"));
+            assert!(
+                !taskband.is_invalid(),
+                "TaskbandHWND must be mirrored from real Explorer Shell_TrayWnd"
+            );
+
+            // Real COM ITaskbarList3::HrInit() + SetProgressState/Value (exact call that crashed Discord/Squirrel!)
+            let tbl: ITaskbarList3 =
+                CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER)
+                    .expect("CoCreateInstance(TaskbarList) failed");
+            let hr_init = tbl.HrInit();
+            println!(
+                "ITaskbarList3::HrInit() with TrayProxy at Z-rank #1 => {:?}",
+                hr_init
+            );
+            assert!(
+                hr_init.is_ok(),
+                "ITaskbarList3::HrInit() MUST succeed (not E_NOTIMPL 0x80004001!): {:?}",
+                hr_init
+            );
+            assert!(tbl.SetProgressState(proxy.proxy_hwnd, TBPF_NORMAL).is_ok());
+            assert!(tbl.SetProgressValue(proxy.proxy_hwnd, 42, 100).is_ok());
+            assert!(tbl.SetProgressState(proxy.proxy_hwnd, TBPF_NOPROGRESS).is_ok());
+        }
+    }
+}

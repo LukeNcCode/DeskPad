@@ -1,0 +1,3345 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, GetMonitorInfoW, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, MonitorFromPoint, ReleaseDC, SRCCOPY, SelectObject, ValidateRect,
+};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, GetClipboardData, OpenClipboard,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+use windows::Win32::System::Threading::{
+    AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, SetProcessWorkingSetSize,
+};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Input::Ime::{
+    CFS_POINT, COMPOSITIONFORM, GCS_COMPSTR, GCS_RESULTSTR, ImmGetCompositionStringW,
+    ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE,
+    VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT,
+    VK_UP,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, CreateWindowExW, DefWindowProcW,
+    DestroyWindow, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId,
+    GWLP_USERDATA, HICON, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IDC_IBEAM,
+    IMAGE_ICON, KillTimer, LR_DEFAULTCOLOR, LoadCursorW, LoadImageW, PostQuitMessage,
+    RegisterClassW, SC_MINIMIZE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SendMessageW,
+    SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION,
+    WM_ERASEBKGND, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SYSCOMMAND, WM_TIMER,
+    WNDCLASSW, WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST, WS_POPUP,
+};
+
+use crate::anim::{self, HighResTimerToken, Spring1D};
+use crate::app_catalog::{self, AppsFolderEntry};
+use crate::app_vault::{self, VaultState};
+use crate::autostart;
+use crate::config::AppConfig;
+use crate::desktop_icons;
+use crate::dock::LiquidGlassDock;
+#[cfg(test)]
+use crate::dock_config::DockConfig;
+use crate::icon_loader::{self, IconPixels};
+use crate::ipc::{
+    self, IPC_WINDOW_CLASS, IPC_WINDOW_TITLE, WM_DESKPAD_APPS_INDEXED, WM_DESKPAD_COLLECT,
+    WM_DESKPAD_QUIT, WM_DESKPAD_REFRESH, WM_DESKPAD_RESTORE, WM_DESKPAD_SHOW, WM_DESKPAD_TOGGLE,
+    WM_DESKPAD_TOGGLE_SPOTLIGHT,
+};
+use crate::liquid_glass::SharedGpuContext;
+use crate::renderer::{mat_identity, mat_scale_around, point_in_rect, rect, rgba, Renderer};
+use crate::search;
+use crate::shortcuts::{self, AppShortcut, LaunchTarget};
+use crate::spotlight::{SpotlightBar, WM_SPOTLIGHT_COMMAND};
+use crate::spotlight_eval::SpotlightCommandId;
+use crate::system_status;
+
+const OVERLAY_CLASS: PCWSTR = w!("DeskPad_Launchpad_Overlay_v1");
+const ANIM_TIMER_ID: usize = 1;
+const CARET_TIMER_ID: usize = 2;
+const STARTUP_WARMUP_TIMER_ID: usize = 3;
+const CF_UNICODETEXT: u32 = 13;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VisibilityState {
+    Hidden,
+    Opening,
+    Open,
+    Closing,
+}
+
+#[derive(Debug, Clone)]
+struct VisualSlot {
+    x: Spring1D,
+    y: Spring1D,
+    scale: Spring1D,
+    hover: Spring1D,
+    initialized: bool,
+}
+
+impl Default for VisualSlot {
+    fn default() -> Self {
+        Self {
+            x: Spring1D::new(0.0),
+            y: Spring1D::new(0.0),
+            scale: Spring1D::new(1.0),
+            hover: Spring1D::new(0.0),
+            initialized: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DragState {
+    item_id: String,
+    start_x: f32,
+    start_y: f32,
+    cur_x: f32,
+    cur_y: f32,
+    grab_dx: f32,
+    grab_dy: f32,
+    active: bool,
+    edge_since: Option<(i32, Instant)>,
+}
+
+#[derive(Debug, Clone)]
+struct ContextMenu {
+    x: f32,
+    y: f32,
+    width: f32,
+    entries: Vec<MenuEntry>,
+    hovered: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+struct MenuEntry {
+    label: String,
+    checked: bool,
+    separator_before: bool,
+    action: MenuAction,
+}
+
+#[derive(Debug, Clone)]
+enum MenuAction {
+    CollectOrRestoreApps,
+    ToggleAutoCollect,
+    TogglePureWallpaper,
+    ToggleDockEnabled,
+    ToggleTopBarEnabled,
+    ToggleDockAutoHide,
+    ToggleDockOnDesktop,
+    ToggleWinKeyLaunchpad,
+    ToggleHideNativeTaskbar,
+    OpenDesktopFolder,
+    ToggleAutostart,
+    SortByAffinity,
+    RestoreHiddenItems,
+    RefreshApps,
+    QuitApp,
+    LaunchItem(LaunchTarget, bool),
+    RevealItem(PathBuf),
+    PinToDock(PathBuf, String),
+    UnpinFromDock(String),
+    PinSystemApp(String),
+    UnpinSystemApp(String),
+    HideItem(String),
+    UnhideItem(String),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GridLayout {
+    cols: usize,
+    rows: usize,
+    per_page: usize,
+    cell_w: f32,
+    cell_h: f32,
+    icon_size: f32,
+    grid_left: f32,
+    grid_top: f32,
+    search_rect: D2D_RECT_F,
+    btn_folder: D2D_RECT_F,
+    btn_settings: D2D_RECT_F,
+    dots_y: f32,
+}
+
+pub struct LaunchpadApp {
+    pub ipc_hwnd: HWND,
+    pub overlay_hwnd: HWND,
+    pub dock: Option<Box<LiquidGlassDock>>,
+    shared_gpu: SharedGpuContext,
+    spotlight: Option<Box<SpotlightBar>>,
+    renderer: Renderer,
+    config: AppConfig,
+    vault_state: VaultState,
+    items: Vec<AppShortcut>,
+    /// Number of leading items in `self.items` that belong to the Launchpad main grid (`in_main_grid == true`).
+    /// Trailing items `main_grid_count..` are indexed `shell:AppsFolder` / hidden items shown on search.
+    main_grid_count: usize,
+    apps_folder_cache: Vec<AppsFolderEntry>,
+    apps_folder_pending: Arc<Mutex<Option<Vec<AppsFolderEntry>>>>,
+    apps_folder_in_flight: Arc<AtomicBool>,
+    last_catalog_scan: Instant,
+    icon_cache: HashMap<String, IconPixels>,
+    visuals: HashMap<String, VisualSlot>,
+
+    state: VisibilityState,
+    anim_t: f32,
+    anim_timer_running: bool,
+    high_res_token: Option<HighResTimerToken>,
+    needs_render: bool,
+    last_render: Instant,
+    last_frame: Instant,
+    opened_at: Option<Instant>,
+    last_deactivate_hide: Option<Instant>,
+    pending_launch: Option<(LaunchTarget, bool)>,
+    pending_web_url: Option<String>,
+    pending_open_folder: bool,
+    pending_vault_action: Option<bool>, // Some(true) = collect, Some(false) = restore
+
+    // Search & IME
+    query: String,
+    ime_comp: String,
+    query_selected_all: bool,
+    caret_visible: bool,
+    filtered_indices: Vec<usize>,
+    selected_idx: Option<usize>,
+
+    // Pagination & Interaction
+    current_page: usize,
+    page_offset: Spring1D,
+    hover_item_id: Option<String>,
+    hover_toolbar: Option<u8>, // 1 = folder, 2 = settings, 3 = clear search
+    hover_web_btn: Option<u8>, // 0 = main web search button, 1 = bing, 2 = baidu, 3 = google
+    mouse_x: f32,
+    mouse_y: f32,
+    drag: Option<DragState>,
+    menu: Option<ContextMenu>,
+
+    // Deferred reload flag when shortcuts change while hidden
+    dirty_shortcuts: bool,
+}
+
+impl LaunchpadApp {
+    pub fn create(defer_launchpad_load: bool) -> windows::core::Result<Box<Self>> {
+        Self::create_internal(None, defer_launchpad_load)
+    }
+
+    #[cfg(test)]
+    pub fn create_for_test(
+        dock_cfg: DockConfig,
+        defer_launchpad_load: bool,
+    ) -> windows::core::Result<Box<Self>> {
+        Self::create_internal(Some(dock_cfg), defer_launchpad_load)
+    }
+
+    fn create_internal(
+        override_dock_cfg: Option<crate::dock_config::DockConfig>,
+        defer_launchpad_load: bool,
+    ) -> windows::core::Result<Box<Self>> {
+        unsafe {
+            let hinst = GetModuleHandleW(None)?;
+
+            // Register hidden IPC window class
+            let ipc_wc = WNDCLASSW {
+                lpfnWndProc: Some(ipc_wnd_proc),
+                hInstance: hinst.into(),
+                lpszClassName: IPC_WINDOW_CLASS,
+                ..Default::default()
+            };
+            RegisterClassW(&ipc_wc);
+
+            // Load embedded sapphire 3x3 DeskPad icon resource (#1 from deskpad.rc)
+            let icon_big = LoadImageW(
+                hinst,
+                PCWSTR(1 as *const u16),
+                IMAGE_ICON,
+                48,
+                48,
+                LR_DEFAULTCOLOR,
+            )
+            .ok()
+            .map(|h| HICON(h.0))
+            .unwrap_or_default();
+            let icon_small = LoadImageW(
+                hinst,
+                PCWSTR(1 as *const u16),
+                IMAGE_ICON,
+                16,
+                16,
+                LR_DEFAULTCOLOR,
+            )
+            .ok()
+            .map(|h| HICON(h.0))
+            .unwrap_or(icon_big);
+
+            // Register fullscreen overlay window class (uses WS_EX_APPWINDOW only while open,
+            // merges with pinned Taskbar icon, and vanishes cleanly when hidden)
+            let ov_wc = WNDCLASSW {
+                lpfnWndProc: Some(overlay_wnd_proc),
+                hInstance: hinst.into(),
+                lpszClassName: OVERLAY_CLASS,
+                hIcon: icon_big,
+                hCursor: LoadCursorW(None, IDC_ARROW)?,
+                ..Default::default()
+            };
+            RegisterClassW(&ov_wc);
+
+            let ipc_hwnd = CreateWindowExW(
+                Default::default(),
+                IPC_WINDOW_CLASS,
+                IPC_WINDOW_TITLE,
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                hinst,
+                None,
+            )?;
+            ipc::allow_uipi_messages(ipc_hwnd);
+
+            let overlay_hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_APPWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+                OVERLAY_CLASS,
+                w!("DeskPad 启动台"),
+                WS_POPUP,
+                0,
+                0,
+                1280,
+                720,
+                None,
+                None,
+                hinst,
+                None,
+            )?;
+            if !icon_big.is_invalid() {
+                SendMessageW(
+                    overlay_hwnd,
+                    WM_SETICON,
+                    WPARAM(ICON_BIG as usize),
+                    LPARAM(icon_big.0 as isize),
+                );
+            }
+            if !icon_small.is_invalid() {
+                SendMessageW(
+                    overlay_hwnd,
+                    WM_SETICON,
+                    WPARAM(ICON_SMALL as usize),
+                    LPARAM(icon_small.0 as isize),
+                );
+            }
+
+            // Create ONE shared D3D11 + Direct2D + DirectComposition + DirectWrite GPU device for the
+            // entire process (Dock + TopBar + Flyout + ContextMenu + Launchpad) -> eliminates 4x cold
+            // GPU driver startups on reboot!
+            let shared_gpu = SharedGpuContext::new()?;
+
+            // Bring up TopMenuBar + LiquidGlassDock FIRST so the user sees them immediately at boot!
+            let dock = match override_dock_cfg {
+                Some(cfg) => {
+                    LiquidGlassDock::create_with_config(ipc_hwnd, &shared_gpu, cfg, false).ok()
+                }
+                None => LiquidGlassDock::create(ipc_hwnd, &shared_gpu).ok(),
+            };
+
+            let dpi = GetDpiForWindow(overlay_hwnd).max(96) as f32;
+            let renderer = Renderer::new_with_shared(&shared_gpu, overlay_hwnd, 1280, 720, dpi)?;
+            let config = AppConfig::load();
+            let vault_state = VaultState::load();
+
+            let mut app = Box::new(Self {
+                ipc_hwnd,
+                overlay_hwnd,
+                dock,
+                shared_gpu,
+                spotlight: None,
+                renderer,
+                config,
+                vault_state,
+                items: Vec::new(),
+                main_grid_count: 0,
+                apps_folder_cache: Vec::new(),
+                apps_folder_pending: Arc::new(Mutex::new(None)),
+                apps_folder_in_flight: Arc::new(AtomicBool::new(false)),
+                last_catalog_scan: Instant::now() - Duration::from_secs(600),
+                icon_cache: HashMap::new(),
+                visuals: HashMap::new(),
+                state: VisibilityState::Hidden,
+                anim_t: 0.0,
+                anim_timer_running: false,
+                high_res_token: None,
+                needs_render: false,
+                last_render: Instant::now() - Duration::from_secs(1),
+                last_frame: Instant::now(),
+                opened_at: None,
+                last_deactivate_hide: None,
+                pending_launch: None,
+                pending_web_url: None,
+                pending_open_folder: false,
+                pending_vault_action: None,
+                query: String::new(),
+                ime_comp: String::new(),
+                query_selected_all: false,
+                caret_visible: true,
+                filtered_indices: Vec::new(),
+                selected_idx: None,
+                current_page: 0,
+                page_offset: Spring1D::new(0.0),
+                hover_item_id: None,
+                hover_toolbar: None,
+                hover_web_btn: None,
+                mouse_x: -1000.0,
+                mouse_y: -1000.0,
+                drag: None,
+                menu: None,
+                dirty_shortcuts: false,
+            });
+
+            let ptr = &mut *app as *mut LaunchpadApp as isize;
+            SetWindowLongPtrW(ipc_hwnd, GWLP_USERDATA, ptr);
+            SetWindowLongPtrW(overlay_hwnd, GWLP_USERDATA, ptr);
+
+            if defer_launchpad_load {
+                // Silent logon startup: DO NOT block TopBar/Dock first paint with 48 cold-disk icon
+                // loads! Defer Launchpad warmup until TopBar & Dock are already painted and live.
+                app.dirty_shortcuts = true;
+                let _ = SetTimer(ipc_hwnd, STARTUP_WARMUP_TIMER_ID, 800, None);
+            } else {
+                app.reload_shortcuts();
+                app.trigger_apps_folder_refresh();
+            }
+            Ok(app)
+        }
+    }
+
+    pub fn trigger_apps_folder_refresh(&self) {
+        app_catalog::spawn_apps_folder_refresh(
+            self.ipc_hwnd,
+            Arc::clone(&self.apps_folder_pending),
+            Arc::clone(&self.apps_folder_in_flight),
+        );
+    }
+
+    pub fn consume_apps_folder_refresh(&mut self) {
+        let ready = self
+            .apps_folder_pending
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some(entries) = ready {
+            self.apps_folder_cache = entries;
+            self.last_catalog_scan = Instant::now();
+            self.reload_shortcuts();
+            if self.state != VisibilityState::Hidden {
+                self.render_frame();
+            }
+        }
+    }
+
+    pub fn reload_shortcuts(&mut self) {
+        let desktop = shortcuts::scan_desktop_shortcuts();
+        let all = shortcuts::merge_launchpad_catalog(
+            desktop,
+            &self.apps_folder_cache,
+            &self.config.pinned_system_apps,
+            &self.config.hidden_items,
+        );
+        let mut main_items: Vec<AppShortcut> = Vec::with_capacity(all.len());
+        let mut search_only: Vec<AppShortcut> = Vec::new();
+        for it in all {
+            if it.in_main_grid {
+                main_items.push(it);
+            } else {
+                search_only.push(it);
+            }
+        }
+
+        // Main grid sorted by smart category affinity (or custom drag order with affinity insertion)
+        self.config.apply_affinity_order(
+            &mut main_items,
+            |it| it.id.as_str(),
+            |it| it.name.as_str(),
+            |it| it.affinity,
+        );
+        // Search-only system/store apps sorted by affinity as well
+        search_only.sort_by(|a, b| {
+            a.affinity
+                .cmp(&b.affinity)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+
+        self.main_grid_count = main_items.len();
+        main_items.extend(search_only);
+        let items = main_items;
+
+        // Retain already-decoded icons; eagerly decode ONLY main-grid icons (keep search-only
+        // AppsFolder icons lazy so startup stays instant and idle RAM stays minimal!)
+        let mut new_cache = HashMap::with_capacity(self.main_grid_count.max(16));
+        for item in &items {
+            if let Some(existing) = self.icon_cache.remove(&item.id) {
+                new_cache.insert(item.id.clone(), existing);
+            } else if item.in_main_grid {
+                let px = icon_loader::load_app_icon(&item.target, &item.icon_source);
+                new_cache.insert(item.id.clone(), px);
+            }
+        }
+        self.icon_cache = new_cache;
+        self.items = items;
+
+        // Retain already-uploaded GPU textures for still-cached items
+        let valid_ids: std::collections::HashSet<&str> =
+            self.icon_cache.keys().map(String::as_str).collect();
+        self.renderer.retain_icons(|id| valid_ids.contains(id));
+        for (id, px) in &self.icon_cache {
+            let _ = self.renderer.ensure_icon(id, px);
+        }
+
+        // Remove stale visual slots
+        self.visuals
+            .retain(|id, _| self.items.iter().any(|it| &it.id == id));
+
+        self.rebuild_filter();
+        self.clamp_page();
+        self.dirty_shortcuts = false;
+    }
+
+    /// Lazily decodes & uploads icons for currently visible search results (such as `shell:AppsFolder`
+    /// system/store apps) on demand so typing a query shows crisp high-res icons immediately.
+    fn ensure_visible_icons_loaded(&mut self) {
+        let layout = self.compute_layout();
+        let start = self.current_page * layout.per_page;
+        let end = (start + layout.per_page).min(self.filtered_indices.len());
+        let indices: Vec<usize> = self.filtered_indices[start..end].to_vec();
+        for item_idx in indices {
+            let Some(item) = self.items.get(item_idx) else {
+                continue;
+            };
+            if !self.icon_cache.contains_key(&item.id) {
+                let px = icon_loader::load_app_icon(&item.target, &item.icon_source);
+                let _ = self.renderer.ensure_icon(&item.id, &px);
+                self.icon_cache.insert(item.id.clone(), px);
+            }
+        }
+    }
+
+    fn rebuild_filter(&mut self) {
+        let effective = self.effective_query();
+        if effective.trim().is_empty() {
+            // Plan A: idle Launchpad main grid stays ultra-clean (Desktop + Vault + manually pinned system apps)
+            self.filtered_indices = (0..self.main_grid_count).collect();
+            self.selected_idx = None;
+        } else {
+            // Plan A: search spans BOTH main-grid apps AND all installed shell:AppsFolder Win32/Store apps!
+            let mut scored: Vec<(usize, i32)> = self
+                .items
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, item)| {
+                    item.search.match_score(&effective).map(|s| {
+                        // Gentle tie-break bonus so main-grid favorites rank ahead of unpinned system apps
+                        let boost = if item.in_main_grid { 12 } else { 0 };
+                        (idx, s + boost)
+                    })
+                })
+                .collect();
+            scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            self.filtered_indices = scored.into_iter().map(|(i, _)| i).collect();
+            self.selected_idx = if self.filtered_indices.is_empty() {
+                None
+            } else {
+                Some(0)
+            };
+        }
+        self.current_page = 0;
+        self.page_offset.snap(0.0);
+        if self.is_searching() {
+            self.ensure_visible_icons_loaded();
+        }
+        // Always wake the animation timer when results change while visible so icons glide cleanly into slots!
+        if self.state != VisibilityState::Hidden {
+            self.ensure_anim_timer();
+            self.needs_render = true;
+        }
+    }
+
+    fn effective_query(&self) -> String {
+        if self.ime_comp.is_empty() {
+            self.query.clone()
+        } else {
+            format!("{}{}", self.query, self.ime_comp)
+        }
+    }
+
+    fn is_searching(&self) -> bool {
+        !self.query.trim().is_empty() || !self.ime_comp.trim().is_empty()
+    }
+
+    pub fn handle_toggle(&mut self) {
+        match self.state {
+            VisibilityState::Open | VisibilityState::Opening => {
+                self.start_close(false);
+            }
+            VisibilityState::Closing => {
+                // Smoothly reverse mid-flight close back into Opening (never drop rapid toggles!)
+                self.last_deactivate_hide = None;
+                self.state = VisibilityState::Opening;
+                self.opened_at = Some(Instant::now());
+                self.last_frame = Instant::now();
+                force_activate_window(self.overlay_hwnd);
+                self.start_timers();
+                self.needs_render = true;
+            }
+            VisibilityState::Hidden => {
+                // Guard against taskbar click causing WA_INACTIVE -> immediate re-open
+                if let Some(t) = self.last_deactivate_hide {
+                    if t.elapsed() < Duration::from_millis(260) {
+                        self.last_deactivate_hide = None;
+                        return;
+                    }
+                }
+                self.open();
+            }
+        }
+    }
+
+    pub fn handle_collect_apps(&mut self) {
+        if self.state != VisibilityState::Hidden {
+            self.finish_close();
+        }
+        self.vault_state = app_vault::collect_desktop_apps();
+        self.dirty_shortcuts = true;
+        self.reload_shortcuts();
+        if let Some(ref mut dock) = self.dock {
+            dock.on_vault_changed();
+        }
+        self.trim_idle_memory();
+    }
+
+    pub fn handle_restore_apps(&mut self) {
+        if self.state != VisibilityState::Hidden {
+            self.finish_close();
+        }
+        self.vault_state = app_vault::restore_desktop_apps();
+        self.dirty_shortcuts = true;
+        self.reload_shortcuts();
+        if let Some(ref mut dock) = self.dock {
+            dock.on_vault_changed();
+        }
+        self.trim_idle_memory();
+    }
+
+    pub fn open(&mut self) {
+        if let Some(ref mut sp) = self.spotlight {
+            if sp.is_open() {
+                sp.close();
+            }
+        }
+        if self.state == VisibilityState::Open || self.state == VisibilityState::Opening {
+            return;
+        }
+        if self.dirty_shortcuts {
+            self.reload_shortcuts();
+        }
+        // Keep shell:AppsFolder index fresh asynchronously without blocking Launchpad opening!
+        if self.apps_folder_cache.is_empty()
+            || self.last_catalog_scan.elapsed() >= Duration::from_secs(120)
+        {
+            self.trigger_apps_folder_refresh();
+        }
+
+        // Reset transient state for a crisp fresh opening
+        self.query.clear();
+        self.ime_comp.clear();
+        self.query_selected_all = false;
+        self.menu = None;
+        self.drag = None;
+        self.hover_item_id = None;
+        self.hover_toolbar = None;
+        self.hover_web_btn = None;
+        self.pending_launch = None;
+        self.pending_web_url = None;
+        self.pending_open_folder = false;
+        self.pending_vault_action = None;
+        self.vault_state = VaultState::load();
+        self.rebuild_filter();
+        self.caret_visible = true;
+
+        // Cover full monitor top seamlessly (TopMenuBar stays warm underneath and smoothly blurs out!)
+        let cover_top = self
+            .dock
+            .as_ref()
+            .map(|d| d.is_top_bar_active())
+            .unwrap_or(false);
+        let (work_rect, dpi) = target_monitor_launch_rect(cover_top);
+        let w_px = (work_rect.right - work_rect.left).max(320) as u32;
+        let h_px = (work_rect.bottom - work_rect.top).max(240) as u32;
+
+        // Capture live screen WHILE TopMenuBar is still untouched on screen, so frame 0 (anim_t=0)
+        // is 100% pixel-identical to the live desktop -> ZERO pop or two-stage stutter!
+        if let Some(bgra) = capture_screen_rect(work_rect.left, work_rect.top, w_px, h_px) {
+            let _ = self.renderer.resize(w_px, h_px, dpi);
+            let _ = self.renderer.set_backdrop_from_bgra(w_px, h_px, &bgra);
+        } else {
+            let _ = self.renderer.resize(w_px, h_px, dpi);
+            self.renderer.clear_backdrop();
+        }
+
+        // Snap all icons to their exact target positions before opening
+        self.snap_visual_slots();
+
+        // Render crisp anim_t=0 frame into DirectComposition swapchain BEFORE ShowWindow so the
+        // very first visible DWM frame matches the live screen 1:1 with zero stale-frame flash!
+        self.state = VisibilityState::Opening;
+        self.anim_t = 0.0;
+        self.opened_at = Some(Instant::now());
+        self.render_frame();
+
+        unsafe {
+            let _ = SetWindowPos(
+                self.overlay_hwnd,
+                HWND_TOPMOST,
+                work_rect.left,
+                work_rect.top,
+                w_px as i32,
+                h_px as i32,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            let _ = ShowWindow(self.overlay_hwnd, SW_SHOW);
+        }
+        // Force foreground + keyboard focus ABOVE TopMenuBar even when opened via WinKeyHook or Dock!
+        force_activate_window(self.overlay_hwnd);
+
+        // Suppress TopBar Z-order & hide Dock cleanly BEHIND the already-visible Launchpad overlay!
+        if let Some(ref mut dock) = self.dock {
+            dock.on_launchpad_opened();
+        }
+
+        // Anchor frame clock AFTER window show so the opening curve starts cleanly from t=0 without jumping!
+        self.last_frame = Instant::now();
+        self.start_timers();
+    }
+
+    pub fn start_close(&mut self, from_deactivate: bool) {
+        if self.state == VisibilityState::Hidden || self.state == VisibilityState::Closing {
+            return;
+        }
+        if from_deactivate {
+            self.last_deactivate_hide = Some(Instant::now());
+        } else {
+            self.last_deactivate_hide = None;
+        }
+        self.menu = None;
+        self.drag = None;
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        self.state = VisibilityState::Closing;
+        self.last_frame = Instant::now();
+        self.start_timers();
+    }
+
+    fn finish_close(&mut self) {
+        self.state = VisibilityState::Hidden;
+        self.anim_t = 0.0;
+        self.stop_timers();
+        unsafe {
+            // Instantly reveals the ALREADY-VISIBLE, DWM-composited TopMenuBar underneath with 0ms lag!
+            let _ = ShowWindow(self.overlay_hwnd, SW_HIDE);
+        }
+        // Resume TopBar/Dock immediately BEFORE freeing GPU backdrop (and never evict hot pages with
+        // SetProcessWorkingSetSize during interactive toggles!)
+        if let Some(ref mut dock) = self.dock {
+            dock.on_launchpad_closed();
+        }
+        self.renderer.clear_backdrop();
+        self.renderer.trim_gpu();
+
+        if let Some((target, as_admin)) = self.pending_launch.take() {
+            shortcuts::launch_item(&target, as_admin);
+        }
+        if let Some(url) = self.pending_web_url.take() {
+            system_status::open_uri(&url);
+        }
+        if self.pending_open_folder {
+            self.pending_open_folder = false;
+            desktop_icons::open_desktop_folder();
+        }
+        if let Some(do_collect) = self.pending_vault_action.take() {
+            if do_collect {
+                self.handle_collect_apps();
+            } else {
+                self.handle_restore_apps();
+            }
+        }
+    }
+
+    pub fn trim_idle_memory(&mut self) {
+        self.renderer.clear_backdrop();
+        self.renderer.trim_gpu();
+        unsafe {
+            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
+    }
+
+    pub fn handle_toggle_spotlight(&mut self) {
+        if self.state != VisibilityState::Hidden {
+            self.finish_close();
+        }
+        if let Some(ref mut sp) = self.spotlight {
+            if sp.is_open() {
+                sp.close();
+                return;
+            }
+        }
+        if self.dirty_shortcuts || self.items.is_empty() {
+            self.dirty_shortcuts = false;
+            self.reload_shortcuts();
+        }
+        if self.apps_folder_cache.is_empty() {
+            self.trigger_apps_folder_refresh();
+        }
+
+        let is_light = self
+            .dock
+            .as_ref()
+            .map(|d| d.panel_light_theme())
+            .unwrap_or_else(system_status::is_system_light_theme);
+
+        // Lazy-create SpotlightBar strictly on first summon (0ms startup overhead!)
+        if self.spotlight.is_none() {
+            self.spotlight = SpotlightBar::create(&self.shared_gpu, self.ipc_hwnd, is_light).ok();
+        }
+        if let Some(ref mut sp) = self.spotlight {
+            sp.open_with_catalog(self.items.clone(), is_light);
+        }
+    }
+
+    fn handle_spotlight_commands(&mut self) {
+        let cmds = self
+            .spotlight
+            .as_ref()
+            .map(|sp| sp.take_commands())
+            .unwrap_or_default();
+        for cmd in cmds {
+            match cmd {
+                SpotlightCommandId::LockScreen => system_status::lock_pc(),
+                SpotlightCommandId::Sleep => system_status::sleep_pc(),
+                SpotlightCommandId::Restart => system_status::restart_pc(),
+                SpotlightCommandId::Shutdown => system_status::shutdown_pc(),
+                SpotlightCommandId::EmptyRecycleBin => {
+                    if let Some(ref mut dock) = self.dock {
+                        dock.empty_trash();
+                    }
+                }
+                SpotlightCommandId::ToggleKeepAwake => {
+                    if let Some(ref mut dock) = self.dock {
+                        dock.toggle_keep_awake();
+                    }
+                }
+                SpotlightCommandId::ToggleDoNotDisturb => {
+                    if let Some(ref mut dock) = self.dock {
+                        dock.toggle_do_not_disturb();
+                    }
+                }
+                SpotlightCommandId::CollectDesktopApps => self.handle_collect_apps(),
+                SpotlightCommandId::RestoreDesktopApps => self.handle_restore_apps(),
+                SpotlightCommandId::OpenSettings => {
+                    if let Some(ref mut dock) = self.dock {
+                        dock.open_settings_panel();
+                    }
+                }
+                SpotlightCommandId::OpenWindowsSettings => {
+                    system_status::open_uri("ms-settings:");
+                }
+            }
+        }
+    }
+
+    pub fn restore_dock_on_exit(&mut self) {
+        if let Some(ref mut dock) = self.dock {
+            dock.restore_on_exit();
+        }
+    }
+
+    fn start_timers(&mut self) {
+        self.ensure_anim_timer();
+        unsafe {
+            let _ = SetTimer(self.overlay_hwnd, CARET_TIMER_ID, 530, None);
+        }
+    }
+
+    fn ensure_anim_timer(&mut self) {
+        if !self.anim_timer_running && self.state != VisibilityState::Hidden {
+            self.last_frame = Instant::now();
+            self.anim_timer_running = true;
+            if self.high_res_token.is_none() {
+                self.high_res_token = Some(HighResTimerToken::acquire());
+            }
+            unsafe {
+                let _ = SetTimer(self.overlay_hwnd, ANIM_TIMER_ID, 6, None);
+            }
+        }
+    }
+
+    fn pause_anim_timer(&mut self) {
+        if self.anim_timer_running {
+            self.anim_timer_running = false;
+            unsafe {
+                let _ = KillTimer(self.overlay_hwnd, ANIM_TIMER_ID);
+            }
+        }
+        self.high_res_token = None;
+    }
+
+    fn stop_timers(&mut self) {
+        self.pause_anim_timer();
+        unsafe {
+            let _ = KillTimer(self.overlay_hwnd, CARET_TIMER_ID);
+        }
+    }
+
+    fn compute_layout(&self) -> GridLayout {
+        let w = self.renderer.width_dip();
+        let h = self.renderer.height_dip();
+
+        let (cols, rows) = if w >= 1800.0 {
+            (8, 5)
+        } else if w >= 1200.0 {
+            (7, 5)
+        } else {
+            (6, 4)
+        };
+        let per_page = cols * rows;
+
+        let search_w = (w * 0.24).clamp(280.0, 420.0);
+        let search_h = 40.0;
+        let search_top = (h * 0.045).clamp(26.0, 48.0);
+        let search_rect = rect(
+            (w - search_w) * 0.5,
+            search_top,
+            (w + search_w) * 0.5,
+            search_top + search_h,
+        );
+
+        // Minimalist corner buttons (top-right): Folder + Settings
+        let btn_size = 36.0;
+        let right_margin = 26.0;
+        let btn_y = search_top + (search_h - btn_size) * 0.5;
+        let btn_settings = rect(
+            w - right_margin - btn_size,
+            btn_y,
+            w - right_margin,
+            btn_y + btn_size,
+        );
+        let btn_folder = rect(
+            btn_settings.left - 10.0 - btn_size,
+            btn_y,
+            btn_settings.left - 10.0,
+            btn_y + btn_size,
+        );
+
+        let top_area = search_rect.bottom + (h * 0.038).clamp(22.0, 44.0);
+        let bottom_area = (h * 0.075).clamp(54.0, 78.0);
+        let avail_h = (h - top_area - bottom_area).max(200.0);
+
+        let side_margin = (w * 0.095).clamp(56.0, 180.0);
+        let avail_w = (w - side_margin * 2.0).max(320.0);
+
+        let cell_w = avail_w / cols as f32;
+        let cell_h = avail_h / rows as f32;
+        let icon_size = (cell_w.min(cell_h) * 0.50).clamp(54.0, 76.0);
+        let dots_y = h - bottom_area * 0.5;
+
+        GridLayout {
+            cols,
+            rows,
+            per_page,
+            cell_w,
+            cell_h,
+            icon_size,
+            grid_left: side_margin,
+            grid_top: top_area,
+            search_rect,
+            btn_folder,
+            btn_settings,
+            dots_y,
+        }
+    }
+
+    fn total_pages(&self, layout: &GridLayout) -> usize {
+        let count = self.filtered_indices.len();
+        if count == 0 {
+            1
+        } else {
+            count.div_ceil(layout.per_page)
+        }
+    }
+
+    fn clamp_page(&mut self) {
+        let layout = self.compute_layout();
+        let total = self.total_pages(&layout);
+        if self.current_page >= total {
+            self.current_page = total.saturating_sub(1);
+        }
+    }
+
+    fn slot_center(&self, layout: &GridLayout, list_pos: usize, page_slide: f32) -> (f32, f32) {
+        let page = list_pos / layout.per_page;
+        let idx_in_page = list_pos % layout.per_page;
+        let row = idx_in_page / layout.cols;
+        let col = idx_in_page % layout.cols;
+
+        let page_stride = self.renderer.width_dip();
+        let page_dx = (page as f32 - page_slide) * page_stride;
+
+        let cx = layout.grid_left + (col as f32 + 0.5) * layout.cell_w + page_dx;
+        let cy = layout.grid_top + (row as f32 + 0.5) * layout.cell_h;
+        (cx, cy)
+    }
+
+    fn snap_visual_slots(&mut self) {
+        let layout = self.compute_layout();
+        for (pos, &item_idx) in self.filtered_indices.iter().enumerate() {
+            let id = self.items[item_idx].id.clone();
+            let (tx, ty) = self.slot_center(&layout, pos, self.page_offset.pos);
+            let slot = self.visuals.entry(id).or_default();
+            slot.x.snap(tx);
+            slot.y.snap(ty);
+            slot.scale.snap(1.0);
+            slot.hover.snap(0.0);
+            slot.initialized = true;
+        }
+    }
+
+    fn tick_animation(&mut self) -> bool {
+        let now = Instant::now();
+        let dt = now
+            .duration_since(self.last_frame)
+            .as_secs_f32()
+            .clamp(0.001, 0.05);
+        self.last_frame = now;
+
+        let mut animating = false;
+
+        match self.state {
+            VisibilityState::Hidden => return false,
+            VisibilityState::Opening => {
+                self.anim_t = (self.anim_t + dt / 0.26).min(1.0);
+                if self.anim_t >= 1.0 {
+                    self.state = VisibilityState::Open;
+                } else {
+                    animating = true;
+                }
+            }
+            VisibilityState::Closing => {
+                self.anim_t = (self.anim_t - dt / 0.17).max(0.0);
+                if self.anim_t <= 0.0 {
+                    self.finish_close();
+                    return false;
+                }
+                animating = true;
+            }
+            VisibilityState::Open => {}
+        }
+
+        // True 2nd-order macOS spring pagination glide
+        let target_page = self.current_page as f32;
+        if self
+            .page_offset
+            .step(target_page, dt, 260.0, 28.5, 0.0008, 0.008)
+        {
+            animating = true;
+        }
+
+        // Drag edge auto-paging
+        let layout = self.compute_layout();
+        let total_pages = self.total_pages(&layout);
+        let screen_w = self.renderer.width_dip();
+        let mut flipped_drag: Option<(String, f32, f32)> = None;
+        if let Some(ref mut drag) = self.drag {
+            if drag.active {
+                let edge_dir = if drag.cur_x < 64.0 {
+                    -1
+                } else if drag.cur_x > screen_w - 64.0 {
+                    1
+                } else {
+                    0
+                };
+                if edge_dir != 0 {
+                    match drag.edge_since {
+                        Some((d, since)) if d == edge_dir => {
+                            if since.elapsed() >= Duration::from_millis(440) {
+                                let new_page = if edge_dir < 0 {
+                                    self.current_page.saturating_sub(1)
+                                } else {
+                                    (self.current_page + 1).min(total_pages.saturating_sub(1))
+                                };
+                                if new_page != self.current_page {
+                                    self.current_page = new_page;
+                                    drag.edge_since = Some((edge_dir, Instant::now()));
+                                    flipped_drag =
+                                        Some((drag.item_id.clone(), drag.cur_x, drag.cur_y));
+                                    animating = true;
+                                }
+                            } else {
+                                animating = true;
+                            }
+                        }
+                        _ => {
+                            drag.edge_since = Some((edge_dir, Instant::now()));
+                            animating = true;
+                        }
+                    }
+                } else {
+                    drag.edge_since = None;
+                }
+            }
+        }
+        if let Some((id, dx, dy)) = flipped_drag {
+            self.reorder_dragged_item(&id, dx, dy);
+        }
+
+        // True 2nd-order per-icon spring physics (silky drag-and-drop reflow + hover lift)
+        let dragged_id = self
+            .drag
+            .as_ref()
+            .filter(|d| d.active)
+            .map(|d| d.item_id.clone());
+
+        for (pos, &item_idx) in self.filtered_indices.iter().enumerate() {
+            let id = self.items[item_idx].id.clone();
+            let (tx, ty) = self.slot_center(&layout, pos, self.page_offset.pos);
+            let is_dragged = dragged_id.as_deref() == Some(id.as_str());
+            let is_hovered = !is_dragged
+                && (self.hover_item_id.as_deref() == Some(id.as_str())
+                    || self.selected_idx == Some(pos));
+
+            let slot = self.visuals.entry(id).or_default();
+            if !slot.initialized {
+                slot.x.snap(tx);
+                slot.y.snap(ty);
+                slot.scale.snap(1.0);
+                slot.hover.snap(0.0);
+                slot.initialized = true;
+            } else if !is_dragged {
+                if slot.x.step(tx, dt, 320.0, 31.0, 0.2, 1.0) {
+                    animating = true;
+                }
+                if slot.y.step(ty, dt, 320.0, 31.0, 0.2, 1.0) {
+                    animating = true;
+                }
+            }
+
+            let target_hover = if is_hovered { 1.0 } else { 0.0 };
+            if slot.hover.step(target_hover, dt, 440.0, 34.0, 0.003, 0.01) {
+                animating = true;
+            }
+
+            let target_scale = if is_dragged {
+                1.14
+            } else if is_hovered {
+                1.07
+            } else {
+                1.0
+            };
+            if slot.scale.step(target_scale, dt, 440.0, 34.0, 0.0015, 0.01) {
+                animating = true;
+            }
+        }
+
+        animating
+    }
+
+    /// Marks frame dirty; renders immediately only when idle and unthrottled, otherwise lets the
+    /// active 6ms `ANIM_TIMER_ID` render so high-polling-rate mice never starve `WM_TIMER`!
+    fn request_render(&mut self) {
+        if self.state == VisibilityState::Hidden {
+            return;
+        }
+        self.needs_render = true;
+        if !self.anim_timer_running && self.last_render.elapsed() >= Duration::from_millis(5) {
+            self.render_frame();
+        } else {
+            self.ensure_anim_timer();
+        }
+    }
+
+    fn render_frame(&mut self) {
+        if self.state == VisibilityState::Hidden {
+            return;
+        }
+        self.needs_render = false;
+        self.last_render = Instant::now();
+        let layout = self.compute_layout();
+        let w = self.renderer.width_dip();
+        let h = self.renderer.height_dip();
+
+        let eased = match self.state {
+            VisibilityState::Closing => anim::ease_in_out_cubic(self.anim_t),
+            _ => anim::ease_out_quint(self.anim_t),
+        };
+
+        self.renderer.begin_frame();
+        self.renderer.draw_backdrop(eased);
+
+        // Apply subtle macOS Launchpad zoom-in scale to the icon grid during open/close
+        let grid_scale = 1.0 + (1.0 - eased) * 0.06;
+        let cx_screen = w * 0.5;
+        let cy_screen = h * 0.52;
+        let grid_transform = mat_scale_around(grid_scale, grid_scale, cx_screen, cy_screen);
+        self.renderer.set_transform(&grid_transform);
+
+        let dragged_id = self
+            .drag
+            .as_ref()
+            .filter(|d| d.active)
+            .map(|d| d.item_id.clone());
+
+        if self.filtered_indices.is_empty() {
+            if self.is_searching() {
+                self.draw_web_search_card(w, h, eased);
+            } else {
+                self.renderer.draw_text_in_rect(
+                    "桌面暂无应用快捷方式",
+                    &self.renderer.fmt_empty,
+                    rect(0.0, h * 0.42, w, h * 0.52),
+                    rgba(1.0, 1.0, 1.0, 0.72 * eased),
+                );
+            }
+        } else {
+            // Draw non-dragged tiles first
+            let mut dragged_render: Option<usize> = None;
+            for (pos, &item_idx) in self.filtered_indices.iter().enumerate() {
+                let item = &self.items[item_idx];
+                if dragged_id.as_deref() == Some(item.id.as_str()) {
+                    dragged_render = Some(item_idx);
+                    continue;
+                }
+                let (sx, sy, sscale, shover) = if let Some(slot) = self.visuals.get(&item.id) {
+                    (slot.x.pos, slot.y.pos, slot.scale.pos, slot.hover.pos.clamp(0.0, 1.0))
+                } else {
+                    let (tx, ty) = self.slot_center(&layout, pos, self.page_offset.pos);
+                    (tx, ty, 1.0, 0.0)
+                };
+                // Skip off-screen icons from distant pages
+                if sx + layout.cell_w < -40.0 || sx - layout.cell_w > w + 40.0 {
+                    continue;
+                }
+                let is_selected = self.selected_idx == Some(pos);
+                self.draw_app_tile(item, sx, sy, sscale, shover, is_selected, false, eased, &layout);
+            }
+
+            // Draw dragged tile last on top of all other tiles
+            if let (Some(item_idx), Some(ref drag)) = (dragged_render, &self.drag) {
+                let item = &self.items[item_idx];
+                let scale = self
+                    .visuals
+                    .get(&item.id)
+                    .map(|s| s.scale.pos)
+                    .unwrap_or(1.14);
+                self.draw_app_tile(
+                    item,
+                    drag.cur_x - drag.grab_dx,
+                    drag.cur_y - drag.grab_dy,
+                    scale,
+                    1.0,
+                    false,
+                    true,
+                    eased,
+                    &layout,
+                );
+            }
+        }
+
+        // Restore identity transform for HUD elements (search bar, corner controls, page dots, menus)
+        self.renderer.set_transform(&mat_identity());
+
+        let hud_slide_y = (1.0 - eased) * -12.0;
+        self.draw_search_bar(&layout, hud_slide_y, eased);
+        self.draw_corner_buttons(&layout, hud_slide_y, eased);
+        self.draw_page_dots(&layout, eased);
+        self.draw_context_menu(eased);
+
+        // Auto-recover from GPU device reset / D2DERR_RECREATE_TARGET (e.g. sleep/wake, 3D game exit, GPU switch)
+        if self.renderer.end_frame() {
+            for (id, px) in &self.icon_cache {
+                let _ = self.renderer.ensure_icon(id, px);
+            }
+            self.needs_render = true;
+            self.ensure_anim_timer();
+        }
+    }
+
+    fn web_search_card_rects(&self, w: f32, h: f32) -> (D2D_RECT_F, D2D_RECT_F, [D2D_RECT_F; 3]) {
+        let card_w = (w * 0.36).clamp(360.0, 480.0);
+        let card_h = 152.0;
+        let left = (w - card_w) * 0.5;
+        let top = (h * 0.35).clamp(130.0, (h - card_h - 80.0).max(130.0));
+        let card = rect(left, top, left + card_w, top + card_h);
+        let btn = rect(left + 20.0, top + 46.0, left + card_w - 20.0, top + 92.0);
+        let pill_w = 78.0;
+        let pill_h = 28.0;
+        let gap = 10.0;
+        let total_pills_w = pill_w * 3.0 + gap * 2.0;
+        let px0 = left + (card_w - total_pills_w) * 0.5;
+        let py0 = top + 108.0;
+        let pills = [
+            rect(px0, py0, px0 + pill_w, py0 + pill_h),
+            rect(px0 + pill_w + gap, py0, px0 + pill_w * 2.0 + gap, py0 + pill_h),
+            rect(
+                px0 + (pill_w + gap) * 2.0,
+                py0,
+                px0 + total_pills_w,
+                py0 + pill_h,
+            ),
+        ];
+        (card, btn, pills)
+    }
+
+    fn draw_web_search_card(&self, w: f32, h: f32, alpha: f32) {
+        let query = self.effective_query();
+        let query_trimmed = query.trim();
+        let (card, btn, pills) = self.web_search_card_rects(w, h);
+
+        // Frosted floating action card
+        self.renderer
+            .fill_rounded_rect(card, 18.0, rgba(1.0, 1.0, 1.0, 0.10 * alpha));
+        self.renderer
+            .stroke_rounded_rect(card, 18.0, 1.0, rgba(1.0, 1.0, 1.0, 0.20 * alpha));
+
+        self.renderer.draw_text_in_rect(
+            "未找到匹配的本地应用",
+            &self.renderer.fmt_hint,
+            rect(card.left + 16.0, card.top + 14.0, card.right - 16.0, card.top + 36.0),
+            rgba(1.0, 1.0, 1.0, 0.64 * alpha),
+        );
+
+        // Primary web search / direct URL button
+        let btn_hov = self.hover_web_btn == Some(0);
+        self.renderer.fill_rounded_rect(
+            btn,
+            12.0,
+            rgba(0.36, 0.64, 1.0, (if btn_hov { 0.42 } else { 0.28 }) * alpha),
+        );
+        self.renderer.stroke_rounded_rect(
+            btn,
+            12.0,
+            1.0,
+            rgba(0.72, 0.88, 1.0, (if btn_hov { 0.72 } else { 0.46 }) * alpha),
+        );
+
+        // Minimalist globe icon on left of primary button
+        let gcx = btn.left + 22.0;
+        let gcy = (btn.top + btn.bottom) * 0.5;
+        let gcol = rgba(1.0, 1.0, 1.0, 0.92 * alpha);
+        self.renderer.stroke_circle(gcx, gcy, 7.5, 1.35, gcol);
+        self.renderer
+            .draw_line(gcx - 7.0, gcy, gcx + 7.0, gcy, 1.1, gcol);
+        self.renderer
+            .draw_line(gcx, gcy - 7.0, gcx, gcy + 7.0, 1.1, gcol);
+
+        let is_direct_url = detect_direct_url(query_trimmed).is_some();
+        let eng_label = engine_display_name(&self.config.web_search_engine);
+        let snippet: String = if query_trimmed.chars().count() > 22 {
+            format!("{}…", query_trimmed.chars().take(21).collect::<String>())
+        } else {
+            query_trimmed.to_string()
+        };
+        let label = if is_direct_url {
+            format!("直接打开网址「{}」", snippet)
+        } else {
+            format!("使用 {} 搜索「{}」", eng_label, snippet)
+        };
+        self.renderer.draw_text_in_rect(
+            &label,
+            &self.renderer.fmt_menu,
+            rect(btn.left + 38.0, btn.top, btn.right - 74.0, btn.bottom),
+            rgba(1.0, 1.0, 1.0, 0.98 * alpha),
+        );
+
+        // Right-aligned Enter keycap badge
+        let badge = rect(btn.right - 66.0, btn.top + 10.0, btn.right - 10.0, btn.bottom - 10.0);
+        self.renderer
+            .fill_rounded_rect(badge, 6.0, rgba(1.0, 1.0, 1.0, 0.16 * alpha));
+        self.renderer.draw_text_in_rect(
+            "Enter ↵",
+            &self.renderer.fmt_hint,
+            badge,
+            rgba(1.0, 1.0, 1.0, 0.88 * alpha),
+        );
+
+        // Engine switcher pills: Bing / Baidu / Google
+        const ENGINES: [(&str, &str); 3] = [
+            ("bing", "必应"),
+            ("baidu", "百度"),
+            ("google", "Google"),
+        ];
+        for (i, ((id, name), &pr)) in ENGINES.iter().zip(pills.iter()).enumerate() {
+            let active = self.config.web_search_engine.eq_ignore_ascii_case(id);
+            let hov = self.hover_web_btn == Some((i + 1) as u8);
+            let bg = if active {
+                rgba(0.42, 0.72, 1.0, (if hov { 0.40 } else { 0.30 }) * alpha)
+            } else {
+                rgba(1.0, 1.0, 1.0, (if hov { 0.18 } else { 0.08 }) * alpha)
+            };
+            let rim = if active {
+                rgba(0.75, 0.90, 1.0, 0.56 * alpha)
+            } else {
+                rgba(1.0, 1.0, 1.0, 0.16 * alpha)
+            };
+            self.renderer.fill_rounded_rect(pr, 9.0, bg);
+            self.renderer.stroke_rounded_rect(pr, 9.0, 1.0, rim);
+            self.renderer.draw_text_in_rect(
+                name,
+                &self.renderer.fmt_hint,
+                pr,
+                rgba(1.0, 1.0, 1.0, (if active { 0.98 } else { 0.78 }) * alpha),
+            );
+        }
+    }
+
+    fn trigger_web_search(&mut self) {
+        let q = self.effective_query();
+        let trimmed = q.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let url = build_web_search_url(trimmed, &self.config.web_search_engine);
+        self.pending_web_url = Some(url);
+        self.start_close(false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_app_tile(
+        &self,
+        item: &AppShortcut,
+        cx: f32,
+        cy: f32,
+        scale: f32,
+        hover: f32,
+        selected: bool,
+        dragging: bool,
+        alpha: f32,
+        layout: &GridLayout,
+    ) {
+        let tile_w = (layout.cell_w * 0.84).min(132.0);
+        let tile_h = (layout.cell_h * 0.86).min(132.0);
+        let tile_r = rect(
+            cx - tile_w * 0.5,
+            cy - tile_h * 0.5,
+            cx + tile_w * 0.5,
+            cy + tile_h * 0.5,
+        );
+
+        // Subtle glass halo on hover / keyboard selection / drag
+        let halo = hover.max(if selected { 0.85 } else { 0.0 });
+        if halo > 0.01 {
+            let bg_a = if dragging { 0.20 } else { 0.12 * halo } * alpha;
+            let rim_a = if selected { 0.38 } else { 0.20 * halo } * alpha;
+            self.renderer
+                .fill_rounded_rect(tile_r, 16.0, rgba(1.0, 1.0, 1.0, bg_a));
+            self.renderer
+                .stroke_rounded_rect(tile_r, 16.0, 1.0, rgba(1.0, 1.0, 1.0, rim_a));
+        }
+
+        // Icon position (slightly above vertical center to leave room for 2-line label)
+        let icon_s = layout.icon_size * scale;
+        let icon_cy = cy - 14.0;
+        let icon_r = rect(
+            cx - icon_s * 0.5,
+            icon_cy - icon_s * 0.5,
+            cx + icon_s * 0.5,
+            icon_cy + icon_s * 0.5,
+        );
+
+        if let Some(bmp) = self.renderer.get_icon(&item.id) {
+            self.renderer.draw_bitmap(bmp, icon_r, alpha);
+        }
+
+        // Subtle frosted corner pill on search-only hits (system/store or hidden desktop apps)
+        if !item.in_main_grid {
+            let tag = if item.is_apps_folder() { "系统" } else { "隐藏" };
+            let pill_w = 32.0;
+            let pill_h = 16.0;
+            let pr = rect(
+                (icon_r.right - pill_w * 0.65).min(tile_r.right - pill_w - 4.0),
+                (icon_r.top - 4.0).max(tile_r.top + 4.0),
+                (icon_r.right - pill_w * 0.65).min(tile_r.right - pill_w - 4.0) + pill_w,
+                (icon_r.top - 4.0).max(tile_r.top + 4.0) + pill_h,
+            );
+            self.renderer
+                .fill_rounded_rect(pr, 8.0, rgba(0.16, 0.34, 0.58, 0.82 * alpha));
+            self.renderer
+                .stroke_rounded_rect(pr, 8.0, 0.8, rgba(0.75, 0.90, 1.0, 0.42 * alpha));
+            self.renderer.draw_text_in_rect(
+                tag,
+                &self.renderer.fmt_hint,
+                pr,
+                rgba(0.92, 0.97, 1.0, 0.95 * alpha),
+            );
+        }
+
+        // Crisp 2-line centered label with drop shadow for readability over any wallpaper
+        let label_w = tile_w - 8.0;
+        let label_top = icon_cy + layout.icon_size * 0.5 + 8.0;
+        let label_h = 34.0;
+        if let Some(text_layout) =
+            self.renderer
+                .create_layout(&item.name, &self.renderer.fmt_label, label_w, label_h)
+        {
+            let lx = cx - label_w * 0.5;
+            self.renderer
+                .draw_layout(&text_layout, lx, label_top + 1.0, rgba(0.0, 0.0, 0.0, 0.58 * alpha));
+            self.renderer
+                .draw_layout(&text_layout, lx, label_top, rgba(1.0, 1.0, 1.0, 0.96 * alpha));
+        }
+    }
+
+    fn draw_search_bar(&self, layout: &GridLayout, slide_y: f32, alpha: f32) {
+        let r = rect(
+            layout.search_rect.left,
+            layout.search_rect.top + slide_y,
+            layout.search_rect.right,
+            layout.search_rect.bottom + slide_y,
+        );
+        let radius = (r.bottom - r.top) * 0.5;
+
+        // Frosted glass pill
+        self.renderer
+            .fill_rounded_rect(r, radius, rgba(1.0, 1.0, 1.0, 0.14 * alpha));
+        let border_a = if self.is_searching() { 0.42 } else { 0.24 };
+        self.renderer
+            .stroke_rounded_rect(r, radius, 1.0, rgba(1.0, 1.0, 1.0, border_a * alpha));
+
+        // Magnifying glass vector icon
+        let mag_cx = r.left + 21.0;
+        let mag_cy = (r.top + r.bottom) * 0.5 - 1.0;
+        let icon_col = rgba(1.0, 1.0, 1.0, 0.72 * alpha);
+        self.renderer.stroke_circle(mag_cx, mag_cy, 5.5, 1.5, icon_col);
+        self.renderer
+            .draw_line(mag_cx + 4.0, mag_cy + 4.0, mag_cx + 8.0, mag_cy + 8.0, 1.6, icon_col);
+
+        let text_left = r.left + 38.0;
+        let text_right = if self.is_searching() {
+            r.right - 34.0
+        } else {
+            r.right - 16.0
+        };
+        let text_rect = rect(text_left, r.top, text_right, r.bottom);
+
+        let display_text = self.effective_query();
+        if display_text.is_empty() {
+            self.renderer.draw_text_in_rect(
+                "搜索全部应用（支持拼音首字母）...",
+                &self.renderer.fmt_search,
+                text_rect,
+                rgba(1.0, 1.0, 1.0, 0.54 * alpha),
+            );
+        } else {
+            if let Some(tl) = self.renderer.create_layout(
+                &display_text,
+                &self.renderer.fmt_search,
+                text_right - text_left,
+                r.bottom - r.top,
+            ) {
+                self.renderer
+                    .draw_layout(&tl, text_left, r.top, rgba(1.0, 1.0, 1.0, 0.96 * alpha));
+
+                // Measure text width for caret & IME underline
+                unsafe {
+                    let mut metrics =
+                        windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+                    if tl.GetMetrics(&mut metrics).is_ok() {
+                        let caret_x = (text_left + metrics.widthIncludingTrailingWhitespace + 1.5)
+                            .min(text_right - 2.0);
+                        if self.query_selected_all && !self.query.is_empty() {
+                            self.renderer.fill_rounded_rect(
+                                rect(text_left - 2.0, r.top + 8.0, caret_x + 2.0, r.bottom - 8.0),
+                                4.0,
+                                rgba(0.35, 0.62, 1.0, 0.36 * alpha),
+                            );
+                        }
+                        if !self.ime_comp.is_empty() {
+                            // Subtle underline during active Chinese IME composition
+                            let mut base_w = 0.0f32;
+                            if !self.query.is_empty() {
+                                if let Some(ql) = self.renderer.create_layout(
+                                    &self.query,
+                                    &self.renderer.fmt_search,
+                                    text_right - text_left,
+                                    r.bottom - r.top,
+                                ) {
+                                    let mut qm =
+                                        windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+                                    if ql.GetMetrics(&mut qm).is_ok() {
+                                        base_w = qm.widthIncludingTrailingWhitespace;
+                                    }
+                                }
+                            }
+                            let u_y = r.bottom - 9.0;
+                            self.renderer.draw_line(
+                                text_left + base_w,
+                                u_y,
+                                caret_x,
+                                u_y,
+                                1.4,
+                                rgba(0.65, 0.85, 1.0, 0.9 * alpha),
+                            );
+                        }
+                        if self.caret_visible {
+                            self.renderer.draw_line(
+                                caret_x,
+                                r.top + 10.0,
+                                caret_x,
+                                r.bottom - 10.0,
+                                1.5,
+                                rgba(1.0, 1.0, 1.0, 0.9 * alpha),
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Clear 'x' button inside search pill
+            let cx = r.right - 19.0;
+            let cy = (r.top + r.bottom) * 0.5;
+            if self.hover_toolbar == Some(3) {
+                self.renderer
+                    .fill_circle(cx, cy, 10.0, rgba(1.0, 1.0, 1.0, 0.22 * alpha));
+            }
+            let xcol = rgba(1.0, 1.0, 1.0, 0.78 * alpha);
+            self.renderer.draw_line(cx - 4.0, cy - 4.0, cx + 4.0, cy + 4.0, 1.5, xcol);
+            self.renderer.draw_line(cx + 4.0, cy - 4.0, cx - 4.0, cy + 4.0, 1.5, xcol);
+        }
+    }
+
+    fn draw_corner_buttons(&self, layout: &GridLayout, slide_y: f32, alpha: f32) {
+        // 1. Minimalist "打开桌面文件夹" button
+        let bf = rect(
+            layout.btn_folder.left,
+            layout.btn_folder.top + slide_y,
+            layout.btn_folder.right,
+            layout.btn_folder.bottom + slide_y,
+        );
+        let hf = self.hover_toolbar == Some(1);
+        self.renderer.fill_rounded_rect(
+            bf,
+            18.0,
+            rgba(1.0, 1.0, 1.0, (if hf { 0.22 } else { 0.10 }) * alpha),
+        );
+        self.renderer.stroke_rounded_rect(
+            bf,
+            18.0,
+            1.0,
+            rgba(1.0, 1.0, 1.0, (if hf { 0.38 } else { 0.18 }) * alpha),
+        );
+        // Clean folder glyph
+        let fcx = (bf.left + bf.right) * 0.5;
+        let fcy = (bf.top + bf.bottom) * 0.5;
+        let fcol = rgba(1.0, 1.0, 1.0, (if hf { 0.96 } else { 0.76 }) * alpha);
+        self.renderer.stroke_rounded_rect(
+            rect(fcx - 7.5, fcy - 4.5, fcx + 7.5, fcy + 6.0),
+            2.2,
+            1.4,
+            fcol,
+        );
+        self.renderer
+            .draw_line(fcx - 7.0, fcy - 6.5, fcx - 1.5, fcy - 6.5, 1.5, fcol);
+
+        // 2. Minimalist settings / more button (three horizontal dots)
+        let bs = rect(
+            layout.btn_settings.left,
+            layout.btn_settings.top + slide_y,
+            layout.btn_settings.right,
+            layout.btn_settings.bottom + slide_y,
+        );
+        let hs = self.hover_toolbar == Some(2) || self.menu.is_some();
+        self.renderer.fill_rounded_rect(
+            bs,
+            18.0,
+            rgba(1.0, 1.0, 1.0, (if hs { 0.22 } else { 0.10 }) * alpha),
+        );
+        self.renderer.stroke_rounded_rect(
+            bs,
+            18.0,
+            1.0,
+            rgba(1.0, 1.0, 1.0, (if hs { 0.38 } else { 0.18 }) * alpha),
+        );
+        let scx = (bs.left + bs.right) * 0.5;
+        let scy = (bs.top + bs.bottom) * 0.5;
+        let scol = rgba(1.0, 1.0, 1.0, (if hs { 0.96 } else { 0.76 }) * alpha);
+        for dx in [-5.5f32, 0.0, 5.5] {
+            self.renderer.fill_circle(scx + dx, scy, 1.6, scol);
+        }
+
+        // Subtle floating tooltip under hovered corner button
+        if self.menu.is_none() {
+            if hf {
+                self.draw_tooltip(fcx, bf.bottom + 8.0, "打开桌面文件夹", alpha);
+            } else if hs && self.hover_toolbar == Some(2) {
+                self.draw_tooltip(scx - 8.0, bs.bottom + 8.0, "设置", alpha);
+            }
+        }
+    }
+
+    fn draw_tooltip(&self, cx: f32, top: f32, text: &str, alpha: f32) {
+        let w = (text.chars().count() as f32 * 13.0 + 18.0).clamp(52.0, 150.0);
+        let max_r = self.renderer.width_dip() - 12.0;
+        let left = (cx - w * 0.5).clamp(12.0, max_r - w);
+        let r = rect(left, top, left + w, top + 26.0);
+        self.renderer
+            .fill_rounded_rect(r, 8.0, rgba(0.08, 0.10, 0.15, 0.84 * alpha));
+        self.renderer
+            .stroke_rounded_rect(r, 8.0, 1.0, rgba(1.0, 1.0, 1.0, 0.18 * alpha));
+        self.renderer
+            .draw_text_in_rect(text, &self.renderer.fmt_hint, r, rgba(1.0, 1.0, 1.0, 0.92 * alpha));
+    }
+
+    fn draw_page_dots(&self, layout: &GridLayout, alpha: f32) {
+        let total = self.total_pages(layout);
+        if total <= 1 {
+            return;
+        }
+        let spacing = 18.0;
+        let total_w = (total as f32 - 1.0) * spacing;
+        let start_x = self.renderer.width_dip() * 0.5 - total_w * 0.5;
+        let y = layout.dots_y;
+
+        for p in 0..total {
+            let x = start_x + p as f32 * spacing;
+            let active = p == self.current_page;
+            let r = if active { 4.2 } else { 3.2 };
+            let a = if active { 0.95 } else { 0.34 };
+            self.renderer
+                .fill_circle(x, y, r, rgba(1.0, 1.0, 1.0, a * alpha));
+        }
+    }
+
+    fn draw_context_menu(&self, alpha: f32) {
+        let Some(ref menu) = self.menu else {
+            return;
+        };
+        let row_h = 34.0;
+        let pad_y = 6.0;
+        let mut total_h = pad_y * 2.0;
+        for e in &menu.entries {
+            if e.separator_before {
+                total_h += 9.0;
+            }
+            total_h += row_h;
+        }
+
+        let box_r = rect(menu.x, menu.y, menu.x + menu.width, menu.y + total_h);
+        // Subtle shadow
+        self.renderer.fill_rounded_rect(
+            rect(box_r.left + 2.0, box_r.top + 6.0, box_r.right + 2.0, box_r.bottom + 8.0),
+            12.0,
+            rgba(0.0, 0.0, 0.0, 0.36 * alpha),
+        );
+        // Frosted dark menu panel
+        self.renderer
+            .fill_rounded_rect(box_r, 12.0, rgba(0.11, 0.13, 0.19, 0.94 * alpha));
+        self.renderer
+            .stroke_rounded_rect(box_r, 12.0, 1.0, rgba(1.0, 1.0, 1.0, 0.18 * alpha));
+
+        let mut y = menu.y + pad_y;
+        for (idx, entry) in menu.entries.iter().enumerate() {
+            if entry.separator_before {
+                let sep_y = y + 4.5;
+                self.renderer.draw_line(
+                    menu.x + 12.0,
+                    sep_y,
+                    menu.x + menu.width - 12.0,
+                    sep_y,
+                    1.0,
+                    rgba(1.0, 1.0, 1.0, 0.12 * alpha),
+                );
+                y += 9.0;
+            }
+            let item_r = rect(menu.x + 5.0, y, menu.x + menu.width - 5.0, y + row_h);
+            if menu.hovered == Some(idx) {
+                self.renderer
+                    .fill_rounded_rect(item_r, 7.0, rgba(1.0, 1.0, 1.0, 0.14 * alpha));
+            }
+            let prefix = if entry.checked { "✓  " } else { "    " };
+            let text = format!("{}{}", prefix, entry.label);
+            let is_quit = matches!(entry.action, MenuAction::QuitApp);
+            let col = if is_quit {
+                rgba(1.0, 0.54, 0.54, 0.95 * alpha)
+            } else {
+                rgba(1.0, 1.0, 1.0, 0.94 * alpha)
+            };
+            self.renderer.draw_text_in_rect(
+                &text,
+                &self.renderer.fmt_menu,
+                rect(item_r.left + 8.0, item_r.top, item_r.right - 8.0, item_r.bottom),
+                col,
+            );
+            y += row_h;
+        }
+    }
+
+    fn hit_test_menu(&self, x: f32, y: f32) -> Option<usize> {
+        let menu = self.menu.as_ref()?;
+        let row_h = 34.0;
+        let pad_y = 6.0;
+        let mut cy = menu.y + pad_y;
+        for (idx, entry) in menu.entries.iter().enumerate() {
+            if entry.separator_before {
+                cy += 9.0;
+            }
+            let item_r = rect(menu.x + 5.0, cy, menu.x + menu.width - 5.0, cy + row_h);
+            if point_in_rect(x, y, item_r) {
+                return Some(idx);
+            }
+            cy += row_h;
+        }
+        None
+    }
+
+    fn hit_test_item(&self, x: f32, y: f32) -> Option<(usize, usize)> {
+        let layout = self.compute_layout();
+        let tile_w = (layout.cell_w * 0.84).min(132.0);
+        let tile_h = (layout.cell_h * 0.86).min(132.0);
+
+        for (pos, &item_idx) in self.filtered_indices.iter().enumerate() {
+            let id = &self.items[item_idx].id;
+            let (cx, cy) = if let Some(slot) = self.visuals.get(id) {
+                (slot.x.pos, slot.y.pos)
+            } else {
+                self.slot_center(&layout, pos, self.page_offset.pos)
+            };
+            let r = rect(
+                cx - tile_w * 0.5,
+                cy - tile_h * 0.5,
+                cx + tile_w * 0.5,
+                cy + tile_h * 0.5,
+            );
+            if point_in_rect(x, y, r) {
+                return Some((pos, item_idx));
+            }
+        }
+        None
+    }
+
+    fn hit_test_page_dot(&self, x: f32, y: f32, layout: &GridLayout) -> Option<usize> {
+        let total = self.total_pages(layout);
+        if total <= 1 {
+            return None;
+        }
+        if (y - layout.dots_y).abs() > 14.0 {
+            return None;
+        }
+        let spacing = 18.0;
+        let total_w = (total as f32 - 1.0) * spacing;
+        let start_x = self.renderer.width_dip() * 0.5 - total_w * 0.5;
+        for p in 0..total {
+            let px = start_x + p as f32 * spacing;
+            if (x - px).abs() <= 9.0 {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    fn open_settings_menu(&mut self, anchor_x: f32, anchor_y: f32) {
+        self.vault_state = VaultState::load();
+        let collected = self.vault_state.collected;
+        let auto_collect = self.vault_state.auto_collect_new;
+        let pure_wallpaper = !desktop_icons::are_desktop_icons_visible();
+        let auto_on = autostart::is_autostart_enabled();
+        let (dock_on, top_bar_on, dock_auto_hide, dock_on_desk, win_key_lp, hide_native_tb) = self
+            .dock
+            .as_ref()
+            .map(|d| {
+                (
+                    d.config.enabled,
+                    d.config.top_bar_enabled,
+                    d.config.auto_hide,
+                    d.config.dock_always_on_desktop,
+                    d.config.win_key_launchpad,
+                    d.config.hide_native_taskbar,
+                )
+            })
+            .unwrap_or((false, true, true, true, true, false));
+
+        let mut entries = vec![
+            MenuEntry {
+                label: if collected {
+                    "还原桌面应用图标（按原位置）".to_string()
+                } else {
+                    "收纳桌面应用到启动台".to_string()
+                },
+                checked: collected,
+                separator_before: false,
+                action: MenuAction::CollectOrRestoreApps,
+            },
+            MenuEntry {
+                label: "自动收纳新装软件快捷方式".to_string(),
+                checked: auto_collect,
+                separator_before: false,
+                action: MenuAction::ToggleAutoCollect,
+            },
+            MenuEntry {
+                label: "临时隐藏全部桌面图标（纯壁纸）".to_string(),
+                checked: pure_wallpaper,
+                separator_before: true,
+                action: MenuAction::TogglePureWallpaper,
+            },
+        ];
+
+        if self.dock.is_some() {
+            entries.push(MenuEntry {
+                label: "启用液态玻璃 Dock 栏".to_string(),
+                checked: dock_on,
+                separator_before: true,
+                action: MenuAction::ToggleDockEnabled,
+            });
+            entries.push(MenuEntry {
+                label: "启用顶部 macOS 状态横条".to_string(),
+                checked: top_bar_on,
+                separator_before: false,
+                action: MenuAction::ToggleTopBarEnabled,
+            });
+            entries.push(MenuEntry {
+                label: "自动隐藏 Dock（触底呼出）".to_string(),
+                checked: dock_auto_hide,
+                separator_before: false,
+                action: MenuAction::ToggleDockAutoHide,
+            });
+            entries.push(MenuEntry {
+                label: "回到桌面时常驻 Dock".to_string(),
+                checked: dock_on_desk,
+                separator_before: false,
+                action: MenuAction::ToggleDockOnDesktop,
+            });
+            entries.push(MenuEntry {
+                label: "Win 键呼出启动台（屏蔽开始菜单）".to_string(),
+                checked: win_key_lp,
+                separator_before: false,
+                action: MenuAction::ToggleWinKeyLaunchpad,
+            });
+            entries.push(MenuEntry {
+                label: "屏蔽 Windows 自带任务栏".to_string(),
+                checked: hide_native_tb,
+                separator_before: false,
+                action: MenuAction::ToggleHideNativeTaskbar,
+            });
+        }
+
+        entries.extend([
+            MenuEntry {
+                label: "按同类相关性重新排序".to_string(),
+                checked: !self.config.custom_order_enabled,
+                separator_before: true,
+                action: MenuAction::SortByAffinity,
+            },
+        ]);
+        if !self.config.hidden_items.is_empty() {
+            entries.push(MenuEntry {
+                label: format!("恢复已隐藏图标（{}）", self.config.hidden_items.len()),
+                checked: false,
+                separator_before: false,
+                action: MenuAction::RestoreHiddenItems,
+            });
+        }
+        entries.extend([
+            MenuEntry {
+                label: "打开桌面文件夹".to_string(),
+                checked: false,
+                separator_before: true,
+                action: MenuAction::OpenDesktopFolder,
+            },
+            MenuEntry {
+                label: "开机无感自启动".to_string(),
+                checked: auto_on,
+                separator_before: false,
+                action: MenuAction::ToggleAutostart,
+            },
+            MenuEntry {
+                label: "刷新应用列表".to_string(),
+                checked: false,
+                separator_before: false,
+                action: MenuAction::RefreshApps,
+            },
+            MenuEntry {
+                label: "退出 DeskPad".to_string(),
+                checked: false,
+                separator_before: true,
+                action: MenuAction::QuitApp,
+            },
+        ]);
+        self.show_popup_menu(anchor_x, anchor_y, 276.0, entries);
+    }
+
+    fn open_item_menu(&mut self, anchor_x: f32, anchor_y: f32, item_idx: usize) {
+        let Some(item) = self.items.get(item_idx) else {
+            return;
+        };
+        let target = item.target.clone();
+        let can_admin = item.can_run_as_admin();
+        let file_path = item.file_path().map(PathBuf::from);
+        let is_af = item.is_apps_folder();
+        let in_grid = item.in_main_grid;
+        let id = item.id.clone();
+        let item_name = item.name.clone();
+
+        let mut entries = vec![MenuEntry {
+            label: "打开".to_string(),
+            checked: false,
+            separator_before: false,
+            action: MenuAction::LaunchItem(target.clone(), false),
+        }];
+        if can_admin {
+            entries.push(MenuEntry {
+                label: "以管理员身份运行".to_string(),
+                checked: false,
+                separator_before: false,
+                action: MenuAction::LaunchItem(target, true),
+            });
+        }
+        if let Some(ref fp) = file_path {
+            entries.push(MenuEntry {
+                label: "打开文件所在位置".to_string(),
+                checked: false,
+                separator_before: true,
+                action: MenuAction::RevealItem(fp.clone()),
+            });
+            if let Some(ref dock) = self.dock {
+                if let Some(pinned_key) = dock.is_path_pinned(fp) {
+                    entries.push(MenuEntry {
+                        label: "从程序坞取消固定".to_string(),
+                        checked: false,
+                        separator_before: false,
+                        action: MenuAction::UnpinFromDock(pinned_key),
+                    });
+                } else {
+                    entries.push(MenuEntry {
+                        label: "固定到程序坞".to_string(),
+                        checked: false,
+                        separator_before: false,
+                        action: MenuAction::PinToDock(fp.clone(), item_name),
+                    });
+                }
+            }
+        }
+
+        // Plan A curation actions: pin system/store search hits into main grid, unpin, or hide
+        if is_af && !in_grid {
+            entries.push(MenuEntry {
+                label: "固定到启动台".to_string(),
+                checked: false,
+                separator_before: true,
+                action: MenuAction::PinSystemApp(id),
+            });
+        } else if is_af && in_grid {
+            entries.push(MenuEntry {
+                label: "从启动台取消固定".to_string(),
+                checked: false,
+                separator_before: true,
+                action: MenuAction::UnpinSystemApp(id),
+            });
+        } else if !is_af && in_grid {
+            entries.push(MenuEntry {
+                label: "从启动台隐藏".to_string(),
+                checked: false,
+                separator_before: true,
+                action: MenuAction::HideItem(id),
+            });
+        } else if !is_af && !in_grid && self.config.is_item_hidden(&id) {
+            entries.push(MenuEntry {
+                label: "恢复显示到启动台".to_string(),
+                checked: false,
+                separator_before: true,
+                action: MenuAction::UnhideItem(id),
+            });
+        }
+
+        self.show_popup_menu(anchor_x, anchor_y, 214.0, entries);
+    }
+
+    fn show_popup_menu(&mut self, anchor_x: f32, anchor_y: f32, width: f32, entries: Vec<MenuEntry>) {
+        let mut h = 12.0;
+        for e in &entries {
+            if e.separator_before {
+                h += 9.0;
+            }
+            h += 34.0;
+        }
+        let max_x = (self.renderer.width_dip() - width - 12.0).max(12.0);
+        let max_y = (self.renderer.height_dip() - h - 12.0).max(12.0);
+        self.menu = Some(ContextMenu {
+            x: anchor_x.clamp(12.0, max_x),
+            y: anchor_y.clamp(12.0, max_y),
+            width,
+            entries,
+            hovered: None,
+        });
+        self.render_frame();
+    }
+
+    fn execute_menu_action(&mut self, action: MenuAction) {
+        self.menu = None;
+        match action {
+            MenuAction::CollectOrRestoreApps => {
+                self.pending_vault_action = Some(!self.vault_state.collected);
+                self.start_close(false);
+            }
+            MenuAction::ToggleAutoCollect => {
+                let next = !self.vault_state.auto_collect_new;
+                self.vault_state = app_vault::set_auto_collect_new(next);
+            }
+            MenuAction::TogglePureWallpaper => {
+                let visible = desktop_icons::are_desktop_icons_visible();
+                desktop_icons::set_desktop_icons_visible(!visible);
+            }
+            MenuAction::ToggleDockEnabled => {
+                if let Some(ref mut dock) = self.dock {
+                    let next = !dock.config.enabled;
+                    dock.set_enabled(next);
+                }
+            }
+            MenuAction::ToggleTopBarEnabled => {
+                if let Some(ref mut dock) = self.dock {
+                    let next = !dock.config.top_bar_enabled;
+                    dock.set_top_bar_enabled(next);
+                }
+            }
+            MenuAction::ToggleDockAutoHide => {
+                if let Some(ref mut dock) = self.dock {
+                    let next = !dock.config.auto_hide;
+                    dock.set_auto_hide(next);
+                }
+            }
+            MenuAction::ToggleDockOnDesktop => {
+                if let Some(ref mut dock) = self.dock {
+                    let next = !dock.config.dock_always_on_desktop;
+                    dock.set_always_on_desktop(next);
+                }
+            }
+            MenuAction::ToggleWinKeyLaunchpad => {
+                if let Some(ref mut dock) = self.dock {
+                    let next = !dock.config.win_key_launchpad;
+                    dock.set_win_key_launchpad(next);
+                }
+            }
+            MenuAction::ToggleHideNativeTaskbar => {
+                if let Some(ref mut dock) = self.dock {
+                    let next = !dock.config.hide_native_taskbar;
+                    dock.set_hide_native_taskbar(next);
+                }
+            }
+            MenuAction::OpenDesktopFolder => {
+                self.pending_open_folder = true;
+                self.start_close(false);
+            }
+            MenuAction::ToggleAutostart => {
+                let on = autostart::is_autostart_enabled();
+                autostart::set_autostart_enabled(!on);
+            }
+            MenuAction::SortByAffinity => {
+                self.config.reset_to_affinity_sort();
+                let mut main_slice: Vec<AppShortcut> =
+                    self.items.drain(..self.main_grid_count).collect();
+                self.config.apply_affinity_order(
+                    &mut main_slice,
+                    |it| it.id.as_str(),
+                    |it| it.name.as_str(),
+                    |it| it.affinity,
+                );
+                self.main_grid_count = main_slice.len();
+                main_slice.extend(self.items.drain(..));
+                self.items = main_slice;
+                self.rebuild_filter();
+                // Do NOT snap visual slots so icons fluidly spring-glide into category clusters!
+                self.ensure_anim_timer();
+            }
+            MenuAction::RestoreHiddenItems => {
+                self.config.clear_hidden_items();
+                self.reload_shortcuts();
+                self.ensure_anim_timer();
+            }
+            MenuAction::RefreshApps => {
+                self.reload_shortcuts();
+                self.snap_visual_slots();
+                self.trigger_apps_folder_refresh();
+            }
+            MenuAction::QuitApp => {
+                self.restore_dock_on_exit();
+                self.finish_close();
+                unsafe {
+                    PostQuitMessage(0);
+                }
+                return;
+            }
+            MenuAction::LaunchItem(target, as_admin) => {
+                self.pending_launch = Some((target, as_admin));
+                self.start_close(false);
+            }
+            MenuAction::RevealItem(path) => {
+                self.start_close(false);
+                shortcuts::reveal_in_explorer(&path);
+            }
+            MenuAction::PinToDock(path, name) => {
+                if let Some(ref mut dock) = self.dock {
+                    dock.pin_path_from_launchpad(&path, &name);
+                }
+            }
+            MenuAction::UnpinFromDock(match_key) => {
+                if let Some(ref mut dock) = self.dock {
+                    dock.unpin_by_match_key(&match_key);
+                }
+            }
+            MenuAction::PinSystemApp(id) => {
+                self.config.pin_system_app(&id);
+                self.reload_shortcuts();
+                self.ensure_anim_timer();
+            }
+            MenuAction::UnpinSystemApp(id) => {
+                self.config.unpin_system_app(&id);
+                self.reload_shortcuts();
+                self.ensure_anim_timer();
+            }
+            MenuAction::HideItem(id) => {
+                self.config.hide_item(&id);
+                self.reload_shortcuts();
+                self.ensure_anim_timer();
+            }
+            MenuAction::UnhideItem(id) => {
+                self.config.unhide_item(&id);
+                self.reload_shortcuts();
+                self.ensure_anim_timer();
+            }
+        }
+        self.render_frame();
+    }
+
+    fn dip_from_lparam(&self, lparam: LPARAM) -> (f32, f32) {
+        let px = (lparam.0 & 0xFFFF) as i16 as f32;
+        let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+        let scale = 96.0 / self.renderer.dpi;
+        (px * scale, py * scale)
+    }
+
+    fn on_mouse_move(&mut self, x: f32, y: f32) {
+        self.mouse_x = x;
+        self.mouse_y = y;
+
+        // If popup menu is open, track menu item hover only
+        if self.menu.is_some() {
+            let hit = self.hit_test_menu(x, y);
+            if let Some(ref mut m) = self.menu {
+                if m.hovered != hit {
+                    m.hovered = hit;
+                    self.request_render();
+                }
+            }
+            return;
+        }
+
+        // Handle active or pending drag-and-drop reordering
+        let searching = self.is_searching();
+        if let Some(ref mut drag) = self.drag {
+            drag.cur_x = x;
+            drag.cur_y = y;
+            if !drag.active {
+                let dist = ((x - drag.start_x).powi(2) + (y - drag.start_y).powi(2)).sqrt();
+                if dist >= 6.0 && !searching {
+                    drag.active = true;
+                }
+            }
+            if drag.active {
+                let item_id = drag.item_id.clone();
+                self.reorder_dragged_item(&item_id, x, y);
+                self.ensure_anim_timer();
+                self.needs_render = true;
+                return;
+            }
+        }
+
+        let layout = self.compute_layout();
+        let clear_rect = rect(
+            layout.search_rect.right - 32.0,
+            layout.search_rect.top,
+            layout.search_rect.right,
+            layout.search_rect.bottom,
+        );
+
+        let new_toolbar = if point_in_rect(x, y, layout.btn_folder) {
+            Some(1)
+        } else if point_in_rect(x, y, layout.btn_settings) {
+            Some(2)
+        } else if self.is_searching() && point_in_rect(x, y, clear_rect) {
+            Some(3)
+        } else {
+            None
+        };
+
+        let new_web_btn = if new_toolbar.is_none() && self.is_searching() && self.filtered_indices.is_empty() {
+            let (_, btn, pills) =
+                self.web_search_card_rects(self.renderer.width_dip(), self.renderer.height_dip());
+            if point_in_rect(x, y, btn) {
+                Some(0)
+            } else if point_in_rect(x, y, pills[0]) {
+                Some(1)
+            } else if point_in_rect(x, y, pills[1]) {
+                Some(2)
+            } else if point_in_rect(x, y, pills[2]) {
+                Some(3)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let new_hover_item = if new_toolbar.is_none() && new_web_btn.is_none() {
+            self.hit_test_item(x, y)
+                .map(|(_, idx)| self.items[idx].id.clone())
+        } else {
+            None
+        };
+
+        if new_toolbar != self.hover_toolbar
+            || new_hover_item != self.hover_item_id
+            || new_web_btn != self.hover_web_btn
+        {
+            self.hover_toolbar = new_toolbar;
+            self.hover_item_id = new_hover_item;
+            self.hover_web_btn = new_web_btn;
+            self.ensure_anim_timer();
+            self.request_render();
+        }
+    }
+
+    fn reorder_dragged_item(&mut self, item_id: &str, x: f32, y: f32) {
+        if self.is_searching() || self.main_grid_count == 0 {
+            return;
+        }
+        let layout = self.compute_layout();
+        let col = ((x - layout.grid_left) / layout.cell_w)
+            .floor()
+            .clamp(0.0, (layout.cols - 1) as f32) as usize;
+        let row = ((y - layout.grid_top) / layout.cell_h)
+            .floor()
+            .clamp(0.0, (layout.rows - 1) as f32) as usize;
+        let mut target_idx = self.current_page * layout.per_page + row * layout.cols + col;
+        target_idx = target_idx.min(self.main_grid_count - 1);
+
+        if let Some(cur_idx) = self.items[..self.main_grid_count]
+            .iter()
+            .position(|it| it.id == item_id)
+        {
+            if cur_idx != target_idx {
+                let moved = self.items.remove(cur_idx);
+                self.items.insert(target_idx, moved);
+                self.filtered_indices = (0..self.main_grid_count).collect();
+            }
+        }
+    }
+
+    fn on_lbutton_down(&mut self, x: f32, y: f32) {
+        self.mouse_x = x;
+        self.mouse_y = y;
+
+        // Handle click inside/outside popup menu
+        if self.menu.is_some() {
+            if let Some(idx) = self.hit_test_menu(x, y) {
+                let action = self.menu.as_ref().unwrap().entries[idx].action.clone();
+                self.execute_menu_action(action);
+            } else {
+                self.menu = None;
+                self.render_frame();
+            }
+            return;
+        }
+
+        let layout = self.compute_layout();
+
+        // Corner button: Open Desktop Folder
+        if point_in_rect(x, y, layout.btn_folder) {
+            self.pending_open_folder = true;
+            self.start_close(false);
+            return;
+        }
+
+        // Corner button: Settings popup
+        if point_in_rect(x, y, layout.btn_settings) {
+            self.open_settings_menu(layout.btn_settings.right - 266.0, layout.btn_settings.bottom + 8.0);
+            return;
+        }
+
+        // Search bar click & clear button
+        if point_in_rect(x, y, layout.search_rect) {
+            if self.is_searching() && x >= layout.search_rect.right - 32.0 {
+                self.query.clear();
+                self.ime_comp.clear();
+                self.rebuild_filter();
+                self.render_frame();
+            }
+            return;
+        }
+
+        // Web Search / Direct URL action card when search matches 0 desktop apps
+        if self.is_searching() && self.filtered_indices.is_empty() {
+            let (card, btn, pills) =
+                self.web_search_card_rects(self.renderer.width_dip(), self.renderer.height_dip());
+            if point_in_rect(x, y, btn) {
+                self.trigger_web_search();
+                return;
+            }
+            const ENGINE_IDS: [&str; 3] = ["bing", "baidu", "google"];
+            for (i, &pr) in pills.iter().enumerate() {
+                if point_in_rect(x, y, pr) {
+                    self.config.web_search_engine = ENGINE_IDS[i].to_string();
+                    self.config.save();
+                    self.request_render();
+                    return;
+                }
+            }
+            if point_in_rect(x, y, card) {
+                return;
+            }
+        }
+
+        // Page indicator dot click
+        if let Some(page) = self.hit_test_page_dot(x, y, &layout) {
+            self.current_page = page;
+            if self.is_searching() {
+                self.ensure_visible_icons_loaded();
+            }
+            self.ensure_anim_timer();
+            self.render_frame();
+            return;
+        }
+
+        // App icon press (begins potential drag or click-to-launch)
+        if let Some((pos, item_idx)) = self.hit_test_item(x, y) {
+            let id = self.items[item_idx].id.clone();
+            let (cx, cy) = self
+                .visuals
+                .get(&id)
+                .map(|s| (s.x.pos, s.y.pos))
+                .unwrap_or_else(|| self.slot_center(&layout, pos, self.page_offset.pos));
+            self.drag = Some(DragState {
+                item_id: id,
+                start_x: x,
+                start_y: y,
+                cur_x: x,
+                cur_y: y,
+                grab_dx: x - cx,
+                grab_dy: y - cy,
+                active: false,
+                edge_since: None,
+            });
+            unsafe {
+                SetCapture(self.overlay_hwnd);
+            }
+            return;
+        }
+
+        // Clicked empty frosted background -> smoothly dismiss Launchpad!
+        self.start_close(false);
+    }
+
+    fn on_lbutton_up(&mut self, x: f32, y: f32) {
+        self.mouse_x = x;
+        self.mouse_y = y;
+
+        let Some(drag) = self.drag.take() else {
+            return;
+        };
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+
+        if drag.active {
+            // Update visual slot to dropped position so it glides neatly into its new grid slot
+            if let Some(slot) = self.visuals.get_mut(&drag.item_id) {
+                slot.x.snap(drag.cur_x - drag.grab_dx);
+                slot.y.snap(drag.cur_y - drag.grab_dy);
+            }
+            // Persist custom order for main-grid items immediately
+            self.config.update_order_from_ids(
+                self.items[..self.main_grid_count]
+                    .iter()
+                    .map(|it| it.id.clone()),
+            );
+            self.ensure_anim_timer();
+            self.render_frame();
+        } else {
+            // Normal click -> launch app and smoothly close Launchpad!
+            if let Some(item) = self.items.iter().find(|it| it.id == drag.item_id) {
+                self.pending_launch = Some((item.target.clone(), false));
+                self.start_close(false);
+            }
+        }
+    }
+
+    fn on_rbutton_up(&mut self, x: f32, y: f32) {
+        self.mouse_x = x;
+        self.mouse_y = y;
+        if let Some((_, item_idx)) = self.hit_test_item(x, y) {
+            self.open_item_menu(x, y, item_idx);
+        } else {
+            self.open_settings_menu(x, y);
+        }
+    }
+
+    fn on_mouse_wheel(&mut self, delta: i16, horizontal: bool) {
+        if self.menu.is_some() {
+            return;
+        }
+        let layout = self.compute_layout();
+        let total = self.total_pages(&layout);
+        if total <= 1 {
+            return;
+        }
+        let next = if horizontal { delta > 0 } else { delta < 0 };
+        if next {
+            if self.current_page + 1 < total {
+                self.current_page += 1;
+                if self.is_searching() {
+                    self.ensure_visible_icons_loaded();
+                }
+                self.ensure_anim_timer();
+                self.render_frame();
+            }
+        } else if self.current_page > 0 {
+            self.current_page -= 1;
+            if self.is_searching() {
+                self.ensure_visible_icons_loaded();
+            }
+            self.ensure_anim_timer();
+            self.render_frame();
+        }
+    }
+
+    fn on_key_down(&mut self, vk: VIRTUAL_KEY) {
+        if vk == VK_ESCAPE {
+            if self.menu.is_some() {
+                self.menu = None;
+                self.render_frame();
+            } else if self.is_searching() {
+                self.query.clear();
+                self.ime_comp.clear();
+                self.rebuild_filter();
+                self.render_frame();
+            } else {
+                self.start_close(false);
+            }
+            return;
+        }
+
+        if self.menu.is_some() {
+            self.menu = None;
+            self.render_frame();
+            return;
+        }
+
+        let ctrl_down = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
+        if ctrl_down {
+            match vk.0 {
+                0x56 => {
+                    // Ctrl+V paste into search bar
+                    if let Some(pasted) = read_clipboard_text(self.overlay_hwnd) {
+                        if self.query_selected_all {
+                            self.query.clear();
+                            self.query_selected_all = false;
+                        }
+                        self.query.push_str(pasted.trim());
+                        self.rebuild_filter();
+                        self.ensure_anim_timer();
+                        self.render_frame();
+                    }
+                    return;
+                }
+                0x41 => {
+                    // Ctrl+A selects all text in search bar
+                    if !self.query.is_empty() {
+                        self.query_selected_all = true;
+                        self.render_frame();
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        let layout = self.compute_layout();
+        let total = self.total_pages(&layout);
+
+        match vk {
+            VK_BACK => {
+                if self.ime_comp.is_empty() {
+                    let changed = if self.query_selected_all || ctrl_down {
+                        self.query_selected_all = false;
+                        let had = !self.query.is_empty();
+                        self.query.clear();
+                        had
+                    } else {
+                        self.query.pop().is_some()
+                    };
+                    if changed {
+                        self.rebuild_filter();
+                        self.caret_visible = true;
+                        self.request_render();
+                    }
+                }
+            }
+            VK_DELETE => {
+                if !self.query.is_empty() {
+                    self.query.clear();
+                    self.query_selected_all = false;
+                    self.rebuild_filter();
+                    self.ensure_anim_timer();
+                    self.render_frame();
+                }
+            }
+            VK_RETURN => {
+                if self.is_searching() && self.filtered_indices.is_empty() {
+                    self.trigger_web_search();
+                    return;
+                }
+                let target_pos = self.selected_idx.or_else(|| {
+                    if self.is_searching() && !self.filtered_indices.is_empty() {
+                        Some(0)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(pos) = target_pos {
+                    if let Some(&item_idx) = self.filtered_indices.get(pos) {
+                        self.pending_launch = Some((self.items[item_idx].target.clone(), false));
+                        self.start_close(false);
+                    }
+                }
+            }
+            VK_PRIOR => {
+                if self.current_page > 0 {
+                    self.current_page -= 1;
+                    if self.is_searching() {
+                        self.ensure_visible_icons_loaded();
+                    }
+                    self.ensure_anim_timer();
+                    self.render_frame();
+                }
+            }
+            VK_NEXT => {
+                if self.current_page + 1 < total {
+                    self.current_page += 1;
+                    if self.is_searching() {
+                        self.ensure_visible_icons_loaded();
+                    }
+                    self.ensure_anim_timer();
+                    self.render_frame();
+                }
+            }
+            VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END => {
+                let count = self.filtered_indices.len();
+                if count == 0 {
+                    return;
+                }
+                // When not searching and nothing selected yet, Left/Right smoothly flips pages
+                if !self.is_searching() && self.selected_idx.is_none() {
+                    if vk == VK_LEFT && self.current_page > 0 {
+                        self.current_page -= 1;
+                        self.ensure_anim_timer();
+                        self.render_frame();
+                        return;
+                    }
+                    if vk == VK_RIGHT && self.current_page + 1 < total {
+                        self.current_page += 1;
+                        self.ensure_anim_timer();
+                        self.render_frame();
+                        return;
+                    }
+                }
+                let cur = self
+                    .selected_idx
+                    .unwrap_or(self.current_page * layout.per_page)
+                    .min(count - 1);
+                let next = match vk {
+                    VK_LEFT => cur.saturating_sub(1),
+                    VK_RIGHT => (cur + 1).min(count - 1),
+                    VK_UP => cur.saturating_sub(layout.cols),
+                    VK_DOWN => (cur + layout.cols).min(count - 1),
+                    VK_HOME => 0,
+                    VK_END => count - 1,
+                    _ => cur,
+                };
+                self.selected_idx = Some(next);
+                self.current_page = next / layout.per_page;
+                if self.is_searching() {
+                    self.ensure_visible_icons_loaded();
+                }
+                self.ensure_anim_timer();
+                self.render_frame();
+            }
+            _ => {}
+        }
+    }
+
+    fn on_char(&mut self, ch_code: u32) {
+        if ch_code < 0x20 || ch_code == 0x7F || ch_code == 0xFEFF {
+            return;
+        }
+        // Ignore Ctrl+<key> control echoes (while keeping AltGr = Ctrl+Alt printable characters)
+        let ctrl_down = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
+        let alt_down = unsafe { (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 };
+        if ctrl_down && !alt_down {
+            return;
+        }
+        if let Some(ch) = char::from_u32(ch_code) {
+            if ch.is_control() {
+                return;
+            }
+            if self.menu.is_some() {
+                self.menu = None;
+            }
+            if self.query_selected_all {
+                self.query.clear();
+                self.query_selected_all = false;
+            }
+            self.query.push(ch);
+            self.caret_visible = true;
+            self.rebuild_filter();
+            self.request_render();
+        }
+    }
+
+    fn update_ime_candidate_pos(&self) {
+        let layout = self.compute_layout();
+        let scale = self.renderer.dpi / 96.0;
+        let x = ((layout.search_rect.left + 44.0) * scale) as i32;
+        let y = ((layout.search_rect.bottom + 4.0) * scale) as i32;
+        unsafe {
+            let himc = ImmGetContext(self.overlay_hwnd);
+            if !himc.is_invalid() {
+                let cf = COMPOSITIONFORM {
+                    dwStyle: CFS_POINT,
+                    ptCurrentPos: POINT { x, y },
+                    rcArea: RECT::default(),
+                };
+                let _ = ImmSetCompositionWindow(himc, &cf);
+                let _ = ImmReleaseContext(self.overlay_hwnd, himc);
+            }
+        }
+    }
+
+    fn on_ime_composition(&mut self, lparam: LPARAM) {
+        self.update_ime_candidate_pos();
+        let flags = lparam.0 as u32;
+        // lParam == 0 indicates the IME cancelled the active composition (e.g., user pressed Esc)
+        if flags == 0 {
+            if !self.ime_comp.is_empty() {
+                self.ime_comp.clear();
+                self.rebuild_filter();
+                self.request_render();
+            }
+            return;
+        }
+
+        let mut changed = false;
+        unsafe {
+            let himc = ImmGetContext(self.overlay_hwnd);
+            if himc.is_invalid() {
+                return;
+            }
+
+            // IMPORTANT: Use TWO independent `if` checks (NOT `else if`!) because modern Win11 TSF IMEs
+            // frequently set BOTH `GCS_RESULTSTR | GCS_COMPSTR` in the same WM_IME_COMPOSITION message!
+            if (flags & GCS_RESULTSTR.0) != 0 {
+                let bytes = ImmGetCompositionStringW(himc, GCS_RESULTSTR, None, 0);
+                if bytes > 0 {
+                    let mut buf = vec![0u16; (bytes as usize) / 2];
+                    ImmGetCompositionStringW(
+                        himc,
+                        GCS_RESULTSTR,
+                        Some(buf.as_mut_ptr() as *mut _),
+                        bytes as u32,
+                    );
+                    // Strip trailing NULs & control chars that some IMEs (Sogou/WeType) append!
+                    let committed = search::sanitize_input_text(&String::from_utf16_lossy(&buf));
+                    if self.menu.is_some() {
+                        self.menu = None;
+                    }
+                    if !committed.is_empty() {
+                        if self.query_selected_all {
+                            self.query.clear();
+                            self.query_selected_all = false;
+                        }
+                        self.query.push_str(&committed);
+                    }
+                    if (flags & GCS_COMPSTR.0) == 0 {
+                        self.ime_comp.clear();
+                    }
+                    self.caret_visible = true;
+                    changed = true;
+                }
+            }
+
+            if (flags & GCS_COMPSTR.0) != 0 {
+                let bytes = ImmGetCompositionStringW(himc, GCS_COMPSTR, None, 0);
+                if bytes >= 0 {
+                    let mut buf = vec![0u16; (bytes as usize) / 2];
+                    if bytes > 0 {
+                        ImmGetCompositionStringW(
+                            himc,
+                            GCS_COMPSTR,
+                            Some(buf.as_mut_ptr() as *mut _),
+                            bytes as u32,
+                        );
+                    }
+                    let comp = search::sanitize_input_text(&String::from_utf16_lossy(&buf));
+                    if !comp.is_empty() && self.query_selected_all {
+                        self.query.clear();
+                        self.query_selected_all = false;
+                    }
+                    self.ime_comp = comp;
+                    self.caret_visible = true;
+                    changed = true;
+                }
+            }
+            let _ = ImmReleaseContext(self.overlay_hwnd, himc);
+        }
+
+        if changed {
+            self.rebuild_filter();
+            self.request_render();
+        }
+    }
+
+    fn update_cursor(&self) {
+        let layout = self.compute_layout();
+        let cursor_id = if self.menu.is_some()
+            || self.hover_item_id.is_some()
+            || self.hover_toolbar.is_some()
+            || self.hover_web_btn.is_some()
+            || self
+                .hit_test_page_dot(self.mouse_x, self.mouse_y, &layout)
+                .is_some()
+        {
+            IDC_HAND
+        } else if point_in_rect(self.mouse_x, self.mouse_y, layout.search_rect) {
+            IDC_IBEAM
+        } else {
+            IDC_ARROW
+        };
+        unsafe {
+            if let Ok(hcur) = LoadCursorW(None, cursor_id) {
+                SetCursor(hcur);
+            }
+        }
+    }
+}
+
+impl Drop for LaunchpadApp {
+    fn drop(&mut self) {
+        self.spotlight = None;
+        self.restore_dock_on_exit();
+        self.dock = None;
+        unsafe {
+            if !self.overlay_hwnd.is_invalid() {
+                SetWindowLongPtrW(self.overlay_hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(self.overlay_hwnd);
+            }
+            if !self.ipc_hwnd.is_invalid() {
+                SetWindowLongPtrW(self.ipc_hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(self.ipc_hwnd);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn ipc_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut LaunchpadApp;
+    if !ptr.is_null() {
+        let app = &mut *ptr;
+        match msg {
+            WM_DESKPAD_TOGGLE => {
+                app.handle_toggle();
+                return LRESULT(0);
+            }
+            WM_DESKPAD_TOGGLE_SPOTLIGHT => {
+                app.handle_toggle_spotlight();
+                return LRESULT(0);
+            }
+            WM_SPOTLIGHT_COMMAND => {
+                app.handle_spotlight_commands();
+                return LRESULT(0);
+            }
+            WM_DESKPAD_SHOW => {
+                app.open();
+                return LRESULT(0);
+            }
+            WM_DESKPAD_COLLECT => {
+                app.handle_collect_apps();
+                return LRESULT(0);
+            }
+            WM_DESKPAD_RESTORE => {
+                app.handle_restore_apps();
+                return LRESULT(0);
+            }
+            WM_DESKPAD_REFRESH => {
+                let moved = app_vault::auto_collect_new_user_shortcuts();
+                if moved {
+                    if let Some(ref mut dock) = app.dock {
+                        dock.on_vault_changed();
+                    }
+                }
+                if app.state == VisibilityState::Hidden {
+                    app.dirty_shortcuts = true;
+                } else {
+                    app.reload_shortcuts();
+                    app.render_frame();
+                }
+                app.trigger_apps_folder_refresh();
+                return LRESULT(0);
+            }
+            WM_DESKPAD_APPS_INDEXED => {
+                app.consume_apps_folder_refresh();
+                return LRESULT(0);
+            }
+            WM_TIMER => {
+                if wparam.0 == STARTUP_WARMUP_TIMER_ID {
+                    let _ = KillTimer(hwnd, STARTUP_WARMUP_TIMER_ID);
+                    if app.dirty_shortcuts {
+                        app.reload_shortcuts();
+                    }
+                    if app.apps_folder_cache.is_empty() {
+                        app.trigger_apps_folder_refresh();
+                    }
+                }
+                return LRESULT(0);
+            }
+            WM_DESKPAD_QUIT => {
+                app.restore_dock_on_exit();
+                app.finish_close();
+                PostQuitMessage(0);
+                return LRESULT(0);
+            }
+            WM_QUERYENDSESSION => {
+                return LRESULT(1);
+            }
+            WM_ENDSESSION => {
+                if wparam.0 != 0 {
+                    app.restore_dock_on_exit();
+                }
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+unsafe extern "system" fn overlay_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut LaunchpadApp;
+    if !ptr.is_null() {
+        let app = &mut *ptr;
+        match msg {
+            WM_ERASEBKGND => {
+                return LRESULT(1);
+            }
+            WM_PAINT => {
+                let _ = ValidateRect(hwnd, None);
+                app.render_frame();
+                return LRESULT(0);
+            }
+            WM_TIMER => {
+                if wparam.0 == ANIM_TIMER_ID {
+                    let animating = app.tick_animation();
+                    if animating || app.needs_render {
+                        app.render_frame();
+                    }
+                    if !animating && app.state == VisibilityState::Open {
+                        // Draw settled final frame if needed, then pause timer until next interaction
+                        app.render_frame();
+                        app.pause_anim_timer();
+                    }
+                } else if wparam.0 == CARET_TIMER_ID && app.is_searching() {
+                    app.caret_visible = !app.caret_visible;
+                    app.request_render();
+                }
+                return LRESULT(0);
+            }
+            WM_DISPLAYCHANGE | 0x02E0 /* WM_DPICHANGED */ => {
+                if app.state != VisibilityState::Hidden {
+                    let cover_top = app
+                        .dock
+                        .as_ref()
+                        .map(|d| d.is_top_bar_active())
+                        .unwrap_or(false);
+                    let (work_rect, dpi) = target_monitor_launch_rect(cover_top);
+                    let w_px = (work_rect.right - work_rect.left).max(320) as u32;
+                    let h_px = (work_rect.bottom - work_rect.top).max(240) as u32;
+                    let _ = app.renderer.resize(w_px, h_px, dpi);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        work_rect.left,
+                        work_rect.top,
+                        w_px as i32,
+                        h_px as i32,
+                        SWP_NOACTIVATE,
+                    );
+                    app.snap_visual_slots();
+                    app.request_render();
+                }
+                return LRESULT(0);
+            }
+            WM_SYSCOMMAND => {
+                let cmd = (wparam.0 & 0xFFF0) as u32;
+                if cmd == SC_MINIMIZE {
+                    app.start_close(true);
+                    return LRESULT(0);
+                }
+            }
+            WM_CLOSE => {
+                app.start_close(false);
+                return LRESULT(0);
+            }
+            WM_ACTIVATE => {
+                let active_state = (wparam.0 & 0xFFFF) as u32;
+                if active_state == WA_INACTIVE {
+                    // Guard against transient focus bounce in the first 120ms right after Win-key / Dock open
+                    let just_opened = app
+                        .opened_at
+                        .map(|t| t.elapsed() < Duration::from_millis(120))
+                        .unwrap_or(false);
+                    if just_opened && app.state == VisibilityState::Opening {
+                        force_activate_window(hwnd);
+                    } else {
+                        app.start_close(true);
+                    }
+                }
+                return LRESULT(0);
+            }
+            WM_MOUSEMOVE => {
+                let (x, y) = app.dip_from_lparam(lparam);
+                app.on_mouse_move(x, y);
+                return LRESULT(0);
+            }
+            WM_SETCURSOR => {
+                app.update_cursor();
+                return LRESULT(1);
+            }
+            WM_LBUTTONDOWN => {
+                let (x, y) = app.dip_from_lparam(lparam);
+                app.on_lbutton_down(x, y);
+                return LRESULT(0);
+            }
+            WM_LBUTTONUP => {
+                let (x, y) = app.dip_from_lparam(lparam);
+                app.on_lbutton_up(x, y);
+                return LRESULT(0);
+            }
+            WM_RBUTTONUP => {
+                let (x, y) = app.dip_from_lparam(lparam);
+                app.on_rbutton_up(x, y);
+                return LRESULT(0);
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+                app.on_mouse_wheel(delta, false);
+                return LRESULT(0);
+            }
+            WM_MOUSEHWHEEL => {
+                let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+                app.on_mouse_wheel(delta, true);
+                return LRESULT(0);
+            }
+            WM_KEYDOWN => {
+                app.on_key_down(VIRTUAL_KEY(wparam.0 as u16));
+                return LRESULT(0);
+            }
+            WM_CHAR => {
+                app.on_char(wparam.0 as u32);
+                return LRESULT(0);
+            }
+            WM_IME_STARTCOMPOSITION => {
+                app.update_ime_candidate_pos();
+                return LRESULT(0);
+            }
+            WM_IME_COMPOSITION => {
+                app.on_ime_composition(lparam);
+                return LRESULT(0);
+            }
+            WM_IME_ENDCOMPOSITION => {
+                if !app.ime_comp.is_empty() {
+                    app.ime_comp.clear();
+                    app.rebuild_filter();
+                    app.request_render();
+                }
+                return LRESULT(0);
+            }
+            WM_DESTROY => {
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+/// Reliably grants foreground + keyboard focus to Launchpad even when opened from a
+/// `WS_EX_NOACTIVATE` Dock click or `WH_KEYBOARD_LL` Win-key trigger.
+fn force_activate_window(hwnd: HWND) {
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let cur_tid = GetCurrentThreadId();
+        let fg = GetForegroundWindow();
+        let fg_tid = if !fg.is_invalid() {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
+        let attached = fg_tid != 0
+            && fg_tid != cur_tid
+            && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(hwnd);
+        if attached {
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        }
+    }
+}
+
+fn engine_display_name(engine: &str) -> &'static str {
+    match engine.to_ascii_lowercase().as_str() {
+        "baidu" => "百度",
+        "google" => "Google",
+        _ => "必应",
+    }
+}
+
+fn percent_encode_url_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 3);
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+fn detect_direct_url(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() || s.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Some(s.to_string());
+    }
+    if lower.starts_with("localhost:") {
+        return Some(format!("http://{}", s));
+    }
+    let host_part = s.split('/').next().unwrap_or(s);
+    let host_no_port = host_part.split(':').next().unwrap_or(host_part);
+    let dot_idx = host_no_port.rfind('.')?;
+    let label = &host_no_port[..dot_idx];
+    let tld = &host_no_port[dot_idx + 1..];
+    if label.is_empty()
+        || label.starts_with('.')
+        || tld.len() < 2
+        || tld.len() > 10
+        || !tld.bytes().all(|b| b.is_ascii_alphabetic())
+    {
+        return None;
+    }
+    if !host_no_port
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
+        return None;
+    }
+    Some(format!("https://{}", s))
+}
+
+fn build_web_search_url(query: &str, engine: &str) -> String {
+    if let Some(direct) = detect_direct_url(query) {
+        return direct;
+    }
+    let encoded = percent_encode_url_component(query.trim());
+    match engine.to_ascii_lowercase().as_str() {
+        "baidu" => format!("https://www.baidu.com/s?wd={}", encoded),
+        "google" => format!("https://www.google.com/search?q={}", encoded),
+        _ => format!("https://www.bing.com/search?q={}", encoded),
+    }
+}
+
+fn target_monitor_launch_rect(cover_top: bool) -> (RECT, f32) {
+    unsafe {
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let rect = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            let mut r = mi.rcWork;
+            if cover_top {
+                // TopMenuBar hides when Launchpad opens -> cover full top edge seamlessly like macOS!
+                r.top = mi.rcMonitor.top;
+            }
+            r
+        } else {
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1032,
+            }
+        };
+        let mut dpi_x: u32 = 96;
+        let mut dpi_y: u32 = 96;
+        let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+        (rect, dpi_x.max(96) as f32)
+    }
+}
+
+fn capture_screen_rect(x: i32, y: i32, w: u32, h: u32) -> Option<Vec<u8>> {
+    unsafe {
+        let screen_dc = GetDC(None);
+        if screen_dc.is_invalid() {
+            return None;
+        }
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc.is_invalid() {
+            ReleaseDC(None, screen_dc);
+            return None;
+        }
+        let hbmp = CreateCompatibleBitmap(screen_dc, w as i32, h as i32);
+        if hbmp.is_invalid() {
+            let _ = DeleteDC(mem_dc);
+            ReleaseDC(None, screen_dc);
+            return None;
+        }
+
+        let old = SelectObject(mem_dc, hbmp);
+        let ok = BitBlt(mem_dc, 0, 0, w as i32, h as i32, screen_dc, x, y, SRCCOPY).is_ok();
+        SelectObject(mem_dc, old);
+
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        let mut got = 0;
+        if ok {
+            let mut bi = BITMAPINFO::default();
+            bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bi.bmiHeader.biWidth = w as i32;
+            bi.bmiHeader.biHeight = -(h as i32); // top-down
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB.0;
+            got = GetDIBits(
+                mem_dc,
+                hbmp,
+                0,
+                h,
+                Some(buf.as_mut_ptr() as *mut _),
+                &mut bi,
+                DIB_RGB_COLORS,
+            );
+        }
+
+        let _ = DeleteObject(hbmp);
+        let _ = DeleteDC(mem_dc);
+        ReleaseDC(None, screen_dc);
+
+        if got > 0 {
+            Some(buf)
+        } else {
+            None
+        }
+    }
+}
+
+fn read_clipboard_text(hwnd: HWND) -> Option<String> {
+    unsafe {
+        if OpenClipboard(hwnd).is_err() {
+            return None;
+        }
+        let mut result = None;
+        if let Ok(handle) = GetClipboardData(CF_UNICODETEXT) {
+            let hglobal = windows::Win32::Foundation::HGLOBAL(handle.0);
+            let ptr = GlobalLock(hglobal) as *const u16;
+            if !ptr.is_null() {
+                let mut len = 0usize;
+                while *ptr.add(len) != 0 && len < 256 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(ptr, len);
+                result = Some(String::from_utf16_lossy(slice));
+                let _ = GlobalUnlock(hglobal);
+            }
+        }
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_web_search_and_direct_urls_accurately() {
+        assert_eq!(
+            build_web_search_url("rust win32", "bing"),
+            "https://www.bing.com/search?q=rust%20win32"
+        );
+        assert_eq!(
+            build_web_search_url("必应搜索", "baidu"),
+            "https://www.baidu.com/s?wd=%E5%BF%85%E5%BA%94%E6%90%9C%E7%B4%A2"
+        );
+        assert_eq!(
+            build_web_search_url("a+b&c=1", "google"),
+            "https://www.google.com/search?q=a%2Bb%26c%3D1"
+        );
+        assert_eq!(
+            build_web_search_url("bilibili.com", "bing"),
+            "https://bilibili.com"
+        );
+        assert_eq!(
+            build_web_search_url("https://github.com/rust-lang/rust", "bing"),
+            "https://github.com/rust-lang/rust"
+        );
+        assert_eq!(
+            build_web_search_url("localhost:3000/app", "bing"),
+            "http://localhost:3000/app"
+        );
+        // Version strings like "v3.4" must NOT be mistaken for direct URLs
+        assert!(detect_direct_url("v3.4").is_none());
+        assert!(detect_direct_url("foo bar.com").is_none());
+    }
+}

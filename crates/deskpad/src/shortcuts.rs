@@ -1,0 +1,863 @@
+use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::fs;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use windows::core::{w, BSTR, Interface, PCWSTR, VARIANT};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, MAX_PATH};
+use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_CREATION,
+    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadDirectoryChangesW,
+};
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, CoCreateInstance, CoTaskMemFree,
+    IDispatch, IPersistFile, IServiceProvider, STGM_READ,
+};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+use windows::Win32::UI::Shell::{
+    CSIDL_DESKTOP, FOLDERID_CommonPrograms, FOLDERID_Desktop, FOLDERID_Programs,
+    FOLDERID_PublicDesktop, IShellBrowser, IShellDispatch2, IShellFolderViewDual, IShellItem,
+    IShellLinkW, IShellView, IShellWindows, KF_FLAG_DEFAULT, SHCreateItemFromParsingName,
+    SHGetKnownFolderPath, SID_STopLevelBrowser, SIGDN_NORMALDISPLAY, SVGIO_BACKGROUND,
+    SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellExecuteW, ShellLink, ShellWindows,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    ASFW_ANY, AllowSetForegroundWindow, SW_SHOWNORMAL,
+};
+
+use crate::app_catalog::{self, AffinityRank, ClassifySignals};
+use crate::app_vault;
+use crate::ipc;
+use crate::search::SearchIndex;
+
+#[derive(Debug, Clone)]
+pub enum IconSource {
+    /// Explicit icon file and icon index (from .lnk IconLocation or .url IconFile)
+    FileIndex(PathBuf, i32),
+    /// Resolved executable target of a .lnk (avoids shortcut arrow overlay!)
+    TargetPath(PathBuf),
+    /// Direct file path (.exe / .url / fallback .lnk)
+    ShortcutFile(PathBuf),
+    /// Windows `shell:AppsFolder` item identified by AUMID / parsing name
+    AppsFolder(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchTarget {
+    /// Standard desktop/vault shortcut or executable file.
+    File(PathBuf),
+    /// Windows `shell:AppsFolder` app (UWP/MSIX Store app or Start Menu Win32 app).
+    AppsFolder {
+        aumid: String,
+        target_path: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct AppShortcut {
+    /// Normalized lowercase ID (filename for desktop items, `"appx:<aumid>"` for AppsFolder items).
+    pub id: String,
+    pub name: String,
+    pub target: LaunchTarget,
+    pub icon_source: IconSource,
+    pub affinity: AffinityRank,
+    /// `true` = shown on Launchpad main grid; `false` = indexed system/store app shown when searching.
+    pub in_main_grid: bool,
+    pub search: SearchIndex,
+}
+
+impl AppShortcut {
+    pub fn file_path(&self) -> Option<&Path> {
+        match &self.target {
+            LaunchTarget::File(p) => Some(p.as_path()),
+            LaunchTarget::AppsFolder { target_path, .. } => target_path.as_deref(),
+        }
+    }
+
+    pub fn is_apps_folder(&self) -> bool {
+        matches!(self.target, LaunchTarget::AppsFolder { .. })
+    }
+
+    pub fn can_run_as_admin(&self) -> bool {
+        match &self.target {
+            LaunchTarget::File(_) => true,
+            LaunchTarget::AppsFolder { target_path, .. } => {
+                target_path.as_ref().map(|p| p.exists()).unwrap_or(false)
+            }
+        }
+    }
+}
+
+fn to_wide(s: &OsStr) -> Vec<u16> {
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+fn get_known_folder(folder_id: &windows::core::GUID) -> Option<PathBuf> {
+    unsafe {
+        let pwstr = SHGetKnownFolderPath(folder_id, KF_FLAG_DEFAULT, None).ok()?;
+        let res = pwstr.to_string().ok().map(PathBuf::from);
+        CoTaskMemFree(Some(pwstr.0 as *const _));
+        res
+    }
+}
+
+pub fn get_public_desktop_path() -> Option<PathBuf> {
+    get_known_folder(&FOLDERID_PublicDesktop)
+}
+
+pub fn desktop_directories() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(user) = get_known_folder(&FOLDERID_Desktop) {
+        dirs.push(user);
+    }
+    if let Some(pub_dir) = get_public_desktop_path() {
+        if !dirs
+            .iter()
+            .any(|d| d.to_string_lossy().eq_ignore_ascii_case(&pub_dir.to_string_lossy()))
+        {
+            dirs.push(pub_dir);
+        }
+    }
+    dirs
+}
+
+/// Scans live User + Public Desktop AND DeskPad's App Shortcut Vault, returning ONLY
+/// application shortcuts (.lnk excluding directory shortcuts, .url, .exe, .appref-ms).
+pub fn scan_desktop_shortcuts() -> Vec<AppShortcut> {
+    let mut results = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let mut seen_names = HashSet::new();
+
+    let mut dirs = desktop_directories();
+    dirs.push(app_vault::vault_user_dir());
+    dirs.push(app_vault::vault_public_dir());
+
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                continue;
+            }
+            let attrs = meta.file_attributes();
+            if (attrs & FILE_ATTRIBUTE_HIDDEN.0) != 0 || (attrs & FILE_ATTRIBUTE_SYSTEM.0) != 0 {
+                continue;
+            }
+
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+
+            let (icon_source, resolved_target, url_target) = match ext.as_str() {
+                "lnk" => match inspect_lnk(&path) {
+                    LnkDecision::Include(src, tp) => (src, tp, None),
+                    LnkDecision::SkipFolder => continue,
+                },
+                "url" => {
+                    let (src, url) = inspect_url(&path);
+                    (src, None, url)
+                }
+                "exe" | "appref-ms" => (IconSource::ShortcutFile(path.clone()), Some(path.clone()), None),
+                _ => continue,
+            };
+
+            let id = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_lowercase())
+                .unwrap_or_else(|| path.to_string_lossy().to_lowercase());
+            if !seen_ids.insert(id.clone()) {
+                continue;
+            }
+
+            let name = resolve_display_name(&path);
+            let name_key = name.to_lowercase();
+            if !seen_names.insert(name_key) {
+                continue;
+            }
+
+            let stem_str = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+
+            // Collect English/filename aliases (shortcut stem + target exe stem) so users can
+            // search "wechat" for "微信" or "chrome" for "谷歌浏览器"
+            let mut aliases = Vec::new();
+            if !stem_str.is_empty() {
+                aliases.push(stem_str.to_string());
+            }
+            if let Some(ref tp) = resolved_target {
+                if let Some(stem) = tp.file_stem().and_then(|s| s.to_str()) {
+                    aliases.push(stem.to_string());
+                }
+            } else {
+                match &icon_source {
+                    IconSource::TargetPath(tp) | IconSource::FileIndex(tp, _) => {
+                        if let Some(stem) = tp.file_stem().and_then(|s| s.to_str()) {
+                            aliases.push(stem.to_string());
+                        }
+                    }
+                    IconSource::ShortcutFile(_) | IconSource::AppsFolder(_) => {}
+                }
+            }
+
+            let affinity = app_catalog::classify_app(&ClassifySignals {
+                name: &name,
+                stem: stem_str,
+                target_path: resolved_target.as_deref(),
+                url_target: url_target.as_deref(),
+                aumid: None,
+            });
+
+            let search = SearchIndex::build_with_aliases(&name, &aliases);
+            results.push(AppShortcut {
+                id,
+                name,
+                target: LaunchTarget::File(path),
+                icon_source,
+                affinity,
+                in_main_grid: true,
+                search,
+            });
+        }
+    }
+
+    results
+}
+
+/// Scans Plan A full Launchpad catalog synchronously (Desktop/Vault + live `shell:AppsFolder`).
+#[cfg(test)]
+pub fn scan_launchpad_catalog(
+    pinned_system_apps: &[String],
+    hidden_items: &[String],
+) -> Vec<AppShortcut> {
+    let desktop = scan_desktop_shortcuts();
+    let apps_folder = app_catalog::enumerate_apps_folder();
+    merge_launchpad_catalog(desktop, &apps_folder, pinned_system_apps, hidden_items)
+}
+
+/// Merges fast Desktop/Vault shortcuts with cached `shell:AppsFolder` entries for Plan A:
+/// - Desktop + Vault shortcuts (`in_main_grid = true` unless explicitly hidden by user)
+/// - Deduplicated Windows `shell:AppsFolder` installed Win32 + Microsoft Store apps
+///   (`in_main_grid = true` only when pinned by user, otherwise indexed for instant full-system search!)
+pub fn merge_launchpad_catalog(
+    mut results: Vec<AppShortcut>,
+    apps_folder: &[app_catalog::AppsFolderEntry],
+    pinned_system_apps: &[String],
+    hidden_items: &[String],
+) -> Vec<AppShortcut> {
+    let pinned_set: HashSet<String> = pinned_system_apps.iter().map(|s| s.to_lowercase()).collect();
+    let hidden_set: HashSet<String> = hidden_items.iter().map(|s| s.to_lowercase()).collect();
+
+    let mut seen_norm_names: HashSet<String> = HashSet::with_capacity(results.len() * 2);
+    let mut seen_target_paths: HashSet<String> = HashSet::with_capacity(results.len());
+
+    for item in &mut results {
+        item.in_main_grid = !hidden_set.contains(&item.id);
+        seen_norm_names.insert(app_catalog::normalize_dedup_name(&item.name));
+        if let IconSource::TargetPath(ref tp) = item.icon_source {
+            seen_target_paths.insert(tp.to_string_lossy().to_lowercase());
+        } else if let LaunchTarget::File(ref fp) = item.target {
+            if fp
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("exe"))
+                .unwrap_or(false)
+            {
+                seen_target_paths.insert(fp.to_string_lossy().to_lowercase());
+            }
+        }
+    }
+
+    // Index shell:AppsFolder apps (deduplicated against desktop apps; pinned apps join main grid)
+    let mut seen_af_names = HashSet::new();
+    for entry in apps_folder {
+        let is_pinned = pinned_set.contains(&entry.id);
+        let norm_name = app_catalog::normalize_dedup_name(&entry.name);
+        if !is_pinned {
+            if seen_norm_names.contains(&norm_name) {
+                continue;
+            }
+            if let Some(ref tp) = entry.target_path {
+                if seen_target_paths.contains(&tp.to_string_lossy().to_lowercase()) {
+                    continue;
+                }
+            }
+        }
+        if !seen_af_names.insert(norm_name.clone()) {
+            continue;
+        }
+
+        let mut aliases = extract_aumid_aliases(&entry.aumid);
+        for extra in extra_system_aliases(&entry.name, &entry.aumid) {
+            aliases.push((*extra).to_string());
+        }
+        if let Some(ref tp) = entry.target_path {
+            if let Some(stem) = tp.file_stem().and_then(|s| s.to_str()) {
+                aliases.push(stem.to_string());
+            }
+        }
+        let affinity = app_catalog::classify_app(&ClassifySignals {
+            name: &entry.name,
+            stem: &entry.name,
+            target_path: entry.target_path.as_deref(),
+            url_target: None,
+            aumid: Some(&entry.aumid),
+        });
+        let search = SearchIndex::build_with_aliases(&entry.name, &aliases);
+        results.push(AppShortcut {
+            id: entry.id.clone(),
+            name: entry.name.clone(),
+            icon_source: IconSource::AppsFolder(entry.aumid.clone()),
+            target: LaunchTarget::AppsFolder {
+                aumid: entry.aumid.clone(),
+                target_path: entry.target_path.clone(),
+            },
+            affinity,
+            in_main_grid: is_pinned,
+            search,
+        });
+    }
+
+    results
+}
+
+/// Extracts readable English search tokens from a Windows AUMID (e.g.
+/// `"Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"` -> `["WindowsCalculator", "Calculator"]`)
+/// so users can search `"calc"` for `"计算器"` or `"terminal"` for `"终端"`.
+fn extract_aumid_aliases(aumid: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let main_part = aumid.split('!').next().unwrap_or(aumid);
+    let pkg_part = main_part.split('_').next().unwrap_or(main_part);
+    for seg in pkg_part.split(['.', '\\', '/']) {
+        let s = seg.trim();
+        if s.len() < 3 || s.starts_with('{') || s.eq_ignore_ascii_case("microsoft") || s.eq_ignore_ascii_case("windows") {
+            continue;
+        }
+        let cleaned = s.trim_end_matches(".exe").trim_end_matches(".EXE");
+        if cleaned.len() >= 3 {
+            out.push(cleaned.to_string());
+            // Strip "Windows" prefix if present (e.g. "WindowsCalculator" -> "Calculator")
+            if let Some(stripped) = cleaned
+                .strip_prefix("Windows")
+                .or_else(|| cleaned.strip_prefix("windows"))
+            {
+                if stripped.len() >= 3 {
+                    out.push(stripped.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn extra_system_aliases(name: &str, aumid: &str) -> &'static [&'static str] {
+    let a = aumid.to_lowercase();
+    if a == "::{20d04fe0-3aea-1069-a2d8-08002b30309d}" || name == "此电脑" {
+        &["我的电脑", "wddn", "this pc", "my computer", "computer", "pc"]
+    } else if a == "::{645ff040-5081-101b-9f08-00aa002f954e}" || name == "回收站" {
+        &["recycle bin", "trash"]
+    } else if a == "deskpad.sys:devmgmt.msc" || name == "设备管理器" {
+        &["device manager", "devmgmt"]
+    } else if a == "deskpad.sys:diskmgmt.msc" || name == "磁盘管理" {
+        &["disk management", "diskmgmt"]
+    } else if a == "deskpad.sys:services.msc" || name == "服务" {
+        &["services"]
+    } else if a == "microsoft.windows.controlpanel" || name == "控制面板" {
+        &["control panel", "control"]
+    } else if name == "任务管理器" {
+        &["task manager", "taskmgr"]
+    } else if name == "文件资源管理器" {
+        &["file explorer", "explorer"]
+    } else if name == "设置" {
+        &["settings"]
+    } else {
+        &[]
+    }
+}
+
+enum LnkDecision {
+    Include(IconSource, Option<PathBuf>),
+    SkipFolder,
+}
+
+/// Returns true if a `.lnk` file's resolved target is a filesystem folder/directory.
+pub fn is_folder_lnk(path: &Path) -> bool {
+    matches!(inspect_lnk(path), LnkDecision::SkipFolder)
+}
+
+fn inspect_lnk(path: &Path) -> LnkDecision {
+    unsafe {
+        let Ok(link): windows::core::Result<IShellLinkW> =
+            CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+        else {
+            return LnkDecision::Include(IconSource::ShortcutFile(path.to_path_buf()), None);
+        };
+
+        let Ok(persist): windows::core::Result<IPersistFile> = link.cast() else {
+            return LnkDecision::Include(IconSource::ShortcutFile(path.to_path_buf()), None);
+        };
+
+        let wide_path = to_wide(path.as_os_str());
+        if persist.Load(PCWSTR(wide_path.as_ptr()), STGM_READ).is_err() {
+            return LnkDecision::Include(IconSource::ShortcutFile(path.to_path_buf()), None);
+        }
+
+        // Check target path first so we can exclude folder shortcuts and avoid shortcut arrow icons
+        let mut target_buf = vec![0u16; MAX_PATH as usize * 2];
+        let mut target_path = PathBuf::new();
+        if link
+            .GetPath(&mut target_buf, std::ptr::null_mut(), 0)
+            .is_ok()
+        {
+            let len = target_buf
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(target_buf.len());
+            if len > 0 {
+                let s = std::ffi::OsString::from_wide(&target_buf[..len]);
+                target_path = PathBuf::from(s);
+            }
+        }
+
+        // Exclude shortcuts pointing directly to a filesystem folder (per requirement: app shortcuts only)
+        if !target_path.as_os_str().is_empty() {
+            if let Ok(meta) = fs::metadata(&target_path) {
+                if meta.is_dir() || (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+                    return LnkDecision::SkipFolder;
+                }
+            }
+        }
+
+        let resolved_opt = if !target_path.as_os_str().is_empty() && target_path.exists() {
+            Some(target_path.clone())
+        } else {
+            None
+        };
+
+        // Check if .lnk defines an explicit IconLocation
+        let mut icon_buf = vec![0u16; MAX_PATH as usize * 2];
+        let mut icon_idx: i32 = 0;
+        if link.GetIconLocation(&mut icon_buf, &mut icon_idx).is_ok() {
+            let len = icon_buf
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(icon_buf.len());
+            if len > 0 {
+                let raw = String::from_utf16_lossy(&icon_buf[..len]);
+                let expanded = expand_env_vars(&raw);
+                let icon_path = PathBuf::from(&expanded);
+                if icon_path.exists() {
+                    return LnkDecision::Include(
+                        IconSource::FileIndex(icon_path, icon_idx),
+                        resolved_opt,
+                    );
+                }
+            }
+        }
+
+        // Prefer target executable path (gives crisp icon without shortcut arrow overlay!)
+        if let Some(tp) = resolved_opt {
+            return LnkDecision::Include(IconSource::TargetPath(tp.clone()), Some(tp));
+        }
+
+        // Fallback for UWP / MSIX virtual PIDL shortcuts (will resolve PIDL in icon_loader)
+        LnkDecision::Include(IconSource::ShortcutFile(path.to_path_buf()), None)
+    }
+}
+
+/// Resolves the target PIDL of a `.lnk` file if available (for UWP apps like Store / Terminal).
+pub fn read_lnk_pidl(path: &Path) -> Option<*mut ITEMIDLIST> {
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let persist: IPersistFile = link.cast().ok()?;
+        let wide_path = to_wide(path.as_os_str());
+        persist.Load(PCWSTR(wide_path.as_ptr()), STGM_READ).ok()?;
+        let pidl = link.GetIDList().ok()?;
+        if pidl.is_null() {
+            None
+        } else {
+            Some(pidl)
+        }
+    }
+}
+
+fn inspect_url(path: &Path) -> (IconSource, Option<String>) {
+    let mut url_target: Option<String> = None;
+    if let Ok(content) = fs::read_to_string(path) {
+        let mut icon_file: Option<String> = None;
+        let mut icon_index: i32 = 0;
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = strip_prefix_ignore_case(trimmed, "url=") {
+                let u = rest.trim();
+                if !u.is_empty() {
+                    url_target = Some(u.to_string());
+                }
+            } else if let Some(rest) = strip_prefix_ignore_case(trimmed, "iconfile=") {
+                let expanded = expand_env_vars(rest.trim());
+                if !expanded.is_empty() {
+                    icon_file = Some(expanded);
+                }
+            } else if let Some(rest) = strip_prefix_ignore_case(trimmed, "iconindex=") {
+                if let Ok(idx) = rest.trim().parse::<i32>() {
+                    icon_index = idx;
+                }
+            }
+        }
+        if let Some(file) = icon_file {
+            let p = PathBuf::from(file);
+            if p.exists() {
+                return (IconSource::FileIndex(p, icon_index), url_target);
+            }
+        }
+    }
+    (IconSource::ShortcutFile(path.to_path_buf()), url_target)
+}
+
+fn strip_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn expand_env_vars(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if let Some(end) = input[i + 1..].find('%') {
+                let var = &input[i + 1..i + 1 + end];
+                if let Ok(val) = std::env::var(var) {
+                    out.push_str(&val);
+                    i += end + 2;
+                    continue;
+                }
+            }
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn resolve_display_name(path: &Path) -> String {
+    unsafe {
+        let wide = to_wide(path.as_os_str());
+        if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wide.as_ptr()), None)
+        {
+            if let Ok(pwstr) = item.GetDisplayName(SIGDN_NORMALDISPLAY) {
+                let name = pwstr.to_string().ok();
+                CoTaskMemFree(Some(pwstr.0 as *const _));
+                if let Some(n) = name {
+                    let trimmed = n.trim();
+                    if !trimmed.is_empty() {
+                        // Strip .exe/.lnk/.url suffix if Explorer shows extensions
+                        let lower = trimmed.to_ascii_lowercase();
+                        for suffix in [".lnk", ".url", ".exe", ".appref-ms"] {
+                            if lower.ends_with(suffix) && trimmed.len() > suffix.len() {
+                                return trimmed[..trimmed.len() - suffix.len()].to_string();
+                            }
+                        }
+                        return trimmed.to_string();
+                    }
+                }
+            }
+        }
+    }
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("App")
+        .to_string()
+}
+
+/// Returns true when the current DeskPad process holds an elevated (High-integrity) token.
+/// Cached once per process lifetime.
+pub fn is_current_process_elevated() -> bool {
+    static ELEVATED: OnceLock<bool> = OnceLock::new();
+    *ELEVATED.get_or_init(|| unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elev = TOKEN_ELEVATION::default();
+        let mut ret_len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elev as *mut _ as *mut _),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && elev.TokenIsElevated != 0
+    })
+}
+
+/// Resolves Explorer's desktop `IShellDispatch2` interface (official Microsoft mechanism for
+/// launching unelevated Medium-integrity apps from an elevated shell host).
+fn resolve_explorer_shell_dispatch() -> windows::core::Result<IShellDispatch2> {
+    unsafe {
+        let windows_coll: IShellWindows =
+            CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER | CLSCTX_ALL)?;
+        let mut hwnd_out: i32 = 0;
+        let loc = VARIANT::from(CSIDL_DESKTOP as i32);
+        let empty = VARIANT::default();
+        let disp: IDispatch = windows_coll.FindWindowSW(
+            &loc,
+            &empty,
+            SWC_DESKTOP,
+            &mut hwnd_out,
+            SWFO_NEEDDISPATCH,
+        )?;
+        let sp: IServiceProvider = disp.cast()?;
+        let browser: IShellBrowser = sp.QueryService(&SID_STopLevelBrowser)?;
+        let view: IShellView = browser.QueryActiveShellView()?;
+        let bg_disp: IDispatch = view.GetItemObject(SVGIO_BACKGROUND)?;
+        let folder_view: IShellFolderViewDual = bg_disp.cast()?;
+        let app_disp: IDispatch = folder_view.Application()?;
+        app_disp.cast::<IShellDispatch2>()
+    }
+}
+
+/// Launches a file, executable, or URI cleanly:
+/// - If `as_admin == true`: requests elevation (`runas`).
+/// - If `as_admin == false` and DeskPad is currently running elevated (High integrity for
+///   Admin tray capture like EcoPaste / Legion Zone): delegates via Explorer's `IShellDispatch2`
+///   so Chrome, VS Code, QQ, Steam, etc. ALWAYS open at normal Medium user privilege!
+pub fn shell_execute_smart(
+    file: &str,
+    params: Option<&str>,
+    dir: Option<&str>,
+    as_admin: bool,
+) {
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+    if !as_admin && is_current_process_elevated() {
+        if let Ok(dispatch) = resolve_explorer_shell_dispatch() {
+            let file_bstr = BSTR::from(file);
+            let v_args = match params {
+                Some(p) if !p.is_empty() => VARIANT::from(BSTR::from(p)),
+                _ => VARIANT::default(),
+            };
+            let v_dir = match dir {
+                Some(d) if !d.is_empty() => VARIANT::from(BSTR::from(d)),
+                _ => VARIANT::default(),
+            };
+            let v_verb = VARIANT::from(BSTR::from("open"));
+            let v_show = VARIANT::from(SW_SHOWNORMAL.0);
+            if unsafe {
+                dispatch
+                    .ShellExecute(&file_bstr, &v_args, &v_dir, &v_verb, &v_show)
+                    .is_ok()
+            } {
+                return;
+            }
+        }
+    }
+
+    let verb = if as_admin { w!("runas") } else { w!("open") };
+    let file_w: Vec<u16> = file.encode_utf16().chain(std::iter::once(0)).collect();
+    let params_w: Option<Vec<u16>> = params
+        .filter(|p| !p.is_empty())
+        .map(|p| p.encode_utf16().chain(std::iter::once(0)).collect());
+    let dir_w: Option<Vec<u16>> = dir
+        .filter(|d| !d.is_empty())
+        .map(|d| d.encode_utf16().chain(std::iter::once(0)).collect());
+
+    unsafe {
+        ShellExecuteW(
+            None,
+            verb,
+            PCWSTR(file_w.as_ptr()),
+            params_w
+                .as_ref()
+                .map(|v| PCWSTR(v.as_ptr()))
+                .unwrap_or(PCWSTR::null()),
+            dir_w
+                .as_ref()
+                .map(|v| PCWSTR(v.as_ptr()))
+                .unwrap_or(PCWSTR::null()),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+pub fn launch_item(target: &LaunchTarget, as_admin: bool) {
+    match target {
+        LaunchTarget::File(path) => launch_shortcut(path, as_admin),
+        LaunchTarget::AppsFolder { aumid, target_path } => {
+            app_catalog::launch_apps_folder_app(aumid, target_path.as_deref(), as_admin);
+        }
+    }
+}
+
+pub fn launch_shortcut(path: &Path, as_admin: bool) {
+    let file = path.to_string_lossy();
+    shell_execute_smart(&file, None, None, as_admin);
+}
+
+pub fn reveal_in_explorer(path: &Path) {
+    let arg = format!("/select,\"{}\"", path.display());
+    shell_execute_smart("explorer.exe", Some(&arg), None, false);
+}
+
+/// Starts lightweight background directory watchers for User + Public Desktop, Vault,
+/// and Start Menu Programs folders.
+/// Posts `WM_DESKPAD_REFRESH` to `notify_hwnd` whenever shortcuts or installed apps change.
+pub fn spawn_desktop_watchers(notify_hwnd: HWND, stop_flag: Arc<AtomicBool>) {
+    app_vault::ensure_vault_dirs();
+    let hwnd_raw = notify_hwnd.0 as isize;
+    let mut dirs: Vec<(PathBuf, bool)> = desktop_directories()
+        .into_iter()
+        .map(|d| (d, false))
+        .collect();
+    dirs.push((app_vault::vault_user_dir(), false));
+    dirs.push((app_vault::vault_public_dir(), false));
+    if let Some(p) = get_known_folder(&FOLDERID_Programs) {
+        dirs.push((p, true));
+    }
+    if let Some(p) = get_known_folder(&FOLDERID_CommonPrograms) {
+        dirs.push((p, true));
+    }
+    for (dir, subtree) in dirs {
+        let stop = Arc::clone(&stop_flag);
+        thread::spawn(move || {
+            watch_directory_loop(&dir, subtree, HWND(hwnd_raw as *mut _), stop);
+        });
+    }
+}
+
+fn watch_directory_loop(dir: &Path, watch_subtree: bool, notify_hwnd: HWND, stop: Arc<AtomicBool>) {
+    let wide = to_wide(dir.as_os_str());
+    let handle: HANDLE = unsafe {
+        match CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            FILE_LIST_DIRECTORY.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        ) {
+            Ok(h) => h,
+            Err(_) => return,
+        }
+    };
+
+    let mut buf = vec![0u8; 4096];
+    let mut last_notify = Instant::now() - Duration::from_secs(10);
+
+    while !stop.load(Ordering::Relaxed) {
+        let mut bytes_returned: u32 = 0;
+        let ok = unsafe {
+            ReadDirectoryChangesW(
+                handle,
+                buf.as_mut_ptr() as *mut _,
+                buf.len() as u32,
+                watch_subtree,
+                FILE_NOTIFY_CHANGE_FILE_NAME
+                    | FILE_NOTIFY_CHANGE_LAST_WRITE
+                    | FILE_NOTIFY_CHANGE_CREATION,
+                Some(&mut bytes_returned),
+                None,
+                None,
+            )
+        };
+        if ok.is_err() || stop.load(Ordering::Relaxed) {
+            break;
+        }
+        // Debounce rapid installer bursts
+        let now = Instant::now();
+        if now.duration_since(last_notify) >= Duration::from_millis(350) {
+            last_notify = now;
+            thread::sleep(Duration::from_millis(250));
+            ipc::post_refresh(notify_hwnd);
+        }
+    }
+
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+}
+
+/// Launches an application (`.exe` or `.lnk` target) passing one or more dropped file paths
+/// as quoted command-line arguments (macOS Dock drag-file-onto-app behavior).
+pub fn launch_app_with_files(app_path: &Path, files: &[PathBuf]) {
+    if files.is_empty() {
+        launch_shortcut(app_path, false);
+        return;
+    }
+    let resolved = if app_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("lnk"))
+        .unwrap_or(false)
+    {
+        crate::dock_config::resolve_lnk_target(app_path).unwrap_or_else(|| app_path.to_path_buf())
+    } else {
+        app_path.to_path_buf()
+    };
+
+    let mut args = String::new();
+    for (i, f) in files.iter().enumerate() {
+        if i > 0 {
+            args.push(' ');
+        }
+        let s = f.to_string_lossy().replace('"', "\\\"");
+        args.push('"');
+        args.push_str(&s);
+        args.push('"');
+    }
+
+    let file = resolved.to_string_lossy();
+    let dir = resolved.parent().map(|p| p.to_string_lossy().into_owned());
+    shell_execute_smart(&file, Some(&args), dir.as_deref(), false);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+
+    #[test]
+    fn resolves_explorer_shell_dispatch_for_unelevated_app_launch() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let disp = resolve_explorer_shell_dispatch();
+        assert!(
+            disp.is_ok(),
+            "Expected IShellDispatch2 via Explorer desktop view to resolve cleanly: {:?}",
+            disp.err()
+        );
+    }
+}

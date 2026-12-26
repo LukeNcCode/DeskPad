@@ -1,0 +1,418 @@
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
+
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::SIZE;
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
+    DeleteObject, GetDIBits, GetObjectW, HBITMAP, SelectObject,
+};
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::UI::Shell::{
+    FOLDERID_AppsFolder, IShellItemImageFactory, KF_FLAG_DEFAULT, SHCreateItemFromIDList,
+    SHCreateItemFromParsingName, SHCreateItemInKnownFolder, SHGetStockIconInfo, SHGSI_ICON,
+    SHGSI_ICONLOCATION, SHGSI_LARGEICON, SHSTOCKICONINFO, SIID_RECYCLER, SIID_RECYCLERFULL,
+    SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DestroyIcon, GetIconInfo, HICON, ICONINFO, PrivateExtractIconsW,
+};
+
+use crate::shortcuts::{read_lnk_pidl, IconSource, LaunchTarget};
+
+#[derive(Debug, Clone)]
+pub struct IconPixels {
+    pub width: u32,
+    pub height: u32,
+    /// Premultiplied BGRA8 bytes ready for Direct2D `ID2D1Bitmap` upload.
+    pub bgra: Vec<u8>,
+}
+
+const TARGET_ICON_SIZE: i32 = 128;
+
+fn to_wide(s: &OsStr) -> Vec<u16> {
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// Extracts a high-resolution premultiplied BGRA icon for either a Desktop shortcut or a
+/// Windows `shell:AppsFolder` item (Win32 / UWP / MSIX).
+pub fn load_app_icon(target: &LaunchTarget, source: &IconSource) -> IconPixels {
+    match target {
+        LaunchTarget::File(p) => load_shortcut_icon(p, source),
+        LaunchTarget::AppsFolder { aumid, target_path } => {
+            if let Some(px) = extract_via_apps_folder(aumid, TARGET_ICON_SIZE) {
+                return px;
+            }
+            if let Some(tp) = target_path {
+                if let Some(px) = extract_via_shell_factory_path(tp, TARGET_ICON_SIZE) {
+                    return px;
+                }
+            }
+            make_fallback_icon(64)
+        }
+    }
+}
+
+/// Extracts a high-resolution premultiplied BGRA icon, avoiding the ugly shortcut arrow overlay.
+pub fn load_shortcut_icon(shortcut_path: &Path, source: &IconSource) -> IconPixels {
+    // 1. Primary path: explicit file+index, resolved target executable, or AppsFolder AUMID
+    match source {
+        IconSource::AppsFolder(aumid) => {
+            if let Some(px) = extract_via_apps_folder(aumid, TARGET_ICON_SIZE) {
+                return px;
+            }
+        }
+        IconSource::FileIndex(file, index) => {
+            if let Some(px) = extract_from_file_index(file, *index, TARGET_ICON_SIZE) {
+                return px;
+            }
+            if let Some(px) = extract_via_shell_factory_path(file, TARGET_ICON_SIZE) {
+                return px;
+            }
+        }
+        IconSource::TargetPath(target) => {
+            if let Some(px) = extract_via_shell_factory_path(target, TARGET_ICON_SIZE) {
+                return px;
+            }
+            if let Some(px) = extract_from_file_index(target, 0, TARGET_ICON_SIZE) {
+                return px;
+            }
+        }
+        IconSource::ShortcutFile(file) => {
+            // For UWP .lnk shortcuts (no filesystem target), resolve target PIDL to avoid shortcut arrow
+            if file
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("lnk"))
+                .unwrap_or(false)
+            {
+                if let Some(pidl) = read_lnk_pidl(file) {
+                    let res = extract_via_shell_factory_pidl(pidl, TARGET_ICON_SIZE);
+                    unsafe {
+                        CoTaskMemFree(Some(pidl as *const _));
+                    }
+                    if let Some(px) = res {
+                        return px;
+                    }
+                }
+            }
+            if let Some(px) = extract_via_shell_factory_path(file, TARGET_ICON_SIZE) {
+                return px;
+            }
+        }
+    }
+
+    // 2. Fallback to the shortcut file itself
+    if let Some(px) = extract_via_shell_factory_path(shortcut_path, TARGET_ICON_SIZE) {
+        return px;
+    }
+
+    // 3. Final fallback: clean rounded generic app tile
+    make_fallback_icon(64)
+}
+
+fn extract_from_file_index(path: &Path, index: i32, size: i32) -> Option<IconPixels> {
+    let wide = to_wide(path.as_os_str());
+    if wide.len() > 260 {
+        return None;
+    }
+    let mut fixed = [0u16; 260];
+    fixed[..wide.len()].copy_from_slice(&wide);
+    let mut hicon = [HICON::default()];
+    let mut icon_id: u32 = 0;
+    unsafe {
+        let count = PrivateExtractIconsW(
+            &fixed,
+            index,
+            size,
+            size,
+            Some(&mut hicon),
+            Some(&mut icon_id),
+            0,
+        );
+        if count == 0 || count == u32::MAX || hicon[0].is_invalid() {
+            return None;
+        }
+        let px = hicon_to_pixels(hicon[0]);
+        let _ = DestroyIcon(hicon[0]);
+        px
+    }
+}
+
+fn extract_via_apps_folder(aumid: &str, size: i32) -> Option<IconPixels> {
+    if aumid.starts_with("deskpad.sys:") {
+        return None;
+    }
+    let aumid_w = to_wide(OsStr::new(aumid));
+    unsafe {
+        let factory: Option<IShellItemImageFactory> = if aumid.starts_with("::{") {
+            // Virtual Shell namespace CLSIDs (e.g. "此电脑" ::{20D04FE0-...}, "回收站")
+            SHCreateItemFromParsingName(PCWSTR(aumid_w.as_ptr()), None).ok()
+        } else {
+            SHCreateItemInKnownFolder(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, PCWSTR(aumid_w.as_ptr()))
+                .ok()
+                .or_else(|| {
+                    let shell_path = format!("shell:AppsFolder\\{}", aumid);
+                    let wide = to_wide(OsStr::new(&shell_path));
+                    SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).ok()
+                })
+        };
+        let factory = factory?;
+        // Prefer clean transparent app icon (`SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK`) first,
+        // then fall back to full tile image (`SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK`).
+        let hbmp = factory
+            .GetImage(
+                SIZE { cx: size, cy: size },
+                SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK,
+            )
+            .or_else(|_| {
+                factory.GetImage(
+                    SIZE { cx: size, cy: size },
+                    SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK,
+                )
+            })
+            .ok()?;
+        let px = hbitmap_to_pixels(hbmp, true);
+        let _ = DeleteObject(hbmp);
+        px
+    }
+}
+
+fn extract_via_shell_factory_path(path: &Path, size: i32) -> Option<IconPixels> {
+    let wide = to_wide(path.as_os_str());
+    unsafe {
+        let factory: IShellItemImageFactory =
+            SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).ok()?;
+        let hbmp = factory
+            .GetImage(
+                SIZE { cx: size, cy: size },
+                SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK,
+            )
+            .ok()?;
+        let px = hbitmap_to_pixels(hbmp, true);
+        let _ = DeleteObject(hbmp);
+        px
+    }
+}
+
+fn extract_via_shell_factory_pidl(
+    pidl: *const windows::Win32::UI::Shell::Common::ITEMIDLIST,
+    size: i32,
+) -> Option<IconPixels> {
+    unsafe {
+        let factory: IShellItemImageFactory = SHCreateItemFromIDList(pidl).ok()?;
+        let hbmp = factory
+            .GetImage(
+                SIZE { cx: size, cy: size },
+                SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK,
+            )
+            .ok()?;
+        let px = hbitmap_to_pixels(hbmp, true);
+        let _ = DeleteObject(hbmp);
+        px
+    }
+}
+
+pub fn pixels_from_hicon(hicon: HICON) -> Option<IconPixels> {
+    hicon_to_pixels(hicon)
+}
+
+/// Loads the authentic high-DPI Windows 11 Recycle Bin icon (`empty` or `full`, 128×128).
+pub fn load_recycle_bin_icon(full: bool) -> IconPixels {
+    let siid = if full {
+        SIID_RECYCLERFULL
+    } else {
+        SIID_RECYCLER
+    };
+    unsafe {
+        // 1. Prefer high-resolution 128×128 extraction from the stock icon resource file+index (imageres.dll)
+        let mut info = SHSTOCKICONINFO {
+            cbSize: std::mem::size_of::<SHSTOCKICONINFO>() as u32,
+            ..Default::default()
+        };
+        if SHGetStockIconInfo(siid, SHGSI_ICONLOCATION, &mut info).is_ok() {
+            let len = info
+                .szPath
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(info.szPath.len());
+            if len > 0 {
+                let res_path = Path::new(&String::from_utf16_lossy(&info.szPath[..len])).to_path_buf();
+                if let Some(px) = extract_from_file_index(&res_path, info.iIcon, TARGET_ICON_SIZE) {
+                    return px;
+                }
+            }
+        }
+        // 2. Fallback to stock HICON directly
+        let mut info_h = SHSTOCKICONINFO {
+            cbSize: std::mem::size_of::<SHSTOCKICONINFO>() as u32,
+            ..Default::default()
+        };
+        if SHGetStockIconInfo(siid, SHGSI_ICON | SHGSI_LARGEICON, &mut info_h).is_ok()
+            && !info_h.hIcon.is_invalid()
+        {
+            let px = hicon_to_pixels(info_h.hIcon);
+            let _ = DestroyIcon(info_h.hIcon);
+            if let Some(px) = px {
+                return px;
+            }
+        }
+    }
+    // 3. Final fallback via shell namespace CLSID
+    extract_via_apps_folder("::{645FF040-5081-101B-9F08-00AA002F954E}", TARGET_ICON_SIZE)
+        .unwrap_or_else(|| make_fallback_icon(64))
+}
+
+/// Loads a crisp native file/folder icon directly from any filesystem path (used by Spotlight Everything results).
+pub fn load_path_icon(path: &Path) -> IconPixels {
+    extract_via_shell_factory_path(path, 64).unwrap_or_else(|| make_fallback_icon(64))
+}
+
+fn hicon_to_pixels(hicon: HICON) -> Option<IconPixels> {
+    unsafe {
+        let mut info = ICONINFO::default();
+        if GetIconInfo(hicon, &mut info).is_err() {
+            return None;
+        }
+
+        let result = if !info.hbmColor.is_invalid() {
+            let mut color_px = hbitmap_to_pixels(info.hbmColor, false)?;
+            // If all alpha bytes are zero (legacy 24-bit icon), reconstruct alpha from hbmMask
+            let has_alpha = color_px.bgra.chunks_exact(4).any(|p| p[3] != 0);
+            if !has_alpha && !info.hbmMask.is_invalid() {
+                if let Some(mask_px) = hbitmap_to_pixels(info.hbmMask, false) {
+                    if mask_px.width == color_px.width && mask_px.height == color_px.height {
+                        for (c, m) in color_px
+                            .bgra
+                            .chunks_exact_mut(4)
+                            .zip(mask_px.bgra.chunks_exact(4))
+                        {
+                            // In AND mask, white (255) = transparent, black (0) = opaque
+                            c[3] = if m[0] > 127 { 0 } else { 255 };
+                        }
+                    }
+                } else {
+                    for c in color_px.bgra.chunks_exact_mut(4) {
+                        c[3] = 255;
+                    }
+                }
+            }
+            premultiply_bgra(&mut color_px.bgra);
+            Some(color_px)
+        } else {
+            None
+        };
+
+        if !info.hbmColor.is_invalid() {
+            let _ = DeleteObject(info.hbmColor);
+        }
+        if !info.hbmMask.is_invalid() {
+            let _ = DeleteObject(info.hbmMask);
+        }
+        result
+    }
+}
+
+fn hbitmap_to_pixels(hbmp: HBITMAP, premultiply: bool) -> Option<IconPixels> {
+    unsafe {
+        let mut bm = BITMAP::default();
+        let got = GetObjectW(
+            hbmp,
+            std::mem::size_of::<BITMAP>() as i32,
+            Some(&mut bm as *mut _ as *mut _),
+        );
+        if got == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0 {
+            return None;
+        }
+
+        let w = bm.bmWidth as u32;
+        let h = bm.bmHeight as u32;
+        let mut bi = BITMAPINFO::default();
+        bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bi.bmiHeader.biWidth = w as i32;
+        bi.bmiHeader.biHeight = -(h as i32); // top-down DIB
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB.0;
+
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        let hdc = CreateCompatibleDC(None);
+        if hdc.is_invalid() {
+            return None;
+        }
+        let old = SelectObject(hdc, hbmp);
+        let lines = GetDIBits(
+            hdc,
+            hbmp,
+            0,
+            h,
+            Some(buf.as_mut_ptr() as *mut _),
+            &mut bi,
+            DIB_RGB_COLORS,
+        );
+        SelectObject(hdc, old);
+        let _ = DeleteDC(hdc);
+
+        if lines == 0 {
+            return None;
+        }
+
+        if premultiply {
+            // Check whether alpha is completely empty (rare non-alpha shell bitmap)
+            let any_alpha = buf.chunks_exact(4).any(|p| p[3] != 0);
+            if !any_alpha {
+                for p in buf.chunks_exact_mut(4) {
+                    if p[0] != 0 || p[1] != 0 || p[2] != 0 {
+                        p[3] = 255;
+                    }
+                }
+            }
+            premultiply_bgra(&mut buf);
+        }
+
+        Some(IconPixels {
+            width: w,
+            height: h,
+            bgra: buf,
+        })
+    }
+}
+
+fn premultiply_bgra(buf: &mut [u8]) {
+    for px in buf.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else if a < 255 {
+            px[0] = ((px[0] as u32 * a + 127) / 255) as u8;
+            px[1] = ((px[1] as u32 * a + 127) / 255) as u8;
+            px[2] = ((px[2] as u32 * a + 127) / 255) as u8;
+        }
+    }
+}
+
+pub fn make_fallback_icon(size: u32) -> IconPixels {
+    let mut bgra = vec![0u8; (size * size * 4) as usize];
+    for y in 0..size {
+        for x in 0..size {
+            let idx = ((y * size + x) * 4) as usize;
+            let dx = (x as f32 + 0.5) / size as f32 - 0.5;
+            let dy = (y as f32 + 0.5) / size as f32 - 0.5;
+            let r = dx.abs().max(dy.abs());
+            if r <= 0.42 {
+                bgra[idx] = 220;
+                bgra[idx + 1] = 175;
+                bgra[idx + 2] = 120;
+                bgra[idx + 3] = 255;
+            }
+        }
+    }
+    IconPixels {
+        width: size,
+        height: size,
+        bgra,
+    }
+}

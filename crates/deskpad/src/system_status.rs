@@ -1,0 +1,1405 @@
+use std::ffi::c_void;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+
+use windows::core::{GUID, HRESULT, IUnknown, Interface, PCWSTR, PWSTR, w};
+use windows::Win32::Foundation::{BOOL, CloseHandle, ERROR_SUCCESS, HLOCAL, HWND, LPARAM, LocalFree, MAX_PATH, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, MonitorFromWindow, ReleaseDC, SRCCOPY, SelectObject,
+};
+use windows::Win32::System::Registry::{
+    HKEY_CURRENT_USER, REG_DWORD, RRF_RT_REG_DWORD, RegGetValueW, RegSetKeyValueW,
+};
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::{
+    DEVICE_STATE_ACTIVE, IMMDeviceEnumerator, MMDeviceEnumerator, eCommunications, eConsole,
+    eMultimedia, eRender,
+};
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    CoTaskMemFree, CoUninitialize, STGM_READ,
+};
+use windows::Win32::System::Power::{
+    ACCESS_SCHEME, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, GetSystemPowerStatus,
+    POWER_DATA_ACCESSOR, PowerEnumerate, PowerGetActiveScheme, PowerReadFriendlyName,
+    PowerSetActiveScheme, SYSTEM_POWER_STATUS, SetSuspendState, SetThreadExecutionState,
+};
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_LWIN,
+    VK_TAB,
+};
+use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
+use windows::Win32::UI::Shell::{
+    FileOpenDialog, FO_COPY, FO_DELETE, FO_MOVE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI,
+    FOF_SILENT, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, IFileOpenDialog,
+    IShellDispatch4, QUNS_RUNNING_D3D_FULL_SCREEN, SHEmptyRecycleBinW, SHFILEOPSTRUCTW,
+    SHFileOperationW, SHQUERYRBINFO, SHQueryRecycleBinW, SHQueryUserNotificationState,
+    SIGDN_FILESYSPATH, Shell,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, FindWindowW, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow,
+    GetWindowLongPtrW, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, IsZoomed, PostMessageW, SW_MINIMIZE, SW_RESTORE, SetForegroundWindow,
+    ShowWindowAsync, WS_CAPTION, WS_EX_TOOLWINDOW,
+};
+
+#[link(name = "user32")]
+extern "system" {
+    fn LockWorkStation() -> i32;
+}
+
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtQueryWnfStateData(
+        state_name: *const u64,
+        type_id: *const c_void,
+        explicit_scope: *const c_void,
+        change_stamp: *mut u32,
+        buffer: *mut c_void,
+        buffer_size: *mut u32,
+    ) -> i32;
+    fn NtUpdateWnfStateData(
+        state_name: *const u64,
+        buffer: *const c_void,
+        length: u32,
+        type_id: *const c_void,
+        explicit_scope: *const c_void,
+        matching_change_stamp: u32,
+        check_stamp: u32,
+    ) -> i32;
+}
+
+/// Official Windows 10/11 kernel WNF state for Focus Assist / Do Not Disturb active profile
+/// (`0` = Off, `1` = Priority Only / Win11 Do Not Disturb, `2` = Alarms Only).
+const WNF_SHEL_QUIETHOURS_ACTIVE_PROFILE_CHANGED: u64 = 0x0D83_063E_A3BF_1C75;
+
+static KEEP_AWAKE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// PKEY_Device_FriendlyName = {a45c254e-df1c-4efd-8020-67d146a850e0}, pid 14
+const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
+    pid: 14,
+};
+
+/// Windows built-in undocumented-but-universal COM class for switching default audio output device
+/// (used by EarTrumpet / SoundSwitch / AudioSwitcher across Win10 & Win11).
+const CLSID_POLICY_CONFIG_CLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+const IID_IPOLICY_CONFIG: GUID = GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
+
+#[derive(Debug, Clone)]
+pub struct SystemStatus {
+    pub time_str: String,
+    pub time_sec_str: String,
+    pub date_str: String,
+    pub date_full_str: String,
+    pub year: i32,
+    pub month: u32,
+    pub day: u32,
+    pub volume_percent: i32,
+    pub muted: bool,
+    pub has_battery: bool,
+    pub battery_percent: u8,
+    pub charging: bool,
+    pub plugged_in: bool,
+    pub battery_saver: bool,
+    pub remaining_secs: Option<u32>,
+}
+
+impl Default for SystemStatus {
+    fn default() -> Self {
+        Self {
+            time_str: "00:00".into(),
+            time_sec_str: "00:00:00".into(),
+            date_str: String::new(),
+            date_full_str: String::new(),
+            year: 2026,
+            month: 1,
+            day: 1,
+            volume_percent: 50,
+            muted: false,
+            has_battery: false,
+            battery_percent: 100,
+            charging: false,
+            plugged_in: true,
+            battery_saver: false,
+            remaining_secs: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AudioDeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct PowerPlanInfo {
+    pub guid: GUID,
+    pub name: String,
+    pub active: bool,
+}
+
+pub fn query_system_status() -> SystemStatus {
+    let mut st = SystemStatus::default();
+    unsafe {
+        let lt = GetLocalTime();
+        st.year = lt.wYear as i32;
+        st.month = lt.wMonth as u32;
+        st.day = lt.wDay as u32;
+        st.time_str = format!("{:02}:{:02}", lt.wHour, lt.wMinute);
+        st.time_sec_str = format!("{:02}:{:02}:{:02}", lt.wHour, lt.wMinute, lt.wSecond);
+        let weekday_short = match lt.wDayOfWeek {
+            0 => "周日",
+            1 => "周一",
+            2 => "周二",
+            3 => "周三",
+            4 => "周四",
+            5 => "周五",
+            6 => "周六",
+            _ => "",
+        };
+        let weekday_long = match lt.wDayOfWeek {
+            0 => "星期日",
+            1 => "星期一",
+            2 => "星期二",
+            3 => "星期三",
+            4 => "星期四",
+            5 => "星期五",
+            6 => "星期六",
+            _ => "",
+        };
+        st.date_str = format!("{}月{}日 {}", lt.wMonth, lt.wDay, weekday_short);
+        st.date_full_str = format!("{}年{}月{}日 · {}", lt.wYear, lt.wMonth, lt.wDay, weekday_long);
+
+        let mut pwr = SYSTEM_POWER_STATUS::default();
+        if GetSystemPowerStatus(&mut pwr).is_ok() {
+            // BatteryFlag == 128 means no system battery (desktop PC)
+            st.has_battery = pwr.BatteryFlag != 128 && pwr.BatteryFlag != 255;
+            st.battery_percent = pwr.BatteryLifePercent.min(100);
+            st.plugged_in = pwr.ACLineStatus == 1;
+            st.charging = pwr.ACLineStatus == 1 && (pwr.BatteryFlag & 8 != 0 || st.battery_percent < 100);
+            st.battery_saver = pwr.SystemStatusFlag == 1;
+            st.remaining_secs = if pwr.BatteryLifeTime != u32::MAX && pwr.BatteryLifeTime > 0 {
+                Some(pwr.BatteryLifeTime)
+            } else {
+                None
+            };
+        }
+    }
+
+    if let Some(ep) = get_audio_endpoint() {
+        unsafe {
+            if let Ok(scalar) = ep.GetMasterVolumeLevelScalar() {
+                st.volume_percent = (scalar * 100.0).round().clamp(0.0, 100.0) as i32;
+            }
+            if let Ok(m) = ep.GetMute() {
+                st.muted = m.as_bool();
+            }
+        }
+    }
+    st
+}
+
+pub fn adjust_master_volume(delta_percent: i32) {
+    let Some(ep) = get_audio_endpoint() else {
+        return;
+    };
+    unsafe {
+        if let Ok(scalar) = ep.GetMasterVolumeLevelScalar() {
+            let next = (scalar + delta_percent as f32 / 100.0).clamp(0.0, 1.0);
+            let _ = ep.SetMasterVolumeLevelScalar(next, std::ptr::null());
+            if delta_percent > 0 {
+                let _ = ep.SetMute(false, std::ptr::null());
+            }
+        }
+    }
+}
+
+pub fn set_master_volume_percent(percent: i32) {
+    let Some(ep) = get_audio_endpoint() else {
+        return;
+    };
+    let p = percent.clamp(0, 100);
+    unsafe {
+        let _ = ep.SetMasterVolumeLevelScalar(p as f32 / 100.0, std::ptr::null());
+        if p > 0 {
+            let _ = ep.SetMute(false, std::ptr::null());
+        }
+    }
+}
+
+pub fn toggle_master_mute() {
+    let Some(ep) = get_audio_endpoint() else {
+        return;
+    };
+    unsafe {
+        if let Ok(muted) = ep.GetMute() {
+            let _ = ep.SetMute(!muted.as_bool(), std::ptr::null());
+        }
+    }
+}
+
+pub fn list_audio_output_devices() -> Vec<AudioDeviceInfo> {
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return out;
+        };
+
+        let default_id = enumerator
+            .GetDefaultAudioEndpoint(eRender, eMultimedia)
+            .ok()
+            .and_then(|d| pwstr_to_string_free(d.GetId().ok()?))
+            .unwrap_or_default();
+
+        let Ok(collection) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else {
+            return out;
+        };
+        let count = collection.GetCount().unwrap_or(0);
+        for i in 0..count {
+            let Ok(dev) = collection.Item(i) else {
+                continue;
+            };
+            let Some(id) = dev.GetId().ok().and_then(pwstr_to_string_free) else {
+                continue;
+            };
+            let name = dev
+                .OpenPropertyStore(STGM_READ)
+                .ok()
+                .and_then(|store| {
+                    let pv = store.GetValue(&PKEY_DEVICE_FRIENDLY_NAME).ok()?;
+                    let s = pv.to_string();
+                    if s.is_empty() { None } else { Some(s) }
+                })
+                .unwrap_or_else(|| "音频输出设备".to_string());
+            let is_default = !default_id.is_empty() && id.eq_ignore_ascii_case(&default_id);
+            out.push(AudioDeviceInfo {
+                id,
+                name,
+                is_default,
+            });
+        }
+    }
+    // Keep active default device first or preserve stable order with default highlighted
+    out
+}
+
+pub fn set_default_audio_device(device_id: &str) -> bool {
+    let wide: Vec<u16> = device_id.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let Ok(unk): windows::core::Result<IUnknown> =
+            CoCreateInstance(&CLSID_POLICY_CONFIG_CLIENT, None, CLSCTX_ALL)
+        else {
+            return false;
+        };
+        let mut raw_cfg: *mut c_void = std::ptr::null_mut();
+        let hr = unk.query(&IID_IPOLICY_CONFIG, &mut raw_cfg);
+        if hr.is_err() || raw_cfg.is_null() {
+            return false;
+        }
+        // IPolicyConfig vtable layout:
+        // 0..2: IUnknown (QueryInterface, AddRef, Release)
+        // 3..12: GetMixFormat..SetPropertyValue (10 methods)
+        // 13: SetDefaultEndpoint(PCWSTR wszDeviceId, ERole eRole) -> HRESULT
+        type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
+        type SetDefaultEndpointFn =
+            unsafe extern "system" fn(*mut c_void, *const u16, i32) -> HRESULT;
+
+        let vtable = *(raw_cfg as *const *const usize);
+        let set_default: SetDefaultEndpointFn = std::mem::transmute(*vtable.add(13));
+        let release: ReleaseFn = std::mem::transmute(*vtable.add(2));
+
+        let r1 = set_default(raw_cfg, wide.as_ptr(), eConsole.0);
+        let r2 = set_default(raw_cfg, wide.as_ptr(), eMultimedia.0);
+        let r3 = set_default(raw_cfg, wide.as_ptr(), eCommunications.0);
+        release(raw_cfg);
+        r1.is_ok() || r2.is_ok() || r3.is_ok()
+    }
+}
+
+pub fn list_power_plans() -> Vec<PowerPlanInfo> {
+    let mut plans = Vec::new();
+    unsafe {
+        let mut active_ptr: *mut GUID = std::ptr::null_mut();
+        let active_guid = if PowerGetActiveScheme(None, &mut active_ptr) == ERROR_SUCCESS
+            && !active_ptr.is_null()
+        {
+            let g = *active_ptr;
+            let _ = LocalFree(HLOCAL(active_ptr as *mut c_void));
+            Some(g)
+        } else {
+            None
+        };
+
+        let mut idx = 0u32;
+        loop {
+            let mut guid = GUID::zeroed();
+            let mut buf_size = std::mem::size_of::<GUID>() as u32;
+            let err = PowerEnumerate(
+                None,
+                None,
+                None,
+                POWER_DATA_ACCESSOR(ACCESS_SCHEME.0),
+                idx,
+                Some(&mut guid as *mut GUID as *mut u8),
+                &mut buf_size,
+            );
+            if err != ERROR_SUCCESS {
+                break;
+            }
+            idx += 1;
+
+            let name = read_power_plan_name(&guid).unwrap_or_else(|| "电源方案".to_string());
+            let active = active_guid.map(|a| a == guid).unwrap_or(false);
+            plans.push(PowerPlanInfo { guid, name, active });
+            if idx >= 12 {
+                break;
+            }
+        }
+    }
+    plans
+}
+
+fn read_power_plan_name(guid: &GUID) -> Option<String> {
+    unsafe {
+        let mut size = 0u32;
+        let _ = PowerReadFriendlyName(None, Some(guid), None, None, None, &mut size);
+        if size < 2 || size > 4096 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        if PowerReadFriendlyName(None, Some(guid), None, None, Some(buf.as_mut_ptr()), &mut size)
+            != ERROR_SUCCESS
+        {
+            return None;
+        }
+        let u16s: Vec<u16> = buf
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .take_while(|&w| w != 0)
+            .collect();
+        let s = String::from_utf16_lossy(&u16s).trim().to_string();
+        if s.is_empty() { None } else { Some(s) }
+    }
+}
+
+pub fn set_active_power_plan(guid: GUID) -> bool {
+    unsafe { PowerSetActiveScheme(None, Some(&guid)) == ERROR_SUCCESS }
+}
+
+pub fn sleep_pc() {
+    unsafe {
+        let _ = SetSuspendState(false, false, false);
+    }
+}
+
+pub fn lock_pc() {
+    unsafe {
+        let _ = LockWorkStation();
+    }
+}
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Restores the native Windows 11 taskbar safely first, then triggers a clean system restart.
+pub fn restart_pc() {
+    crate::taskbar_guard::restore_native_taskbar_from_saved_config();
+    let _ = Command::new("shutdown.exe")
+        .args(["/r", "/t", "0"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+}
+
+/// Restores the native Windows 11 taskbar safely first, then triggers a clean system shutdown.
+pub fn shutdown_pc() {
+    crate::taskbar_guard::restore_native_taskbar_from_saved_config();
+    let _ = Command::new("shutdown.exe")
+        .args(["/s", "/t", "0"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+}
+
+static FORCE_MINIMIZED_FOR_DESKTOP: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+
+/// Reliable "Show Desktop" toggle that WORKS EVEN OVER FULLSCREEN / BORDERLESS / NO-MINBOX APPS
+/// (such as Quark video player, Chrome F11, Bilibili fullscreen, PotPlayer):
+/// - 1st click: calls Explorer `ToggleDesktop()` AND force-minimizes any stubborn fullscreen windows
+///   that ignored `ToggleDesktop()`, remembering their HWNDs.
+/// - 2nd click (when Desktop is showing): restores both the remembered stubborn windows and Explorer's state!
+pub fn toggle_show_desktop(exclude_hwnds: &[HWND]) {
+    let own_pid = std::process::id();
+
+    // Check if we have stubborn fullscreen windows we previously force-minimized AND desktop is currently clear
+    let currently_visible = list_visible_app_windows(own_pid, exclude_hwnds);
+    if currently_visible.is_empty() {
+        let saved = {
+            let mut g = FORCE_MINIMIZED_FOR_DESKTOP
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *g)
+        };
+        if !saved.is_empty() {
+            // Restore Explorer desktop first, then restore our remembered fullscreen windows
+            call_shell_toggle_desktop();
+            unsafe {
+                for raw in saved.into_iter().rev() {
+                    let h = HWND(raw as *mut _);
+                    if IsWindow(h).as_bool() && IsIconic(h).as_bool() {
+                        let _ = ShowWindowAsync(h, SW_RESTORE);
+                    }
+                }
+            }
+            return;
+        }
+        // Standard restore via Explorer
+        call_shell_toggle_desktop();
+        return;
+    }
+
+    // Showing Desktop:
+    // 1. Invoke Explorer's native ToggleDesktop first so Windows keeps standard toggle state
+    call_shell_toggle_desktop();
+    std::thread::sleep(std::time::Duration::from_millis(35));
+
+    // 2. Catch any stubborn fullscreen/borderless/no-minBox windows (e.g. Quark 29.mkv, Chrome F11)
+    // that ignored Explorer's ToggleDesktop, and force-minimize them cleanly!
+    let stubborn = list_visible_app_windows(own_pid, exclude_hwnds);
+    if !stubborn.is_empty() {
+        let mut saved_raws = Vec::with_capacity(stubborn.len());
+        unsafe {
+            for h in stubborn {
+                let _ = ShowWindowAsync(h, SW_MINIMIZE);
+                saved_raws.push(h.0 as isize);
+            }
+        }
+        if let Ok(mut g) = FORCE_MINIMIZED_FOR_DESKTOP.lock() {
+            *g = saved_raws;
+        }
+    } else if let Ok(mut g) = FORCE_MINIMIZED_FOR_DESKTOP.lock() {
+        g.clear();
+    }
+
+    // 3. Focus native Desktop (Progman) so desktop clicks/keys respond immediately
+    unsafe {
+        if let Ok(progman) = FindWindowW(w!("Progman"), PCWSTR::null()) {
+            if !progman.is_invalid() {
+                let _ = SetForegroundWindow(progman);
+            }
+        }
+    }
+}
+
+fn call_shell_toggle_desktop() {
+    unsafe {
+        if let Ok(shell) = CoCreateInstance::<_, IShellDispatch4>(&Shell, None, CLSCTX_ALL) {
+            if shell.ToggleDesktop().is_ok() {
+                return;
+            }
+        }
+        let mk = |vk: VIRTUAL_KEY, key_up: bool| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    dwFlags: if key_up {
+                        KEYEVENTF_KEYUP
+                    } else {
+                        Default::default()
+                    },
+                    ..Default::default()
+                },
+            },
+        };
+        let inputs = [
+            mk(VK_LWIN, false),
+            mk(VIRTUAL_KEY(0x44), false), // 'D'
+            mk(VIRTUAL_KEY(0x44), true),
+            mk(VK_LWIN, true),
+        ];
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+fn list_visible_app_windows(own_pid: u32, exclude_hwnds: &[HWND]) -> Vec<HWND> {
+    struct Ctx<'a> {
+        own_pid: u32,
+        exclude: &'a [HWND],
+        out: Vec<HWND>,
+    }
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut Ctx<'_>);
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        if ctx.exclude.contains(&hwnd) {
+            return BOOL(1);
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == ctx.own_pid {
+            return BOOL(1);
+        }
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex & WS_EX_TOOLWINDOW.0) != 0 {
+            return BOOL(1);
+        }
+        let mut cls_buf = [0u16; 64];
+        let len = GetClassNameW(hwnd, &mut cls_buf) as usize;
+        let cls = String::from_utf16_lossy(&cls_buf[..len]);
+        if matches!(
+            cls.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "DeskPad_TopMenuBar_v4"
+                | "Windows.UI.Core.CoreWindow"
+                | "EdgeUiInputTopWndClass"
+        ) {
+            return BOOL(1);
+        }
+        // Check non-zero window bounds & not cloaked
+        let mut cloaked = 0u32;
+        let _ = windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(
+            hwnd,
+            windows::Win32::Graphics::Dwm::DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        );
+        if cloaked != 0 {
+            return BOOL(1);
+        }
+        let mut rc = RECT::default();
+        if GetWindowRect(hwnd, &mut rc).is_ok() && (rc.right - rc.left) > 80 && (rc.bottom - rc.top) > 60 {
+            ctx.out.push(hwnd);
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = Ctx {
+        own_pid,
+        exclude: exclude_hwnds,
+        out: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut Ctx<'_> as isize));
+    }
+    ctx.out
+}
+
+/// Returns true when a standard Win32 popup context menu (`#32768`, e.g. from WeChat/Clash/Huorong tray) is open.
+pub fn is_context_menu_open() -> bool {
+    unsafe {
+        if let Ok(h) = FindWindowW(w!("#32768"), PCWSTR::null()) {
+            if !h.is_invalid() && IsWindowVisible(h).as_bool() {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Returns true when the user is currently viewing the Desktop (either Desktop `Progman`/`WorkerW`
+/// is foreground OR all regular application windows are minimized/closed), and DeskPad Launchpad is NOT open.
+pub fn is_on_desktop(exclude_hwnds: &[HWND]) -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if !fg.is_invalid() {
+            let mut cls_buf = [0u16; 64];
+            let len = GetClassNameW(fg, &mut cls_buf) as usize;
+            let cls = String::from_utf16_lossy(&cls_buf[..len]);
+            if cls == "DeskPad_Launchpad_Overlay_v1" {
+                return false;
+            }
+            if cls == "Progman" || cls == "WorkerW" {
+                return true;
+            }
+        }
+    }
+    list_visible_app_windows(std::process::id(), exclude_hwnds).is_empty()
+}
+
+pub fn open_uri(uri: &str) {
+    crate::shortcuts::shell_execute_smart(uri, None, None, false);
+}
+
+/// Leap-year accurate days in month (month in 1..=12).
+pub fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 30,
+    }
+}
+
+/// Returns Monday-first weekday index: 0 = Monday .. 6 = Sunday (Sakamoto algorithm).
+pub fn weekday_monday_first(year: i32, month: u32, day: u32) -> u32 {
+    const T: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let y = if month < 3 { year - 1 } else { year };
+    let sun0 = (y + y / 4 - y / 100 + y / 400 + T[(month - 1) as usize] + day as i32).rem_euclid(7)
+        as u32;
+    (sun0 + 6) % 7
+}
+
+fn pwstr_to_string_free(p: PWSTR) -> Option<String> {
+    if p.is_null() {
+        return None;
+    }
+    unsafe {
+        let s = p.to_string().ok();
+        windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const c_void));
+        s
+    }
+}
+
+fn get_audio_endpoint() -> Option<IAudioEndpointVolume> {
+    unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let device = enumerator
+            .GetDefaultAudioEndpoint(eRender, eMultimedia)
+            .ok()?;
+        device.Activate(CLSCTX_ALL, None).ok()
+    }
+}
+
+/// Queries the friendly display name and lowercase `.exe` filename of the current foreground app
+/// for the macOS-style Top Menu Bar left indicator (e.g. `("Google Chrome", Some("chrome.exe"))` or `("桌面", None)`).
+pub fn query_foreground_app_label(exclude_hwnds: &[HWND]) -> (String, Option<String>) {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() || exclude_hwnds.contains(&fg) {
+            return ("桌面".to_string(), None);
+        }
+        let mut cls_buf = [0u16; 64];
+        let cls_len = GetClassNameW(fg, &mut cls_buf) as usize;
+        let cls = String::from_utf16_lossy(&cls_buf[..cls_len]);
+        if matches!(
+            cls.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "DeskPad_Launchpad_Overlay_v1"
+                | "DeskPad_TopMenuBar_v4"
+                | "DeskPad_LiquidGlass_Dock_v3"
+                | "DeskPad_LiquidGlass_Flyout_v3"
+        ) {
+            return ("桌面".to_string(), None);
+        }
+
+        if let Some(full_lower) = get_window_exe_path_lower(fg) {
+            let exe_name = std::path::Path::new(&full_lower)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            let friendly = friendly_app_name_from_exe(&exe_name);
+            if !friendly.is_empty() {
+                return (friendly, Some(exe_name));
+            }
+        }
+        ("桌面".to_string(), None)
+    }
+}
+
+fn friendly_app_name_from_exe(exe_lower: &str) -> String {
+    match exe_lower {
+        "explorer.exe" => "访达 · 资源管理器".to_string(),
+        "chrome.exe" => "Google Chrome".to_string(),
+        "msedge.exe" => "Microsoft Edge".to_string(),
+        "firefox.exe" => "Firefox".to_string(),
+        "brave.exe" => "Brave".to_string(),
+        "code.exe" => "Visual Studio Code".to_string(),
+        "cursor.exe" => "Cursor".to_string(),
+        "antigravity.exe" => "Antigravity".to_string(),
+        "wechat.exe" | "weixin.exe" => "微信".to_string(),
+        "qq.exe" => "QQ".to_string(),
+        "tim.exe" => "TIM".to_string(),
+        "dingtalk.exe" => "钉钉".to_string(),
+        "feishu.exe" | "lark.exe" => "飞书".to_string(),
+        "potplayermini64.exe" | "potplayermini.exe" => "PotPlayer".to_string(),
+        "vlc.exe" => "VLC".to_string(),
+        "mpv.exe" => "mpv".to_string(),
+        "bilibili.exe" => "哔哩哔哩".to_string(),
+        "quark.exe" | "quarkcloud.exe" => "夸克".to_string(),
+        "cloudmusic.exe" => "网易云音乐".to_string(),
+        "qqmusic.exe" => "QQ 音乐".to_string(),
+        "spotify.exe" => "Spotify".to_string(),
+        "windowsterminal.exe" => "终端".to_string(),
+        "powershell.exe" | "pwsh.exe" => "PowerShell".to_string(),
+        "cmd.exe" => "命令提示符".to_string(),
+        "notepad.exe" => "记事本".to_string(),
+        "taskmgr.exe" => "任务管理器".to_string(),
+        "applicationframehost.exe" | "systemsettings.exe" => "系统设置".to_string(),
+        "steam.exe" | "steamwebhelper.exe" => "Steam".to_string(),
+        "obs64.exe" | "obs32.exe" => "OBS Studio".to_string(),
+        "blender.exe" => "Blender".to_string(),
+        "matlab.exe" => "MATLAB".to_string(),
+        "motrix.exe" => "Motrix".to_string(),
+        "pixpin.exe" => "PixPin".to_string(),
+        "everything.exe" => "Everything".to_string(),
+        "clash-verge.exe" | "clash verge.exe" => "Clash Verge".to_string(),
+        "todesk.exe" => "ToDesk".to_string(),
+        "wps.exe" | "et.exe" | "wpp.exe" => "WPS Office".to_string(),
+        "winword.exe" => "Word".to_string(),
+        "excel.exe" => "Excel".to_string(),
+        "powerpnt.exe" => "PowerPoint".to_string(),
+        "legionzone.exe" | "lztray.exe" => "Legion Zone".to_string(),
+        _ => {
+            let stem = exe_lower.strip_suffix(".exe").unwrap_or(exe_lower);
+            let mut chars = stem.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        }
+    }
+}
+
+/// Classifies the active foreground window into 3 precise tiers for macOS-style TopBar & Dock:
+/// - `Normal`: desktop, regular windows, or normal maximized windows.
+/// - `BorderlessFullscreen`: F11 browser, fullscreen video (Bilibili/YouTube/PotPlayer/Quark), IDE Zen mode
+///   (Top Menu Bar stays pinned ABOVE it; Dock uses two-stage bottom-edge summon!).
+/// - `GameFullscreen`: exclusive 3D games, known game engines, game libraries, or user-blacklisted games
+///   (BOTH Top Menu Bar and Dock stay 100% hidden/silent!).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowFullscreenTier {
+    Normal,
+    BorderlessFullscreen,
+    GameFullscreen,
+}
+
+pub fn classify_foreground_window(
+    exclude_hwnds: &[HWND],
+    custom_game_exes: &[String],
+) -> WindowFullscreenTier {
+    unsafe {
+        // 1. OS-reported exclusive Direct3D/Vulkan fullscreen game -> strictly silent!
+        if let Ok(state) = SHQueryUserNotificationState() {
+            if state == QUNS_RUNNING_D3D_FULL_SCREEN {
+                return WindowFullscreenTier::GameFullscreen;
+            }
+        }
+
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() || exclude_hwnds.contains(&fg) || IsIconic(fg).as_bool() {
+            return WindowFullscreenTier::Normal;
+        }
+
+        let mut cls_buf = [0u16; 64];
+        let cls_len = GetClassNameW(fg, &mut cls_buf) as usize;
+        let cls = String::from_utf16_lossy(&cls_buf[..cls_len]);
+        if matches!(
+            cls.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "DeskPad_Launchpad_Overlay_v1"
+                | "DeskPad_TopMenuBar_v4"
+                | "DeskPad_LiquidGlass_Dock_v3"
+                | "DeskPad_LiquidGlass_Flyout_v3"
+        ) {
+            return WindowFullscreenTier::Normal;
+        }
+
+        // 2. Normal maximized windows (Chrome, VSCode, Explorer, QQ...) have WS_CAPTION + IsZoomed
+        // and MUST NEVER be mistaken for fullscreen games even when hiding native taskbar expands rcWork!
+        let style = GetWindowLongW(fg, GWL_STYLE) as u32;
+        let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
+        let is_zoomed = IsZoomed(fg).as_bool();
+
+        let mut win_rc = RECT::default();
+        if GetWindowRect(fg, &mut win_rc).is_err() {
+            return WindowFullscreenTier::Normal;
+        }
+        let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return WindowFullscreenTier::Normal;
+        }
+        let m = mi.rcMonitor;
+        let covers_monitor = win_rc.left <= m.left
+            && win_rc.top <= m.top
+            && win_rc.right >= m.right
+            && win_rc.bottom >= m.bottom;
+
+        if !covers_monitor {
+            return WindowFullscreenTier::Normal;
+        }
+
+        // Standard maximized window (has WS_CAPTION + WS_MAXIMIZE): normal window!
+        if has_caption && is_zoomed {
+            return WindowFullscreenTier::Normal;
+        }
+
+        // 3. True fullscreen window (video / browser F11 / borderless game).
+        // Distinguish Games (hide TopBar & silence Dock) from Videos/Browsers/Apps (keep TopBar above!).
+        // NOTE: Intentionally does NOT treat hidden cursor (CURSOR_SHOWING==0) as a game, because
+        // fullscreen video players auto-hide the mouse after 3s which would cause TopBar to flicker!
+        if is_likely_game_window(fg, &cls, custom_game_exes) {
+            return WindowFullscreenTier::GameFullscreen;
+        }
+
+        WindowFullscreenTier::BorderlessFullscreen
+    }
+}
+
+fn is_likely_game_window(hwnd: HWND, cls: &str, custom_game_exes: &[String]) -> bool {
+    let exe_lower = get_window_exe_path_lower(hwnd);
+    let exe_file = exe_lower
+        .as_deref()
+        .and_then(|p| std::path::Path::new(p).file_name().and_then(|s| s.to_str()))
+        .unwrap_or("");
+
+    // Signal A: User explicitly added this executable to the Game Do-Not-Disturb list
+    if !exe_file.is_empty() && custom_game_exes.iter().any(|g| g == exe_file) {
+        return true;
+    }
+
+    // Known browsers, IDEs, and media players are NEVER games (even if borderless fullscreen!)
+    const NON_GAME_EXES: &[&str] = &[
+        "chrome.exe",
+        "msedge.exe",
+        "firefox.exe",
+        "brave.exe",
+        "opera.exe",
+        "vivaldi.exe",
+        "arc.exe",
+        "potplayermini64.exe",
+        "potplayermini.exe",
+        "vlc.exe",
+        "mpv.exe",
+        "bilibili.exe",
+        "quark.exe",
+        "quarkcloud.exe",
+        "qqplayer.exe",
+        "qqlive.exe",
+        "iqiyiclient.exe",
+        "youkuclient.exe",
+        "video.ui.exe",
+        "wmplayer.exe",
+        "kodi.exe",
+        "code.exe",
+        "cursor.exe",
+        "antigravity.exe",
+        "powerpnt.exe",
+        "wps.exe",
+        "obs64.exe",
+    ];
+    if !exe_file.is_empty() && NON_GAME_EXES.contains(&exe_file) {
+        return false;
+    }
+
+    // Signal B: Well-known game engine top-level window classes (Source/Unreal/Unity/SDL/CryEngine/GLFW/Riot)
+    const GAME_WINDOW_CLASSES: &[&str] = &[
+        "Valve001",
+        "UnrealWindow",
+        "LaunchUnrealUWindowsClient",
+        "UnityWndClass",
+        "SDL_app",
+        "CryENGINE",
+        "GLFW30",
+        "RiotWindowClass",
+        "Direct3DWindowClass",
+        "TGameWindow",
+        "CrossFire",
+        "D3DProxyWindow",
+        "Frostbite",
+        "REDengine",
+    ];
+    if GAME_WINDOW_CLASSES.iter().any(|c| cls.eq_ignore_ascii_case(c)) {
+        return true;
+    }
+
+    // Signal C: Executable lives inside well-known game library directories.
+    if let Some(ref full) = exe_lower {
+        const GAME_PATH_MARKERS: &[&str] = &[
+            "\\steamapps\\",
+            "\\epic games\\",
+            "\\riot games\\",
+            "\\wegameapps\\",
+            "\\5earena\\",
+            "\\blizzard\\",
+            "\\battle.net\\",
+            "\\ubisoft\\",
+            "\\ea games\\",
+            "\\origin games\\",
+            "\\xboxgames\\",
+            "\\mihoyo\\",
+            "\\hoyoverse\\",
+            "\\genshin impact\\",
+            "\\star rail\\",
+            "\\wuthering waves\\",
+            "\\perfect world\\",
+            "\\tgp\\",
+            "\\gog galaxy\\games\\",
+            "\\minecraft\\",
+        ];
+        if GAME_PATH_MARKERS.iter().any(|m| full.contains(m)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn get_window_exe_path_lower(hwnd: HWND) -> Option<String> {
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = vec![0u16; MAX_PATH as usize * 2];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        if ok && len > 0 {
+            Some(String::from_utf16_lossy(&buf[..len as usize]).to_lowercase())
+        } else {
+            None
+        }
+    }
+}
+
+/// Reads Windows 11 `AppsUseLightTheme` (`true` = Light theme, `false` = Dark theme).
+pub fn is_system_light_theme() -> bool {
+    unsafe {
+        let mut val: u32 = 0;
+        let mut size: u32 = std::mem::size_of::<u32>() as u32;
+        let st = RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut val as *mut u32 as *mut c_void),
+            Some(&mut size),
+        );
+        if st == ERROR_SUCCESS {
+            val != 0
+        } else {
+            false
+        }
+    }
+}
+
+/// Samples a 1px horizontal screen strip just below the Top Menu Bar (`y_px`) in < 0.15ms
+/// to measure real-time background luminance (`0.0` = pure black, `1.0` = pure white) with
+/// ZERO feedback loop from the Top Menu Bar itself.
+pub fn sample_screen_strip_luma(mon_rect: RECT, y_px: i32) -> Option<f32> {
+    let w = (mon_rect.right - mon_rect.left).max(0);
+    if w < 32 || mon_rect.bottom <= mon_rect.top {
+        return None;
+    }
+    let y = y_px.clamp(mon_rect.top, mon_rect.bottom - 1);
+    unsafe {
+        let screen_dc = GetDC(None);
+        if screen_dc.is_invalid() {
+            return None;
+        }
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc.is_invalid() {
+            ReleaseDC(None, screen_dc);
+            return None;
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -1, // top-down single row
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let Ok(hbmp) = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            let _ = DeleteDC(mem_dc);
+            ReleaseDC(None, screen_dc);
+            return None;
+        };
+        if bits.is_null() {
+            let _ = DeleteObject(hbmp);
+            let _ = DeleteDC(mem_dc);
+            ReleaseDC(None, screen_dc);
+            return None;
+        }
+
+        let old = SelectObject(mem_dc, hbmp);
+        let blt_ok = BitBlt(mem_dc, 0, 0, w, 1, screen_dc, mon_rect.left, y, SRCCOPY).is_ok();
+        let luma = if blt_ok {
+            let row = std::slice::from_raw_parts(bits as *const u8, (w as usize) * 4);
+            let samples = 24usize;
+            let margin = (w as usize / 24).max(4);
+            let span = (w as usize).saturating_sub(margin * 2).max(1);
+            let mut sum = 0.0f32;
+            for i in 0..samples {
+                let x = (margin + (i * span) / samples).min(w as usize - 1);
+                let base = x * 4;
+                let b = row[base] as f32 / 255.0;
+                let g = row[base + 1] as f32 / 255.0;
+                let r = row[base + 2] as f32 / 255.0;
+                sum += 0.299 * r + 0.587 * g + 0.114 * b;
+            }
+            Some((sum / samples as f32).clamp(0.0, 1.0))
+        } else {
+            None
+        };
+
+        let _ = SelectObject(mem_dc, old);
+        let _ = DeleteObject(hbmp);
+        let _ = DeleteDC(mem_dc);
+        ReleaseDC(None, screen_dc);
+        luma
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Recycle Bin, Custom Folder Shell Actions, Keep Awake (Caffeine), DND & TaskView
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RecycleBinStatus {
+    pub item_count: u64,
+    pub total_bytes: u64,
+}
+
+impl RecycleBinStatus {
+    pub fn is_empty(&self) -> bool {
+        self.item_count == 0
+    }
+}
+
+pub fn format_bytes_human(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
+/// Fast (< 0.2ms) query of Windows Recycle Bin item count and size.
+pub fn query_recycle_bin() -> RecycleBinStatus {
+    unsafe {
+        let mut info = SHQUERYRBINFO {
+            cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
+            i64Size: 0,
+            i64NumItems: 0,
+        };
+        if SHQueryRecycleBinW(None, &mut info).is_ok() {
+            RecycleBinStatus {
+                item_count: info.i64NumItems.max(0) as u64,
+                total_bytes: info.i64Size.max(0) as u64,
+            }
+        } else {
+            RecycleBinStatus::default()
+        }
+    }
+}
+
+pub fn open_recycle_bin() {
+    crate::shortcuts::launch_shortcut(Path::new("shell:RecycleBinFolder"), false);
+}
+
+/// Empties the Recycle Bin on a background thread (with standard Windows confirmation/progress
+/// if needed, never blocking DeskPad UI) and posts `done_msg` back to `notify_hwnd`.
+pub fn empty_recycle_bin_async(notify_hwnd: HWND, done_msg: u32) {
+    let raw_hwnd = notify_hwnd.0 as isize;
+    std::thread::spawn(move || {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let _ = SHEmptyRecycleBinW(None, None, 0);
+            CoUninitialize();
+            if raw_hwnd != 0 {
+                let _ = PostMessageW(HWND(raw_hwnd as *mut _), done_msg, WPARAM(0), LPARAM(0));
+            }
+        }
+    });
+}
+
+fn build_double_null_path_list(paths: &[PathBuf]) -> Vec<u16> {
+    let mut out = Vec::new();
+    for p in paths {
+        out.extend(p.as_os_str().encode_wide());
+        out.push(0);
+    }
+    out.push(0);
+    out
+}
+
+/// Sends files/folders safely to Windows Recycle Bin (`FO_DELETE | FOF_ALLOWUNDO`) on a worker thread.
+pub fn recycle_files_async(paths: Vec<PathBuf>, notify_hwnd: HWND, done_msg: u32) {
+    if paths.is_empty() {
+        return;
+    }
+    let raw_hwnd = notify_hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let from_buf = build_double_null_path_list(&paths);
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let mut op = SHFILEOPSTRUCTW {
+                hwnd: HWND::default(),
+                wFunc: FO_DELETE,
+                pFrom: PCWSTR(from_buf.as_ptr()),
+                pTo: PCWSTR::null(),
+                fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT).0 as u16,
+                fAnyOperationsAborted: false.into(),
+                hNameMappings: std::ptr::null_mut(),
+                lpszProgressTitle: PCWSTR::null(),
+            };
+            let _ = SHFileOperationW(&mut op);
+            CoUninitialize();
+            if raw_hwnd != 0 {
+                let _ = PostMessageW(HWND(raw_hwnd as *mut _), done_msg, WPARAM(0), LPARAM(0));
+            }
+        }
+    });
+}
+
+/// Moves or copies dropped files directly into a pinned Dock folder (`SHFileOperationW` on a worker thread).
+/// Standard Explorer semantics: same volume moves unless `force_copy` is true; cross-volume copies.
+pub fn move_or_copy_files_to_folder_async(
+    paths: Vec<PathBuf>,
+    dest_folder: PathBuf,
+    force_copy: bool,
+) {
+    if paths.is_empty() || !dest_folder.is_dir() {
+        return;
+    }
+    std::thread::spawn(move || {
+        // Filter out dropping the folder into itself or a parent into its own descendant
+        let dest_lower = dest_folder.to_string_lossy().to_lowercase();
+        let valid: Vec<PathBuf> = paths
+            .into_iter()
+            .filter(|p| {
+                let pl = p.to_string_lossy().to_lowercase();
+                pl != dest_lower && !dest_lower.starts_with(&format!("{}\\", pl))
+            })
+            .collect();
+        if valid.is_empty() {
+            return;
+        }
+        let same_drive = valid.first().and_then(|p| p.components().next())
+            == dest_folder.components().next();
+        let func = if !force_copy && same_drive {
+            FO_MOVE
+        } else {
+            FO_COPY
+        };
+        let from_buf = build_double_null_path_list(&valid);
+        let to_buf = build_double_null_path_list(&[dest_folder]);
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let mut op = SHFILEOPSTRUCTW {
+                hwnd: HWND::default(),
+                wFunc: func,
+                pFrom: PCWSTR(from_buf.as_ptr()),
+                pTo: PCWSTR(to_buf.as_ptr()),
+                fFlags: FOF_ALLOWUNDO.0 as u16,
+                fAnyOperationsAborted: false.into(),
+                hNameMappings: std::ptr::null_mut(),
+                lpszProgressTitle: PCWSTR::null(),
+            };
+            let _ = SHFileOperationW(&mut op);
+            CoUninitialize();
+        }
+    });
+}
+
+/// Opens the modern Windows 11 folder picker dialog (`IFileOpenDialog` + `FOS_PICKFOLDERS`)
+/// on a dedicated STA thread and invokes `on_picked` by posting a path result cleanly.
+pub fn pick_folder_dialog() -> Option<PathBuf> {
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let opts = dialog.GetOptions().ok()?;
+        let _ = dialog.SetOptions(opts | FOS_PICKFOLDERS | FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM);
+        let _ = dialog.SetTitle(w!("选择要固定到程序坞的文件夹"));
+        if dialog.Show(None).is_err() {
+            return None;
+        }
+        let item = dialog.GetResult().ok()?;
+        let raw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let s = raw.to_string().ok();
+        CoTaskMemFree(Some(raw.0 as *const _));
+        s.map(PathBuf::from).filter(|p| p.is_dir())
+    }
+}
+
+/// Reveals a file or folder selected inside Windows Explorer (`explorer.exe /select,"path"`).
+pub fn reveal_in_explorer(path: &Path) {
+    crate::shortcuts::reveal_in_explorer(path);
+}
+
+/// Triggers Windows 11 Task View (`Win + Tab`) cleanly for Hot Corners.
+pub fn trigger_task_view() {
+    let inputs = [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_LWIN,
+                    ..Default::default()
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_TAB,
+                    ..Default::default()
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_TAB,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    ..Default::default()
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_LWIN,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    ..Default::default()
+                },
+            },
+        },
+    ];
+    unsafe {
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+/// macOS Caffeine / Amphetamine style Keep-Awake: zero polling, single kernel thread flag.
+/// Always cleared automatically on DeskPad exit!
+pub fn set_keep_awake(enabled: bool) {
+    KEEP_AWAKE_ACTIVE.store(enabled, Ordering::SeqCst);
+    unsafe {
+        if enabled {
+            let _ = SetThreadExecutionState(
+                ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED,
+            );
+        } else {
+            let _ = SetThreadExecutionState(ES_CONTINUOUS);
+        }
+    }
+}
+
+pub fn is_keep_awake_active() -> bool {
+    KEEP_AWAKE_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Queries live Windows 11 Do Not Disturb / Focus Assist state via kernel WNF (zero polling, <0.05ms).
+pub fn query_do_not_disturb() -> bool {
+    unsafe {
+        let mut stamp = 0u32;
+        let mut profile = 0u32;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let st = NtQueryWnfStateData(
+            &WNF_SHEL_QUIETHOURS_ACTIVE_PROFILE_CHANGED,
+            std::ptr::null(),
+            std::ptr::null(),
+            &mut stamp,
+            &mut profile as *mut u32 as *mut c_void,
+            &mut size,
+        );
+        if st == 0 && size >= 4 {
+            return profile != 0;
+        }
+        // Fallback: check global toast setting
+        let mut toast_enabled: u32 = 1;
+        let mut rsize: u32 = std::mem::size_of::<u32>() as u32;
+        let rst = RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings"),
+            w!("NOC_GLOBAL_SETTING_TOASTS_ENABLED"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut toast_enabled as *mut u32 as *mut c_void),
+            Some(&mut rsize),
+        );
+        rst == ERROR_SUCCESS && toast_enabled == 0
+    }
+}
+
+/// Toggles Windows 11 native Do Not Disturb (`WNF_SHEL_QUIETHOURS_ACTIVE_PROFILE_CHANGED` profile 1 = Priority Only / DND)
+/// with automatic registry fallback if WNF update is restricted. Returns the resulting DND state.
+pub fn set_do_not_disturb(enabled: bool) -> bool {
+    let profile: u32 = if enabled { 1 } else { 0 };
+    unsafe {
+        let st = NtUpdateWnfStateData(
+            &WNF_SHEL_QUIETHOURS_ACTIVE_PROFILE_CHANGED,
+            &profile as *const u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            0,
+        );
+        if st == 0 {
+            return query_do_not_disturb();
+        }
+        // Fallback: global toast toggle
+        let val: u32 = if enabled { 0 } else { 1 };
+        let _ = RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings"),
+            w!("NOC_GLOBAL_SETTING_TOASTS_ENABLED"),
+            REG_DWORD.0,
+            Some(&val as *const u32 as *const c_void),
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+    enabled
+}

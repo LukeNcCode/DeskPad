@@ -1,0 +1,19 @@
+# Rust build outputs
+/target/
+**/*.rs.bk
+
+# Packaged installers (uploaded to GitHub Releases instead of tracked in Git)
+/dist/
+*.exe
+*.msi
+*.msix
+
+# OS & editor junk
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.tmp
+*.log
