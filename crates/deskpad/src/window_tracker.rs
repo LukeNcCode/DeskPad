@@ -1,15 +1,24 @@
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicIsize, Ordering};
 
 use windows::core::PWSTR;
-use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, MAX_PATH, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, CloseHandle, HANDLE, HWND, LPARAM, MAX_PATH, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetApplicationUserModelId(
+        hprocess: HANDLE,
+        application_user_model_id_length: *mut u32,
+        application_user_model_id: *mut u16,
+    ) -> i32;
+}
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, DeregisterShellHookWindow, EnumWindows,
     GA_ROOTOWNER, GCLP_HICON, GCLP_HICONSM, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW,
@@ -47,6 +56,9 @@ pub struct RunningAppGroup {
     pub match_key: String,
     pub name: String,
     pub exe_path: Option<PathBuf>,
+    /// Native lowercase Windows `AppUserModelID` (`SHGetPropertyStoreForWindow` / MSIX process AUMID),
+    /// used to unify launcher+child processes and separate distinct PWAs / UWP apps cleanly.
+    pub aumid: Option<String>,
     pub windows: Vec<TrackedWindow>,
     pub is_foreground: bool,
 }
@@ -142,19 +154,20 @@ unsafe extern "system" fn window_event_proc(
 
 /// Enumerates all Win11 taskbar-eligible application windows, accurately filtering out
 /// cloaked UWP hosts, tool windows, shell windows, and DeskPad itself.
+/// Automatically unifies simultaneous launcher + runtime processes of the same app (e.g.
+/// `douyin_launcher.exe` + `4.8.0\douyin.exe`, `Steam.exe` + `steamwebhelper.exe`) via AUMID
+/// and canonical app-root identity while keeping distinct PWAs and UWP apps cleanly separated!
 pub fn enumerate_running_apps(own_pid: u32) -> Vec<RunningAppGroup> {
     struct EnumCtx {
         own_pid: u32,
         fg_hwnd: HWND,
         groups: Vec<RunningAppGroup>,
-        key_to_idx: HashMap<String, usize>,
     }
 
     let mut ctx = EnumCtx {
         own_pid,
         fg_hwnd: unsafe { GetForegroundWindow() },
         groups: Vec::new(),
-        key_to_idx: HashMap::new(),
     };
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -169,16 +182,7 @@ pub fn enumerate_running_apps(own_pid: u32) -> Vec<RunningAppGroup> {
         }
 
         let exe_path = get_window_exe_path(hwnd);
-        let match_key = exe_path
-            .as_ref()
-            .map(|p| p.to_string_lossy().to_lowercase())
-            .unwrap_or_else(|| format!("hwnd:{}", hwnd.0 as usize));
-
-        let app_name = exe_path
-            .as_ref()
-            .and_then(|p| p.file_stem().and_then(|s| s.to_str()).map(String::from))
-            .unwrap_or_else(|| title.clone());
-
+        let aumid = get_window_aumid(hwnd, exe_path.as_deref());
         let is_fg = hwnd == ctx.fg_hwnd;
         let minimized = IsIconic(hwnd).as_bool();
         let tw = TrackedWindow {
@@ -188,24 +192,7 @@ pub fn enumerate_running_apps(own_pid: u32) -> Vec<RunningAppGroup> {
             is_foreground: is_fg,
         };
 
-        if let Some(&idx) = ctx.key_to_idx.get(&match_key) {
-            let g = &mut ctx.groups[idx];
-            if is_fg {
-                g.is_foreground = true;
-            }
-            g.windows.push(tw);
-        } else {
-            let idx = ctx.groups.len();
-            ctx.key_to_idx.insert(match_key.clone(), idx);
-            ctx.groups.push(RunningAppGroup {
-                match_key,
-                name: app_name,
-                exe_path,
-                windows: vec![tw],
-                is_foreground: is_fg,
-            });
-        }
-
+        insert_window_into_groups(&mut ctx.groups, tw, exe_path, aumid);
         BOOL(1)
     }
 
@@ -217,6 +204,185 @@ pub fn enumerate_running_apps(own_pid: u32) -> Vec<RunningAppGroup> {
     }
 
     ctx.groups
+}
+
+fn is_multi_app_host_exe(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| {
+            let l = n.to_ascii_lowercase();
+            l == "applicationframehost.exe" || l == "wwahost.exe"
+        })
+        .unwrap_or(false)
+}
+
+fn is_browser_pwa_aumid(aumid: &str) -> bool {
+    aumid.contains("._crx_") || aumid.contains("_crx_")
+}
+
+/// Inserts a discovered taskbar window into `groups`, unifying multi-process windows belonging
+/// to the same application (same AUMID, same exe, or same app install root + launcher/helper)
+/// while keeping distinct PWAs and UWP apps cleanly separated.
+pub(crate) fn insert_window_into_groups(
+    groups: &mut Vec<RunningAppGroup>,
+    tw: TrackedWindow,
+    exe_path: Option<PathBuf>,
+    aumid: Option<String>,
+) {
+    let exe_lower = exe_path
+        .as_ref()
+        .map(|p| p.to_string_lossy().to_lowercase());
+    let w_multi_host = exe_path
+        .as_deref()
+        .map(is_multi_app_host_exe)
+        .unwrap_or(false);
+
+    let matched_idx = groups.iter().position(|g| {
+        // 1. Explicit AppUserModelID match/conflict check (Gold Standard)
+        if let (Some(ga), Some(wa)) = (g.aumid.as_deref(), aumid.as_deref()) {
+            return ga == wa;
+        }
+        // Protect distinct browser PWAs from merging into the host browser (or vice versa)
+        if aumid.as_deref().map(is_browser_pwa_aumid).unwrap_or(false)
+            || g.aumid.as_deref().map(is_browser_pwa_aumid).unwrap_or(false)
+        {
+            return false;
+        }
+        // Protect distinct UWP apps under ApplicationFrameHost when only one side has AUMID
+        let g_multi_host = g
+            .exe_path
+            .as_deref()
+            .map(is_multi_app_host_exe)
+            .unwrap_or(false);
+        if (w_multi_host || g_multi_host) && (g.aumid.is_some() != aumid.is_some()) {
+            return false;
+        }
+        // 2. Exact executable path match
+        if let (Some(ref gl), Some(wl)) = (
+            g.exe_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_lowercase()),
+            exe_lower.as_deref(),
+        ) {
+            if gl == wl {
+                return true;
+            }
+        }
+        // 3. Universal multi-process same-app match (e.g. douyin_launcher.exe + 4.8.0\douyin.exe,
+        //    Steam.exe + steamwebhelper.exe, Update.exe + Discord.exe)
+        if let (Some(ge), Some(we)) = (g.exe_path.as_deref(), exe_path.as_deref()) {
+            return crate::dock_config::are_same_app_exes(
+                ge,
+                g.aumid.as_deref(),
+                we,
+                aumid.as_deref(),
+            );
+        }
+        false
+    });
+
+    if let Some(idx) = matched_idx {
+        let g = &mut groups[idx];
+        if tw.is_foreground {
+            g.is_foreground = true;
+        }
+        if g.aumid.is_none() && aumid.is_some() {
+            g.aumid = aumid;
+        }
+        // If this group was created from a launcher/helper window (e.g. douyin_launcher.exe)
+        // and the real main app window (e.g. 4.8.0\douyin.exe) just arrived, promote the main exe!
+        if let (Some(cur_exe), Some(new_exe)) = (g.exe_path.as_deref(), exe_path.as_deref()) {
+            if crate::dock_config::is_launcher_or_helper_exe(cur_exe)
+                && !crate::dock_config::is_launcher_or_helper_exe(new_exe)
+            {
+                if !g.match_key.starts_with("aumid:") {
+                    g.match_key = new_exe.to_string_lossy().to_lowercase();
+                }
+                if let Some(stem) = new_exe.file_stem().and_then(|s| s.to_str()) {
+                    g.name = stem.to_string();
+                }
+                g.exe_path = Some(new_exe.to_path_buf());
+            }
+        }
+        g.windows.push(tw);
+        return;
+    }
+
+    let use_aumid_key = aumid
+        .as_deref()
+        .map(|a| w_multi_host || is_browser_pwa_aumid(a))
+        .unwrap_or(false);
+    let match_key = if use_aumid_key {
+        format!("aumid:{}", aumid.as_deref().unwrap_or_default())
+    } else {
+        exe_lower.unwrap_or_else(|| format!("hwnd:{}", tw.hwnd.0 as usize))
+    };
+
+    let app_name = if use_aumid_key && !tw.title.is_empty() {
+        tw.title.clone()
+    } else {
+        exe_path
+            .as_ref()
+            .and_then(|p| p.file_stem().and_then(|s| s.to_str()).map(String::from))
+            .unwrap_or_else(|| tw.title.clone())
+    };
+
+    let is_fg = tw.is_foreground;
+    groups.push(RunningAppGroup {
+        match_key,
+        name: app_name,
+        exe_path,
+        aumid,
+        windows: vec![tw],
+        is_foreground: is_fg,
+    });
+}
+
+/// Queries the native Windows 11 `AppUserModelID` for a window:
+/// 1. Window-level `SHGetPropertyStoreForWindow` (`PKEY_APP_USER_MODEL_ID`) — covers PWAs, Electron,
+///    Squirrel, UWP (`ApplicationFrameHost`), Douyin, Office, and custom taskbar grouping.
+/// 2. Process-level `GetApplicationUserModelId` fallback — covers packaged MSIX/Store Win32 apps.
+pub fn get_window_aumid(hwnd: HWND, exe_path: Option<&Path>) -> Option<String> {
+    unsafe {
+        if let Ok(store) = SHGetPropertyStoreForWindow::<_, IPropertyStore>(hwnd) {
+            if let Ok(pv) = store.GetValue(&crate::dock_config::PKEY_APP_USER_MODEL_ID) {
+                let s = pv.to_string().trim().to_ascii_lowercase();
+                if !s.is_empty() {
+                    return Some(s);
+                }
+            }
+        }
+
+        // Skip process-level AUMID for ApplicationFrameHost (shared UWP shell host)
+        if exe_path.map(is_multi_app_host_exe).unwrap_or(false) {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return None;
+        };
+        let mut len: u32 = 0;
+        let rc = GetApplicationUserModelId(handle, &mut len, std::ptr::null_mut());
+        // ERROR_INSUFFICIENT_BUFFER (122) returns the required character count including NUL
+        let res = if rc == 122 && len > 1 && len <= 512 {
+            let mut buf = vec![0u16; len as usize];
+            if GetApplicationUserModelId(handle, &mut len, buf.as_mut_ptr()) == 0 {
+                let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                let s = String::from_utf16_lossy(&buf[..nul]).trim().to_ascii_lowercase();
+                if s.is_empty() { None } else { Some(s) }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let _ = CloseHandle(handle);
+        res
+    }
 }
 
 fn is_taskbar_window(hwnd: HWND, own_pid: u32) -> bool {

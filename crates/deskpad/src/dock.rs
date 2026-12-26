@@ -82,6 +82,7 @@ use crate::tray_proxy::{
     TrayClickResult, TrayIconId, TrayIconItem, TrayMouseEvent, TrayProxy, WM_TRAY_ALERT,
     WM_TRAY_ICONS_CHANGED,
 };
+use crate::updater::{self, WM_UPDATE_STATE_CHANGED};
 use crate::window_tracker::{self, RunningAppGroup, TrackedWindow, WM_DOCK_WINDOWS_CHANGED, WindowTracker};
 
 const DOCK_CLASS: PCWSTR = w!("DeskPad_LiquidGlass_Dock_v3");
@@ -97,6 +98,8 @@ const DOCK_TRAY_ZORDER_TIMER: usize = 106;
 const DOCK_SERVICES_INIT_TIMER: usize = 107;
 const DOCK_WAKE_RECOVERY_TIMER: usize = 108;
 const DOCK_LAUNCH_FOCUS_TIMER: usize = 109;
+const DOCK_TRAY_RECOVER_TIMER: usize = 110;
+const DOCK_UPDATE_CHECK_TIMER: usize = 111;
 
 const WM_TRASH_UPDATED: u32 = WM_APP + 55;
 const WM_FOLDER_PICKED: u32 = WM_APP + 56;
@@ -164,6 +167,7 @@ struct DockAppEntry {
     is_folder: bool,
     is_separator: bool,
     launch_path: Option<PathBuf>,
+    aumid: Option<String>,
     windows: Vec<TrackedWindow>,
     is_foreground: bool,
     hover: Spring1D,
@@ -176,6 +180,7 @@ enum HitZone {
     Launchpad,
     LaunchpadDivider,
     App(usize),
+    RunningDivider,
     TrashDivider,
     Trash,
     TrayPeek,
@@ -192,6 +197,7 @@ struct DockLayoutRects {
     launchpad: D2D_RECT_F,
     launchpad_divider: Option<D2D_RECT_F>,
     apps: Vec<D2D_RECT_F>,
+    running_divider: Option<D2D_RECT_F>,
     trash_divider: Option<D2D_RECT_F>,
     trash: Option<D2D_RECT_F>,
     divider2_x: f32,
@@ -249,6 +255,9 @@ struct DockDrag {
     cur_y: f32,
     active: bool,
     detaching: bool,
+    /// True when an unpinned running app crossed left over the auto-appearing RunningDivider
+    /// and is targeting the tail of the pinned section (right after the last pinned item).
+    pin_at_tail: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -320,11 +329,13 @@ pub struct LiquidGlassDock {
     unpinned_order: Vec<String>,
     icon_cache: HashMap<String, IconPixels>,
     resolved_icon_paths: HashMap<String, PathBuf>,
+    resolved_aumids: HashMap<String, Option<String>>,
     status: SystemStatus,
     hover: Option<HitZone>,
     hover_since: Option<Instant>,
     launchpad_hover: Spring1D,
     launchpad_div_hover: Spring1D,
+    running_div_hover: Spring1D,
     trash_div_hover: Spring1D,
     trash_hover: Spring1D,
     trash_bounce_t: f32,
@@ -341,6 +352,8 @@ pub struct LiquidGlassDock {
 
     // Zero-injection Shell_TrayWnd system tray proxy + pinned Dock tray icons
     tray_proxy: Option<Box<TrayProxy>>,
+    last_tray_auto_recover: Option<Instant>,
+    last_auto_update_check: Option<Instant>,
     win_key_hook: Option<WinKeyHook>,
     tray_icons: Vec<TrayIconItem>,
     pinned_tray_icons: Vec<TrayIconItem>,
@@ -592,11 +605,13 @@ impl LiquidGlassDock {
                 unpinned_order: Vec::new(),
                 icon_cache,
                 resolved_icon_paths: HashMap::new(),
+                resolved_aumids: HashMap::new(),
                 status,
                 hover: None,
                 hover_since: None,
                 launchpad_hover: Spring1D::new(0.0),
                 launchpad_div_hover: Spring1D::new(0.0),
+                running_div_hover: Spring1D::new(0.0),
                 trash_div_hover: Spring1D::new(0.0),
                 trash_hover: Spring1D::new(0.0),
                 trash_bounce_t: 0.0,
@@ -609,6 +624,8 @@ impl LiquidGlassDock {
                 fs_first_tap_at: None,
                 fs_lifted_since_tap: false,
                 tray_proxy,
+                last_tray_auto_recover: None,
+                last_auto_update_check: None,
                 win_key_hook,
                 tray_icons: Vec::new(),
                 pinned_tray_icons: Vec::new(),
@@ -675,6 +692,8 @@ impl LiquidGlassDock {
             if enable_tray_proxy {
                 let _ = SetTimer(dock_hwnd, DOCK_TRAY_INIT_TIMER, 450, None);
                 let _ = SetTimer(dock_hwnd, DOCK_SERVICES_INIT_TIMER, 1200, None);
+                // Non-blocking background update check 15s after startup (zero logon impact!)
+                let _ = SetTimer(dock_hwnd, DOCK_UPDATE_CHECK_TIMER, 15_000, None);
             }
 
             Ok(dock)
@@ -1106,6 +1125,7 @@ impl LiquidGlassDock {
             let cx = (self.mon_rect.left + self.mon_rect.right) / 2;
             if let Some(ref mut f) = self.flyout {
                 f.set_settings_config(self.config.clone());
+                f.set_update_snapshot(updater::get_snapshot());
                 f.open(
                     FlyoutKind::Settings,
                     FlyoutAnchorEdge::Top,
@@ -1156,9 +1176,10 @@ impl LiquidGlassDock {
         self.config.find_matching_pinned_key(path)
     }
 
-    /// Pins an app directly from Launchpad right-click into the Dock.
+    /// Pins an app directly from Launchpad right-click into the Left Pinned App Zone of the Dock
+    /// (strictly before any right-zone divider/folder such as Downloads + Trash).
     pub fn pin_path_from_launchpad(&mut self, path: &Path, display_name: &str) -> bool {
-        let insert_idx = self.config.pinned.len();
+        let insert_idx = self.left_pinned_len();
         if self
             .config
             .pin_from_path_with_name(path, Some(display_name), insert_idx)
@@ -1338,17 +1359,17 @@ impl LiquidGlassDock {
             .map(|a| (a.key.clone(), (a.hover, a.bounce_t, a.bounce_launch)))
             .collect();
 
-        let mut next_apps = Vec::new();
+        let mut pinned_entries = Vec::with_capacity(self.config.pinned.len());
 
         // 1. Pinned apps & custom category dividers in exact saved order
         let mut pinned_runs: Vec<Option<RunningAppGroup>> = Vec::with_capacity(self.config.pinned.len());
-        let mut pinned_resolved: Vec<(PathBuf, Option<PathBuf>, bool, bool)> =
+        let mut pinned_resolved: Vec<(PathBuf, Option<PathBuf>, Option<String>, bool, bool)> =
             Vec::with_capacity(self.config.pinned.len());
 
         for p in &self.config.pinned {
             if p.is_divider() {
                 pinned_runs.push(None);
-                pinned_resolved.push((PathBuf::new(), None, false, true));
+                pinned_resolved.push((PathBuf::new(), None, None, false, true));
                 continue;
             }
             let live_launch = app_vault::resolve_live_path(&p.launch_path);
@@ -1364,33 +1385,74 @@ impl LiquidGlassDock {
                 _ => live_launch,
             };
             let is_folder = effective_launch.is_dir();
+            let pinned_aumid = if is_folder {
+                None
+            } else if let Some(ref a) = p.aumid {
+                let s = a.trim().to_ascii_lowercase();
+                if s.is_empty() { None } else { Some(s) }
+            } else {
+                // Lazily resolve & cache `.lnk` AUMID once for existing saved pins (e.g. Douyin / Discord / PWAs)
+                let launch_for_aumid = effective_launch.clone();
+                self.resolved_aumids
+                    .entry(p.match_key.clone())
+                    .or_insert_with(|| {
+                        crate::dock_config::resolve_lnk_aumid(&p.launch_path)
+                            .or_else(|| crate::dock_config::resolve_lnk_aumid(&launch_for_aumid))
+                    })
+                    .clone()
+            };
+
             let run = if is_folder {
                 None
             } else {
-                let live_launch_key = effective_launch.to_string_lossy().to_lowercase();
-                let live_target_key = live_target
-                    .as_ref()
-                    .map(|e| e.to_string_lossy().to_lowercase());
-
-                running_map
-                    .remove(&p.match_key)
-                    .or_else(|| {
-                        live_target_key
-                            .as_ref()
-                            .and_then(|k| running_map.remove(k))
-                    })
-                    .or_else(|| running_map.remove(&live_launch_key))
+                let aumid_conflicts = |cand_aumid: Option<&str>| -> bool {
+                    matches!(
+                        (pinned_aumid.as_deref(), cand_aumid),
+                        (Some(pa), Some(ca)) if pa != ca
+                    )
+                };
+                // Pass 1a: exact native Windows AppUserModelID match (Gold Standard!)
+                let by_aumid = pinned_aumid.as_deref().and_then(|pa| {
+                    running_map
+                        .iter()
+                        .find(|(_, g)| g.aumid.as_deref() == Some(pa))
+                        .map(|(k, _)| k.clone())
+                        .and_then(|k| running_map.remove(&k))
+                });
+                by_aumid.or_else(|| {
+                    let live_launch_key = effective_launch.to_string_lossy().to_lowercase();
+                    let live_target_key = live_target
+                        .as_ref()
+                        .map(|e| e.to_string_lossy().to_lowercase());
+                    let take_if_compatible =
+                        |map: &mut HashMap<String, RunningAppGroup>, key: &str| {
+                            if let Some(g) = map.get(key) {
+                                if !aumid_conflicts(g.aumid.as_deref()) {
+                                    return map.remove(key);
+                                }
+                            }
+                            None
+                        };
+                    take_if_compatible(&mut running_map, &p.match_key)
+                        .or_else(|| {
+                            live_target_key
+                                .as_deref()
+                                .and_then(|k| take_if_compatible(&mut running_map, k))
+                        })
+                        .or_else(|| take_if_compatible(&mut running_map, &live_launch_key))
+                })
             };
 
             pinned_runs.push(run);
-            pinned_resolved.push((effective_launch, live_target, is_folder, false));
+            pinned_resolved.push((effective_launch, live_target, pinned_aumid, is_folder, false));
         }
 
-        // Pass 2: universal fallback for Desktop/portable stub launchers (e.g. Firefox's Desktop
-        // `Firefox.exe` stub spawning `C:\Program Files\Mozilla Firefox\firefox.exe`, Squirrel
-        // `Update.exe` shortcuts, or versioned install subdirs) so they NEVER duplicate on the Dock!
+        // Pass 2: universal fallback for launcher/versioned/stub apps (e.g. Douyin `douyin_launcher.exe`
+        // -> `4.8.0\douyin.exe`, Steam -> `steamwebhelper.exe`, Desktop `Firefox.exe`, Squirrel `Update.exe`,
+        // JianyingPro versioned folders) so they NEVER duplicate on the Dock!
         for (idx, p) in self.config.pinned.iter().enumerate() {
-            let (ref effective_launch, ref live_target, is_folder, is_sep) = pinned_resolved[idx];
+            let (ref effective_launch, ref live_target, ref pinned_aumid, is_folder, is_sep) =
+                pinned_resolved[idx];
             if is_sep || is_folder || pinned_runs[idx].is_some() || running_map.is_empty() {
                 continue;
             }
@@ -1398,13 +1460,42 @@ impl LiquidGlassDock {
                 p,
                 effective_launch,
                 live_target.as_deref(),
+                pinned_aumid.as_deref(),
                 &running_map,
             ) {
                 pinned_runs[idx] = running_map.remove(&matched_key);
             }
         }
 
-        for ((p, run), (effective_launch, live_target, is_folder, is_sep)) in self
+        // Pass 3: absorb any remaining companion/helper running group belonging to an already-matched
+        // pinned app (e.g. a startup splash/launcher process alive alongside the main process).
+        if !running_map.is_empty() {
+            for (idx, p) in self.config.pinned.iter().enumerate() {
+                let (ref effective_launch, ref live_target, ref pinned_aumid, is_folder, is_sep) =
+                    pinned_resolved[idx];
+                if is_sep || is_folder || running_map.is_empty() {
+                    continue;
+                }
+                while let Some(extra_key) = find_fallback_running_match(
+                    p,
+                    effective_launch,
+                    live_target.as_deref(),
+                    pinned_aumid.as_deref(),
+                    &running_map,
+                ) {
+                    if let Some(extra) = running_map.remove(&extra_key) {
+                        if let Some(ref mut base) = pinned_runs[idx] {
+                            base.is_foreground |= extra.is_foreground;
+                            base.windows.extend(extra.windows);
+                        } else {
+                            pinned_runs[idx] = Some(extra);
+                        }
+                    }
+                }
+            }
+        }
+
+        for ((p, run), (effective_launch, live_target, pinned_aumid, is_folder, is_sep)) in self
             .config
             .pinned
             .iter()
@@ -1416,13 +1507,14 @@ impl LiquidGlassDock {
                 .copied()
                 .unwrap_or((Spring1D::new(0.0), 0.0, false));
             if is_sep {
-                next_apps.push(DockAppEntry {
+                pinned_entries.push(DockAppEntry {
                     key: p.match_key.clone(),
                     name: p.name.clone(),
                     pinned: true,
                     is_folder: false,
                     is_separator: true,
                     launch_path: None,
+                    aumid: None,
                     windows: Vec::new(),
                     is_foreground: false,
                     hover: hv,
@@ -1450,13 +1542,14 @@ impl LiquidGlassDock {
                 self.resolved_icon_paths
                     .insert(p.match_key.clone(), live_icon_file.clone());
             }
-            next_apps.push(DockAppEntry {
+            pinned_entries.push(DockAppEntry {
                 key: p.match_key.clone(),
                 name: p.name.clone(),
                 pinned: true,
                 is_folder,
                 is_separator: false,
                 launch_path: Some(effective_launch),
+                aumid: pinned_aumid,
                 windows,
                 is_foreground: is_fg,
                 hover: hv,
@@ -1481,6 +1574,7 @@ impl LiquidGlassDock {
             pa.cmp(&pb)
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
+        let mut unpinned_entries = Vec::with_capacity(unpinned.len());
         for g in unpinned {
             if !self.icon_cache.contains_key(&g.match_key) {
                 let px = window_tracker::load_running_app_icon(&g);
@@ -1491,13 +1585,14 @@ impl LiquidGlassDock {
                 .get(&g.match_key)
                 .copied()
                 .unwrap_or((Spring1D::new(0.0), 0.0, false));
-            next_apps.push(DockAppEntry {
+            unpinned_entries.push(DockAppEntry {
                 key: g.match_key.clone(),
                 name: g.name,
                 pinned: false,
                 is_folder: false,
                 is_separator: false,
                 launch_path: g.exe_path,
+                aumid: g.aumid,
                 windows: g.windows,
                 is_foreground: g.is_foreground,
                 hover: hv,
@@ -1505,6 +1600,20 @@ impl LiquidGlassDock {
                 bounce_launch: bl,
             });
         }
+
+        // 3. Divider-driven 3-zone visual assembly:
+        //    [Left Pinned Zone] (┆ auto) [Temp Running Apps] [Right Pinned Zone (starting at rightmost divider)]
+        let right_split = compute_right_pinned_split(
+            &self.config.pinned,
+            self.config.show_launchpad_divider,
+        )
+        .min(pinned_entries.len());
+        let right_pinned = pinned_entries.split_off(right_split);
+        let mut next_apps =
+            Vec::with_capacity(pinned_entries.len() + unpinned_entries.len() + right_pinned.len());
+        next_apps.extend(pinned_entries);
+        next_apps.extend(unpinned_entries);
+        next_apps.extend(right_pinned);
 
         self.apps = next_apps;
         // Periodically GC icon cache & GPU textures for closed unpinned apps so long sessions stay tiny
@@ -1644,6 +1753,142 @@ impl LiquidGlassDock {
         }
     }
 
+    fn left_pinned_len(&self) -> usize {
+        compute_right_pinned_split(&self.config.pinned, self.config.show_launchpad_divider)
+    }
+
+    fn unpinned_count(&self) -> usize {
+        self.apps.iter().filter(|a| !a.pinned).count()
+    }
+
+    /// Maps a visual index in `self.apps` to its exact index in `self.config.pinned` (if pinned).
+    fn pinned_cfg_idx_of_app(&self, app_idx: usize) -> Option<usize> {
+        if !self.apps.get(app_idx)?.pinned {
+            return None;
+        }
+        Some(self.apps[..app_idx].iter().filter(|a| a.pinned).count())
+    }
+
+    /// Maps any visual insertion boundary `0..=self.apps.len()` to the exact `self.config.pinned` index.
+    fn pinned_cfg_insert_idx_for_app_pos(&self, app_pos: usize) -> usize {
+        self.apps[..app_pos.min(self.apps.len())]
+            .iter()
+            .filter(|a| a.pinned)
+            .count()
+    }
+
+    fn is_unpinned_drag_in_left_zone(&self, drag: &DockDrag) -> bool {
+        if drag.kind != DockDragKind::UnpinnedApp {
+            return false;
+        }
+        let left_len = self.left_pinned_len();
+        drag.slot_idx < left_len || (drag.slot_idx == left_len && drag.pin_at_tail)
+    }
+
+    fn is_unpinned_drag_in_right_zone(&self, drag: &DockDrag) -> bool {
+        if drag.kind != DockDragKind::UnpinnedApp {
+            return false;
+        }
+        let left_len = self.left_pinned_len();
+        let unpinned_n = self.unpinned_count();
+        drag.slot_idx >= left_len + unpinned_n
+    }
+
+    fn is_unpinned_drag_pinning(&self, drag: &DockDrag) -> bool {
+        self.is_unpinned_drag_in_left_zone(drag) || self.is_unpinned_drag_in_right_zone(drag)
+    }
+
+    /// Maps a cursor X coordinate (in Dock DIPs) to the exact insertion index inside `self.config.pinned`,
+    /// seamlessly supporting both Left Pinned Zone and Right Pinned Zone across the Temp Running Zone.
+    fn pinned_insert_idx_for_x_dip(&self, x_dip: f32, layout: &DockLayoutRects) -> usize {
+        let mut cfg_i = 0usize;
+        for (idx, &r) in layout.apps.iter().enumerate() {
+            if self.apps.get(idx).map(|a| a.pinned).unwrap_or(false) {
+                if x_dip < (r.left + r.right) * 0.5 {
+                    return cfg_i;
+                }
+                cfg_i += 1;
+            }
+        }
+        cfg_i
+    }
+
+    /// Checks that DeskPad's `Shell_TrayWnd` proxy holds Z-rank #1 (~2µs). If Explorer stole Z-rank #1
+    /// (e.g. after boot/notification/shell action), immediately re-pins Z-rank #1 and schedules a
+    /// debounced `TaskbarCreated` recovery sweep so any background app (e.g. Codex) that registered
+    /// during the brief Explorer takeover is automatically captured!
+    fn guard_tray_zorder(&mut self) {
+        let stolen = self
+            .tray_proxy
+            .as_ref()
+            .map(|p| p.ensure_topmost_if_needed())
+            .unwrap_or(false);
+        if stolen
+            && !self.is_flyout_open()
+            && !self.is_context_menu_open()
+            && !self.taskbar_guard.is_tray_peeking()
+        {
+            let cooldown_ok = self
+                .last_tray_auto_recover
+                .map(|t| t.elapsed() >= Duration::from_secs(5))
+                .unwrap_or(true);
+            let self_bcast = self
+                .tray_proxy
+                .as_ref()
+                .map(|p| p.is_self_broadcast_active())
+                .unwrap_or(false);
+            if cooldown_ok && !self_bcast {
+                self.last_tray_auto_recover = Some(Instant::now());
+                unsafe {
+                    let _ = SetTimer(self.dock_hwnd, DOCK_TRAY_RECOVER_TIMER, 250, None);
+                }
+            }
+        }
+    }
+
+    /// Returns the visual index in `self.apps` right before which the auto-appearing macOS Transient
+    /// Running Divider (`┆`) should be rendered (strictly between Left Pinned Zone and Temp Running
+    /// Zone, and to the LEFT of the Right Pinned Zone's divider).
+    fn running_divider_split_idx(&self) -> Option<usize> {
+        if let Some(ref d) = self.drag {
+            if d.active && d.kind == DockDragKind::PinnedSlot {
+                // During a PinnedSlot cross-zone drag, keep `┆` gently anchored right before the
+                // first unpinned running app (suppressed if preceded immediately by a manual divider).
+                let first_unpinned = self.apps.iter().position(|a| !a.pinned)?;
+                if first_unpinned > 0
+                    && !self
+                        .apps
+                        .get(first_unpinned - 1)
+                        .map(|a| a.is_separator)
+                        .unwrap_or(false)
+                {
+                    return Some(first_unpinned);
+                }
+                return None;
+            }
+        }
+        let left_len = self.left_pinned_len();
+        let unpinned_n = self.unpinned_count();
+        let last_left_is_sep = left_len > 0
+            && self
+                .config
+                .pinned
+                .get(left_len - 1)
+                .map(|p| p.is_divider())
+                .unwrap_or(false);
+        let in_left = self
+            .drag
+            .as_ref()
+            .map(|d| d.active && self.is_unpinned_drag_in_left_zone(d))
+            .unwrap_or(false);
+        let in_right = self
+            .drag
+            .as_ref()
+            .map(|d| d.active && self.is_unpinned_drag_in_right_zone(d))
+            .unwrap_or(false);
+        compute_running_divider_split(left_len, unpinned_n, last_left_is_sep, in_left, in_right)
+    }
+
     fn desired_pill_width_dip(&self) -> f32 {
         let pad_x = 12.0;
         let slot_w = self.slot_width_dip();
@@ -1659,6 +1904,24 @@ impl LiquidGlassDock {
         } else {
             0.0
         };
+        // Keep pill width stable during an active drag so the capsule never shifts under the cursor
+        let left_len = self.left_pinned_len();
+        let last_left_is_sep = left_len > 0
+            && self
+                .config
+                .pinned
+                .get(left_len - 1)
+                .map(|p| p.is_divider())
+                .unwrap_or(false);
+        let base_has_run_div = compute_running_divider_split(
+            left_len,
+            self.unpinned_count(),
+            last_left_is_sep,
+            false,
+            false,
+        )
+        .is_some();
+        let run_div_w = if base_has_run_div { div_w } else { 0.0 };
         let trash_w = if self.config.show_dock_trash {
             (if self.config.show_trash_divider { div_w } else { 0.0 }) + slot_w
         } else {
@@ -1675,7 +1938,7 @@ impl LiquidGlassDock {
         } else {
             0.0
         };
-        let total = pad_x * 2.0 + launchpad_w + lp_div_w + apps_w + trash_w + status_w;
+        let total = pad_x * 2.0 + launchpad_w + lp_div_w + apps_w + run_div_w + trash_w + status_w;
         let mon_w_dip = (self.mon_rect.right - self.mon_rect.left) as f32 * 96.0 / self.dpi;
         let min_w = if self.shows_inline_status() { 240.0 } else { 88.0 };
         total.clamp(min_w, (mon_w_dip - 48.0).max(min_w))
@@ -1774,8 +2037,20 @@ impl LiquidGlassDock {
         } else {
             0.0
         };
-        let max_apps_w =
-            (pill_w - 12.0 - base_slot_w - div1_used - right_zone_w - sep_total_w).max(0.0);
+        let run_split_idx = self.running_divider_split_idx();
+        let run_div_used = if run_split_idx.is_some() {
+            CUSTOM_SEP_SLOT_W_DIP
+        } else {
+            0.0
+        };
+        let max_apps_w = (pill_w
+            - 12.0
+            - base_slot_w
+            - div1_used
+            - run_div_used
+            - right_zone_w
+            - sep_total_w)
+            .max(0.0);
         let slot_w = if real_app_count == 0 {
             base_slot_w
         } else {
@@ -1784,7 +2059,17 @@ impl LiquidGlassDock {
                 .max(28.0)
         };
 
-        for app in &self.apps {
+        let mut running_divider = None;
+        for (idx, app) in self.apps.iter().enumerate() {
+            if run_split_idx == Some(idx) {
+                running_divider = Some(rect(
+                    x,
+                    pill_top + 4.0,
+                    x + CUSTOM_SEP_SLOT_W_DIP,
+                    pill_bottom - 4.0,
+                ));
+                x += CUSTOM_SEP_SLOT_W_DIP;
+            }
             let w = if app.is_separator {
                 CUSTOM_SEP_SLOT_W_DIP
             } else {
@@ -1838,6 +2123,7 @@ impl LiquidGlassDock {
             launchpad,
             launchpad_divider,
             apps,
+            running_divider,
             trash_divider,
             trash,
             divider2_x,
@@ -1998,6 +2284,9 @@ impl LiquidGlassDock {
     ///   2) Push bottom edge -> lift slightly (>8px) -> push bottom edge again within 850ms (instant summon!).
     /// - Stays 100% silent in 3D / Steam / Epic / FPS games (`GameFullscreen`).
     fn tick_edge_watch(&mut self) {
+        // Keep Shell_TrayWnd proxy pinned at Z-rank #1 (~2µs O(1) check) and auto-recover missed icons!
+        self.guard_tray_zorder();
+
         // Always sync the pure-atomic game flag for WinKeyHook + TopBar non-game fullscreen Z-order!
         let own = self.own_hwnds();
         let tier = system_status::classify_foreground_window(
@@ -2351,6 +2640,18 @@ impl LiquidGlassDock {
             needs_redraw = true;
         }
 
+        let target_run_div = if self.hover == Some(HitZone::RunningDivider) {
+            1.0
+        } else {
+            0.0
+        };
+        if self
+            .running_div_hover
+            .step(target_run_div, dt, 440.0, 34.0, 0.002, 0.01)
+        {
+            needs_redraw = true;
+        }
+
         let target_tr_div = if self.hover == Some(HitZone::TrashDivider) {
             1.0
         } else {
@@ -2506,7 +2807,7 @@ impl LiquidGlassDock {
                             true,
                         ));
                     } else if drag.kind == DockDragKind::UnpinnedApp
-                        && drag.slot_idx < self.config.pinned.len()
+                        && self.is_unpinned_drag_pinning(drag)
                     {
                         cue_badge = Some((
                             (draw_slot.left + draw_slot.right) * 0.5,
@@ -2537,6 +2838,16 @@ impl LiquidGlassDock {
                     icon_scale,
                 );
             }
+        }
+
+        // 2.2 Auto-appearing macOS Transient Running Apps Divider (separates pinned groups from temp running apps!)
+        if let Some(rd) = layout.running_divider {
+            self.draw_running_divider(
+                rd,
+                layout.pill,
+                self.running_div_hover.pos.clamp(0.0, 1.15),
+                alpha,
+            );
         }
 
         // 2.5 Rightmost macOS Recycle Bin (Trash) + optional interactive built-in divider
@@ -2661,6 +2972,16 @@ impl LiquidGlassDock {
                     HitZone::LaunchpadDivider => {
                         if let Some(r) = layout.launchpad_divider {
                             ((r.left + r.right) * 0.5, "分隔竖条（拖动调整 · 右键删除）".to_string())
+                        } else {
+                            (0.0, String::new())
+                        }
+                    }
+                    HitZone::RunningDivider => {
+                        if let Some(r) = layout.running_divider {
+                            (
+                                (r.left + r.right) * 0.5,
+                                "临时运行区 · 拖入左右固定区可固定".to_string(),
+                            )
                         } else {
                             (0.0, String::new())
                         }
@@ -2861,6 +3182,30 @@ impl LiquidGlassDock {
             .draw_line(cx, top, cx, bot, line_w, rgba(1.0, 1.0, 1.0, line_a));
     }
 
+    /// Subtle auto-appearing divider between permanent pinned groups and transient unpinned running apps:
+    /// a refined glass hairline paired with a tiny centered indicator dot at the baseline.
+    fn draw_running_divider(&self, slot: D2D_RECT_F, pill: D2D_RECT_F, hover_t: f32, alpha: f32) {
+        let cx = (slot.left + slot.right) * 0.5;
+        let top = (slot.top + 10.0).min(pill.top + 14.0);
+        let bot = (slot.bottom - 13.0).max(top + 10.0);
+        if hover_t > 0.01 {
+            let hr = rect(cx - 5.5, top - 3.0, cx + 5.5, slot.bottom - 5.0);
+            self.renderer
+                .fill_rr(hr, 5.5, rgba(1.0, 1.0, 1.0, 0.12 * hover_t * alpha));
+        }
+        let line_a = (0.24 + 0.36 * hover_t).min(0.75) * alpha;
+        self.renderer
+            .draw_line(cx, top, cx, bot, 1.1, rgba(1.0, 1.0, 1.0, line_a));
+        // Subtle baseline micro-dot hinting "transient running apps to the right"
+        let dot_y = (slot.bottom - 5.5).max(bot + 3.5);
+        self.renderer.fill_circle(
+            cx,
+            dot_y,
+            1.45,
+            rgba(0.62, 0.84, 1.0, (0.52 + 0.38 * hover_t) * alpha),
+        );
+    }
+
     fn draw_tray_button(&self, r: D2D_RECT_F, hovered: bool, alpha: f32) {
         if hovered {
             self.renderer.fill_rr(r, 9.0, rgba(1.0, 1.0, 1.0, 0.16 * alpha));
@@ -3024,6 +3369,11 @@ impl LiquidGlassDock {
                 return Some(HitZone::App(idx));
             }
         }
+        if let Some(r) = layout.running_divider {
+            if point_in_rect(x, y, r) {
+                return Some(HitZone::RunningDivider);
+            }
+        }
         if let Some(r) = layout.trash_divider {
             if point_in_rect(x, y, r) {
                 return Some(HitZone::TrashDivider);
@@ -3095,8 +3445,7 @@ impl LiquidGlassDock {
                             // Dragging either initial built-in divider into the app slots seamlessly
                             // converts it into a movable custom category divider right under the cursor!
                             let layout = self.compute_layout(0.0);
-                            let pinned_count = self.config.pinned.len().min(self.apps.len());
-                            if is_launchpad && pinned_count > 0 {
+                            if is_launchpad && !self.apps.is_empty() {
                                 if let (Some(div_r), Some(first_r)) =
                                     (layout.launchpad_divider, layout.apps.first().copied())
                                 {
@@ -3109,11 +3458,12 @@ impl LiquidGlassDock {
                                     let drag_cx = old_div_cx + cur_dx;
                                     let first_cx = (first_r.left + first_r.right) * 0.5;
                                     if drag_cx > first_cx {
-                                        let ins = 1.min(pinned_count);
+                                        let ins_app = 1.min(self.apps.len());
+                                        let ins_cfg = self.pinned_cfg_insert_idx_for_app_pos(ins_app);
                                         self.config.show_launchpad_divider = false;
-                                        let key = self.config.insert_divider_at(ins);
+                                        let key = self.config.insert_divider_at(ins_cfg);
                                         self.apps.insert(
-                                            ins,
+                                            ins_app,
                                             DockAppEntry {
                                                 key,
                                                 name: "分类竖条".to_string(),
@@ -3121,6 +3471,7 @@ impl LiquidGlassDock {
                                                 is_folder: false,
                                                 is_separator: true,
                                                 launch_path: None,
+                                                aumid: None,
                                                 windows: Vec::new(),
                                                 is_foreground: false,
                                                 hover: Spring1D::new(1.0),
@@ -3131,21 +3482,21 @@ impl LiquidGlassDock {
                                         let new_layout = self.compute_layout(0.0);
                                         let new_cx = new_layout
                                             .apps
-                                            .get(ins)
+                                            .get(ins_app)
                                             .map(|r| (r.left + r.right) * 0.5)
                                             .unwrap_or(old_div_cx);
                                         if let Some(ref mut d) = self.drag {
                                             d.kind = DockDragKind::PinnedSlot;
-                                            d.slot_idx = ins;
+                                            d.slot_idx = ins_app;
                                             d.start_x += new_cx - old_div_cx;
                                         }
                                     }
                                 }
-                            } else if !is_launchpad && pinned_count > 0 {
-                                if let (Some(div_r), Some(last_r)) = (
-                                    layout.trash_divider,
-                                    layout.apps.get(pinned_count - 1).copied(),
-                                ) {
+                            } else if !is_launchpad && !self.apps.is_empty() {
+                                let last_app = self.apps.len() - 1;
+                                if let (Some(div_r), Some(last_r)) =
+                                    (layout.trash_divider, layout.apps.get(last_app).copied())
+                                {
                                     let cur_dx = self
                                         .drag
                                         .as_ref()
@@ -3155,11 +3506,11 @@ impl LiquidGlassDock {
                                     let drag_cx = old_div_cx + cur_dx;
                                     let last_cx = (last_r.left + last_r.right) * 0.5;
                                     if drag_cx < last_cx {
-                                        let ins = pinned_count - 1;
+                                        let ins_cfg = self.pinned_cfg_insert_idx_for_app_pos(last_app);
                                         self.config.show_trash_divider = false;
-                                        let key = self.config.insert_divider_at(ins);
+                                        let key = self.config.insert_divider_at(ins_cfg);
                                         self.apps.insert(
-                                            ins,
+                                            last_app,
                                             DockAppEntry {
                                                 key,
                                                 name: "分类竖条".to_string(),
@@ -3167,6 +3518,7 @@ impl LiquidGlassDock {
                                                 is_folder: false,
                                                 is_separator: true,
                                                 launch_path: None,
+                                                aumid: None,
                                                 windows: Vec::new(),
                                                 is_foreground: false,
                                                 hover: Spring1D::new(1.0),
@@ -3177,12 +3529,12 @@ impl LiquidGlassDock {
                                         let new_layout = self.compute_layout(0.0);
                                         let new_cx = new_layout
                                             .apps
-                                            .get(ins)
+                                            .get(last_app)
                                             .map(|r| (r.left + r.right) * 0.5)
                                             .unwrap_or(old_div_cx);
                                         if let Some(ref mut d) = self.drag {
                                             d.kind = DockDragKind::PinnedSlot;
-                                            d.slot_idx = ins;
+                                            d.slot_idx = last_app;
                                             d.start_x += new_cx - old_div_cx;
                                         }
                                     }
@@ -3190,69 +3542,9 @@ impl LiquidGlassDock {
                             }
                         }
                         DockDragKind::PinnedSlot => {
-                            // Exact variable-width drag reorder across pinned apps & custom category dividers
-                            let pinned_count = self.config.pinned.len().min(self.apps.len());
-                            if pinned_count > 1 {
-                                loop {
-                                    let layout = self.compute_layout(0.0);
-                                    let Some(cur_idx) = self.drag.as_ref().map(|d| d.slot_idx) else {
-                                        break;
-                                    };
-                                    if cur_idx >= pinned_count || cur_idx >= layout.apps.len() {
-                                        break;
-                                    }
-                                    let cur_slot = layout.apps[cur_idx];
-                                    let cur_dx = self
-                                        .drag
-                                        .as_ref()
-                                        .map(|d| d.cur_x - d.start_x)
-                                        .unwrap_or(0.0);
-                                    let drag_cx = (cur_slot.left + cur_slot.right) * 0.5 + cur_dx;
-
-                                    if cur_idx + 1 < pinned_count {
-                                        let next_slot = layout.apps[cur_idx + 1];
-                                        let next_cx = (next_slot.left + next_slot.right) * 0.5;
-                                        let next_w = next_slot.right - next_slot.left;
-                                        if drag_cx > next_cx {
-                                            self.config.pinned.swap(cur_idx, cur_idx + 1);
-                                            self.apps.swap(cur_idx, cur_idx + 1);
-                                            if let Some(ref mut drag) = self.drag {
-                                                drag.slot_idx = cur_idx + 1;
-                                                drag.start_x += next_w;
-                                            }
-                                            continue;
-                                        }
-                                    }
-                                    if cur_idx > 0 {
-                                        let prev_slot = layout.apps[cur_idx - 1];
-                                        let prev_cx = (prev_slot.left + prev_slot.right) * 0.5;
-                                        let prev_w = prev_slot.right - prev_slot.left;
-                                        if drag_cx < prev_cx {
-                                            self.config.pinned.swap(cur_idx, cur_idx - 1);
-                                            self.apps.swap(cur_idx, cur_idx - 1);
-                                            if let Some(ref mut drag) = self.drag {
-                                                drag.slot_idx = cur_idx - 1;
-                                                drag.start_x -= prev_w;
-                                            }
-                                            continue;
-                                        }
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                        DockDragKind::UnpinnedApp => {
-                            // Unpinned running apps can reorder freely among running apps AND slide left
-                            // across custom dividers into the pinned section (auto-pinning on release)!
+                            // Exact variable-width drag reorder across Left Pinned Zone, Temp Running Zone,
+                            // custom category dividers, and Right Pinned Zone!
                             let total = self.apps.len();
-                            let pinned_count = self.config.pinned.len().min(total);
-                            let can_pin = self
-                                .drag
-                                .as_ref()
-                                .and_then(|d| self.apps.get(d.slot_idx))
-                                .map(|a| a.launch_path.is_some())
-                                .unwrap_or(false);
-                            let min_idx = if can_pin { 0 } else { pinned_count };
                             if total > 1 {
                                 loop {
                                     let layout = self.compute_layout(0.0);
@@ -3263,22 +3555,177 @@ impl LiquidGlassDock {
                                         break;
                                     }
                                     let cur_slot = layout.apps[cur_idx];
+                                    let old_cx = (cur_slot.left + cur_slot.right) * 0.5;
                                     let cur_dx = self
                                         .drag
                                         .as_ref()
                                         .map(|d| d.cur_x - d.start_x)
                                         .unwrap_or(0.0);
-                                    let drag_cx = (cur_slot.left + cur_slot.right) * 0.5 + cur_dx;
+                                    let drag_cx = old_cx + cur_dx;
 
                                     if cur_idx + 1 < total {
                                         let next_slot = layout.apps[cur_idx + 1];
                                         let next_cx = (next_slot.left + next_slot.right) * 0.5;
-                                        let next_w = next_slot.right - next_slot.left;
+                                        if drag_cx > next_cx {
+                                            if self.apps[cur_idx + 1].pinned {
+                                                if let Some(cfg_cur) = self.pinned_cfg_idx_of_app(cur_idx) {
+                                                    if cfg_cur + 1 < self.config.pinned.len() {
+                                                        self.config.pinned.swap(cfg_cur, cfg_cur + 1);
+                                                    }
+                                                }
+                                            }
+                                            self.apps.swap(cur_idx, cur_idx + 1);
+                                            if let Some(ref mut drag) = self.drag {
+                                                drag.slot_idx = cur_idx + 1;
+                                            }
+                                            let nl = self.compute_layout(0.0);
+                                            if let Some(&ns) = nl.apps.get(cur_idx + 1) {
+                                                let new_cx = (ns.left + ns.right) * 0.5;
+                                                if let Some(ref mut d) = self.drag {
+                                                    d.start_x += new_cx - old_cx;
+                                                }
+                                            }
+                                            continue;
+                                        }
+                                    }
+                                    if cur_idx > 0 {
+                                        let prev_slot = layout.apps[cur_idx - 1];
+                                        let prev_cx = (prev_slot.left + prev_slot.right) * 0.5;
+                                        if drag_cx < prev_cx {
+                                            if self.apps[cur_idx - 1].pinned {
+                                                if let Some(cfg_cur) = self.pinned_cfg_idx_of_app(cur_idx) {
+                                                    if cfg_cur > 0 {
+                                                        self.config.pinned.swap(cfg_cur, cfg_cur - 1);
+                                                    }
+                                                }
+                                            }
+                                            self.apps.swap(cur_idx, cur_idx - 1);
+                                            if let Some(ref mut drag) = self.drag {
+                                                drag.slot_idx = cur_idx - 1;
+                                            }
+                                            let nl = self.compute_layout(0.0);
+                                            if let Some(&ns) = nl.apps.get(cur_idx - 1) {
+                                                let new_cx = (ns.left + ns.right) * 0.5;
+                                                if let Some(ref mut d) = self.drag {
+                                                    d.start_x += new_cx - old_cx;
+                                                }
+                                            }
+                                            continue;
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        DockDragKind::UnpinnedApp => {
+                            // Unpinned running apps live strictly to the LEFT of the Right Pinned Zone's divider:
+                            // - Reorder freely within Temp Running Zone (`left_len .. left_len + unpinned_n`)
+                            // - Drag LEFT across `┆` into Left Pinned Zone -> auto-pin at dropped Left slot
+                            // - Drag RIGHT across Right-Zone divider into Right Pinned Zone -> auto-pin at dropped Right slot!
+                            let total = self.apps.len();
+                            let left_len = self.left_pinned_len().min(total);
+                            let unpinned_n = self.unpinned_count();
+                            let can_pin = self
+                                .drag
+                                .as_ref()
+                                .and_then(|d| self.apps.get(d.slot_idx))
+                                .map(|a| a.launch_path.is_some())
+                                .unwrap_or(false);
+                            let min_idx = if can_pin { 0 } else { left_len };
+                            let max_idx_excl = if can_pin {
+                                total
+                            } else {
+                                (left_len + unpinned_n).min(total)
+                            };
+                            if total > 0 {
+                                loop {
+                                    let layout = self.compute_layout(0.0);
+                                    let Some((cur_idx, pin_at_tail)) = self
+                                        .drag
+                                        .as_ref()
+                                        .map(|d| (d.slot_idx, d.pin_at_tail))
+                                    else {
+                                        break;
+                                    };
+                                    if cur_idx >= total || cur_idx >= layout.apps.len() {
+                                        break;
+                                    }
+                                    let cur_slot = layout.apps[cur_idx];
+                                    let old_cx = (cur_slot.left + cur_slot.right) * 0.5;
+                                    let cur_dx = self
+                                        .drag
+                                        .as_ref()
+                                        .map(|d| d.cur_x - d.start_x)
+                                        .unwrap_or(0.0);
+                                    let drag_cx = old_cx + cur_dx;
+
+                                    // Check crossing the auto-appearing RunningDivider (`┆`) into/out of Left Pinned tail
+                                    if can_pin && left_len > 0 && cur_idx == left_len {
+                                        if !pin_at_tail {
+                                            if let Some(rd) = layout.running_divider {
+                                                let rd_cx = (rd.left + rd.right) * 0.5;
+                                                if drag_cx < rd_cx {
+                                                    if let Some(ref mut d) = self.drag {
+                                                        d.pin_at_tail = true;
+                                                    }
+                                                    let nl = self.compute_layout(0.0);
+                                                    if let Some(&ns) = nl.apps.get(cur_idx) {
+                                                        let new_cx = (ns.left + ns.right) * 0.5;
+                                                        if let Some(ref mut d) = self.drag {
+                                                            d.start_x += new_cx - old_cx;
+                                                        }
+                                                    }
+                                                    continue;
+                                                }
+                                            }
+                                        } else if let Some(rd) = layout.running_divider {
+                                            let rd_cx = (rd.left + rd.right) * 0.5;
+                                            if drag_cx > rd_cx {
+                                                if let Some(ref mut d) = self.drag {
+                                                    d.pin_at_tail = false;
+                                                }
+                                                let nl = self.compute_layout(0.0);
+                                                if let Some(&ns) = nl.apps.get(cur_idx) {
+                                                    let new_cx = (ns.left + ns.right) * 0.5;
+                                                    if let Some(ref mut d) = self.drag {
+                                                        d.start_x += new_cx - old_cx;
+                                                    }
+                                                }
+                                                continue;
+                                            }
+                                        } else if drag_cx > old_cx + CUSTOM_SEP_SLOT_W_DIP * 0.9 {
+                                            // Only 1 unpinned app: dragging back right restores RunningDivider!
+                                            if let Some(ref mut d) = self.drag {
+                                                d.pin_at_tail = false;
+                                            }
+                                            let nl = self.compute_layout(0.0);
+                                            if let Some(&ns) = nl.apps.get(cur_idx) {
+                                                let new_cx = (ns.left + ns.right) * 0.5;
+                                                if let Some(ref mut d) = self.drag {
+                                                    d.start_x += new_cx - old_cx;
+                                                }
+                                            }
+                                            continue;
+                                        }
+                                    }
+
+                                    if cur_idx + 1 < max_idx_excl {
+                                        let next_slot = layout.apps[cur_idx + 1];
+                                        let next_cx = (next_slot.left + next_slot.right) * 0.5;
                                         if drag_cx > next_cx {
                                             self.apps.swap(cur_idx, cur_idx + 1);
                                             if let Some(ref mut drag) = self.drag {
                                                 drag.slot_idx = cur_idx + 1;
-                                                drag.start_x += next_w;
+                                                if drag.slot_idx >= left_len {
+                                                    drag.pin_at_tail = false;
+                                                }
+                                            }
+                                            let nl = self.compute_layout(0.0);
+                                            if let Some(&ns) = nl.apps.get(cur_idx + 1) {
+                                                let new_cx = (ns.left + ns.right) * 0.5;
+                                                if let Some(ref mut d) = self.drag {
+                                                    d.start_x += new_cx - old_cx;
+                                                }
                                             }
                                             continue;
                                         }
@@ -3286,12 +3733,18 @@ impl LiquidGlassDock {
                                     if cur_idx > min_idx {
                                         let prev_slot = layout.apps[cur_idx - 1];
                                         let prev_cx = (prev_slot.left + prev_slot.right) * 0.5;
-                                        let prev_w = prev_slot.right - prev_slot.left;
                                         if drag_cx < prev_cx {
                                             self.apps.swap(cur_idx, cur_idx - 1);
                                             if let Some(ref mut drag) = self.drag {
                                                 drag.slot_idx = cur_idx - 1;
-                                                drag.start_x -= prev_w;
+                                                drag.pin_at_tail = false;
+                                            }
+                                            let nl = self.compute_layout(0.0);
+                                            if let Some(&ns) = nl.apps.get(cur_idx - 1) {
+                                                let new_cx = (ns.left + ns.right) * 0.5;
+                                                if let Some(ref mut d) = self.drag {
+                                                    d.start_x += new_cx - old_cx;
+                                                }
                                             }
                                             continue;
                                         }
@@ -3323,7 +3776,7 @@ impl LiquidGlassDock {
     fn on_lbutton_down(&mut self, x: f32, y: f32) {
         match self.hit_test(x, y) {
             Some(HitZone::App(idx)) if idx < self.apps.len() => {
-                let kind = if idx < self.config.pinned.len() {
+                let kind = if self.apps[idx].pinned {
                     DockDragKind::PinnedSlot
                 } else {
                     DockDragKind::UnpinnedApp
@@ -3337,6 +3790,7 @@ impl LiquidGlassDock {
                     cur_y: y,
                     active: false,
                     detaching: false,
+                    pin_at_tail: false,
                 });
                 unsafe {
                     SetCapture(self.dock_hwnd);
@@ -3352,6 +3806,7 @@ impl LiquidGlassDock {
                     cur_y: y,
                     active: false,
                     detaching: false,
+                    pin_at_tail: false,
                 });
                 unsafe {
                     SetCapture(self.dock_hwnd);
@@ -3367,6 +3822,7 @@ impl LiquidGlassDock {
                     cur_y: y,
                     active: false,
                     detaching: false,
+                    pin_at_tail: false,
                 });
                 unsafe {
                     SetCapture(self.dock_hwnd);
@@ -3410,12 +3866,18 @@ impl LiquidGlassDock {
             if drag.active {
                 match drag.kind {
                     DockDragKind::PinnedSlot => {
-                        if drag.detaching && drag.slot_idx < self.config.pinned.len() {
-                            self.config.pinned.remove(drag.slot_idx);
-                            self.config.save();
-                            self.refresh_running_apps();
+                        if drag.detaching {
+                            if let Some(cfg_idx) = self.pinned_cfg_idx_of_app(drag.slot_idx) {
+                                if cfg_idx < self.config.pinned.len() {
+                                    self.config.pinned.remove(cfg_idx);
+                                    self.config.save();
+                                    self.refresh_running_apps();
+                                }
+                            }
                         } else {
                             self.config.save();
+                            // Re-assemble cleanly if a pinned slot crossed dividers / temp apps
+                            self.refresh_running_apps();
                         }
                     }
                     DockDragKind::BuiltinDivider { is_launchpad } => {
@@ -3426,21 +3888,23 @@ impl LiquidGlassDock {
                                 self.config.show_trash_divider = false;
                             }
                             self.config.save();
-                            self.update_dock_window_geometry();
+                            self.refresh_running_apps();
                         }
                     }
                     DockDragKind::UnpinnedApp => {
-                        let pinned_len = self.config.pinned.len();
-                        if drag.slot_idx < pinned_len {
+                        let should_pin = self.is_unpinned_drag_pinning(&drag);
+                        if should_pin {
+                            let insert_idx = self.pinned_cfg_insert_idx_for_app_pos(drag.slot_idx);
                             if let Some(app) = self.apps.get(drag.slot_idx).cloned() {
                                 if let Some(ref p) = app.launch_path {
                                     self.config.insert_pinned_app_at(
-                                        drag.slot_idx,
+                                        insert_idx,
                                         PinnedDockApp {
                                             match_key: app.key.clone(),
                                             name: app.name.clone(),
                                             launch_path: p.clone(),
                                             target_exe: Some(p.clone()),
+                                            aumid: app.aumid.clone(),
                                             is_separator: false,
                                         },
                                     );
@@ -3452,7 +3916,7 @@ impl LiquidGlassDock {
                             self.unpinned_order = self
                                 .apps
                                 .iter()
-                                .skip(pinned_len)
+                                .filter(|a| !a.pinned)
                                 .map(|a| a.key.clone())
                                 .collect();
                         }
@@ -3496,7 +3960,7 @@ impl LiquidGlassDock {
                     self.start_anim_timer();
                 }
             }
-            HitZone::LaunchpadDivider | HitZone::TrashDivider => {}
+            HitZone::LaunchpadDivider | HitZone::RunningDivider | HitZone::TrashDivider => {}
             HitZone::Trash => {
                 self.hide_preview();
                 self.trash_bounce_t = 1.0;
@@ -3712,14 +4176,7 @@ impl LiquidGlassDock {
             }
 
             // 4. Otherwise pin shortcuts / executables / custom folders cleanly into the Dock!
-            let pinned_len = self.config.pinned.len();
-            let mut insert_idx = pinned_len;
-            for (idx, &r) in layout.apps.iter().take(pinned_len).enumerate() {
-                if drop_x_dip < (r.left + r.right) * 0.5 {
-                    insert_idx = idx;
-                    break;
-                }
-            }
+            let mut insert_idx = self.pinned_insert_idx_for_x_dip(drop_x_dip, &layout);
 
             let mut added_keys = Vec::new();
             for path in &dropped_paths {
@@ -4154,6 +4611,7 @@ impl LiquidGlassDock {
         if let Some(ref mut flyout) = self.flyout {
             if kind == FlyoutKind::Settings {
                 flyout.set_settings_config(self.config.clone());
+                flyout.set_update_snapshot(updater::get_snapshot());
             }
             flyout.toggle(
                 kind,
@@ -4296,11 +4754,7 @@ impl LiquidGlassDock {
                     }
                     return;
                 }
-                let pinned_idx = if app.pinned && idx < self.config.pinned.len() {
-                    Some(idx)
-                } else {
-                    None
-                };
+                let pinned_idx = self.pinned_cfg_idx_of_app(idx);
                 let mut items = Vec::new();
                 if app.launch_path.is_some() {
                     items.push(MenuItem::action(
@@ -4366,11 +4820,18 @@ impl LiquidGlassDock {
         let mut pt = POINT::default();
         let _ = unsafe { GetCursorPos(&mut pt) };
 
-        let mut items = vec![
-            MenuItem::action(201, "打开 DeskPad 启动台"),
-            MenuItem::action(216, "添加文件夹到软件坞..."),
-            MenuItem::action(217, "添加分类竖条"),
-        ];
+        let mut items = Vec::new();
+        if let Some(ver) = updater::get_snapshot().available_version() {
+            items.push(MenuItem::action_with_trailing(
+                219,
+                format!("发现新版本 v{} · 立即更新", ver),
+                "↓",
+            ));
+            items.push(MenuItem::Separator);
+        }
+        items.push(MenuItem::action(201, "打开 DeskPad 启动台"));
+        items.push(MenuItem::action(216, "添加文件夹到软件坞..."));
+        items.push(MenuItem::action(217, "添加分类竖条"));
         if !self.config.show_launchpad_divider || !self.config.show_trash_divider {
             items.push(MenuItem::action(218, "恢复默认分隔竖条"));
         }
@@ -4442,13 +4903,18 @@ impl LiquidGlassDock {
                 }
                 103 => {
                     if let Some(ref p) = app.launch_path {
-                        self.config.pin_app(PinnedDockApp {
-                            match_key: app.key.clone(),
-                            name: app.name.clone(),
-                            launch_path: p.clone(),
-                            target_exe: Some(p.clone()),
-                            is_separator: false,
-                        });
+                        let insert_idx = self.left_pinned_len();
+                        self.config.insert_pinned_app_at(
+                            insert_idx,
+                            PinnedDockApp {
+                                match_key: app.key.clone(),
+                                name: app.name.clone(),
+                                launch_path: p.clone(),
+                                target_exe: Some(p.clone()),
+                                aumid: app.aumid.clone(),
+                                is_separator: false,
+                            },
+                        );
                         self.refresh_running_apps();
                     }
                 }
@@ -4527,17 +4993,12 @@ impl LiquidGlassDock {
                         let _ = PostMessageW(self.ipc_hwnd, WM_DESKPAD_TOGGLE, WPARAM(0), LPARAM(0));
                     }
                     217 => {
-                        let pinned_len = self.config.pinned.len();
-                        let mut insert_idx = pinned_len;
-                        if let Some(cx) = click_x_dip {
+                        let insert_idx = if let Some(cx) = click_x_dip {
                             let layout = self.compute_layout(0.0);
-                            for (i, &r) in layout.apps.iter().take(pinned_len).enumerate() {
-                                if cx < (r.left + r.right) * 0.5 {
-                                    insert_idx = i;
-                                    break;
-                                }
-                            }
-                        }
+                            self.pinned_insert_idx_for_x_dip(cx, &layout)
+                        } else {
+                            self.left_pinned_len()
+                        };
                         self.config.insert_divider_at(insert_idx);
                         self.refresh_running_apps();
                         if self.vis == DockVisibility::Shown {
@@ -4572,9 +5033,14 @@ impl LiquidGlassDock {
                             CoUninitialize();
                         });
                     }
+                    219 => {
+                        updater::download_and_install_async(self.dock_hwnd);
+                        self.open_settings_panel();
+                    }
                     215 => {
                         if let Some(ref mut f) = self.flyout {
                             f.set_settings_config(self.config.clone());
+                            f.set_update_snapshot(updater::get_snapshot());
                             if from_top_bar {
                                 let bar_y = self
                                     .top_bar
@@ -4688,6 +5154,18 @@ impl LiquidGlassDock {
                     self.config.spotlight_hotkey_enabled = !self.config.spotlight_hotkey_enabled;
                     self.config.save();
                     self.sync_spotlight_hotkey();
+                }
+                SettingsAction::ToggleAutoUpdate => {
+                    self.config.auto_update_enabled = !self.config.auto_update_enabled;
+                    self.config.save();
+                    if self.config.auto_update_enabled && self.last_auto_update_check.is_none() {
+                        self.last_auto_update_check = Some(Instant::now());
+                        updater::check_for_updates_async(self.dock_hwnd, true);
+                    }
+                }
+                SettingsAction::TriggerUpdateAction => {
+                    self.last_auto_update_check = Some(Instant::now());
+                    updater::download_and_install_async(self.dock_hwnd);
                 }
                 SettingsAction::CycleHotCorner(corner_id) => {
                     match corner_id {
@@ -5125,6 +5603,8 @@ impl Drop for LiquidGlassDock {
             let _ = KillTimer(self.dock_hwnd, DOCK_SERVICES_INIT_TIMER);
             let _ = KillTimer(self.dock_hwnd, DOCK_WAKE_RECOVERY_TIMER);
             let _ = KillTimer(self.dock_hwnd, DOCK_LAUNCH_FOCUS_TIMER);
+            let _ = KillTimer(self.dock_hwnd, DOCK_TRAY_RECOVER_TIMER);
+            let _ = KillTimer(self.dock_hwnd, DOCK_UPDATE_CHECK_TIMER);
             if self.wts_registered && !self.dock_hwnd.is_invalid() {
                 let _ = WTSUnRegisterSessionNotification(self.dock_hwnd);
                 self.wts_registered = false;
@@ -5189,6 +5669,9 @@ unsafe extern "system" fn dock_wnd_proc(
                 }
                 if let Some(ref mut proxy) = dock.tray_proxy {
                     proxy.on_explorer_restarted();
+                    // Follow up 600ms later so any app that re-registered to Explorer before DeskPad
+                    // reclaimed Z-rank #1 is automatically recaptured into DeskPad's tray!
+                    let _ = SetTimer(hwnd, DOCK_TRAY_RECOVER_TIMER, 600, None);
                 }
                 dock.position_sentinel();
             }
@@ -5219,9 +5702,7 @@ unsafe extern "system" fn dock_wnd_proc(
                 dock.check_pending_launch_focus();
                 dock.clear_foreground_and_stale_alerts();
                 dock.sync_desktop_docked_state();
-                if let Some(ref proxy) = dock.tray_proxy {
-                    proxy.ensure_topmost_if_needed();
-                }
+                dock.guard_tray_zorder();
                 dock.sync_top_bar_live_state();
                 dock.sync_adaptive_theme();
                 let tier = system_status::classify_foreground_window(
@@ -5298,6 +5779,13 @@ unsafe extern "system" fn dock_wnd_proc(
                 dock.handle_settings_actions();
                 return LRESULT(0);
             }
+            WM_UPDATE_STATE_CHANGED => {
+                let snap = updater::get_snapshot();
+                if let Some(ref mut f) = dock.flyout {
+                    f.set_update_snapshot(snap);
+                }
+                return LRESULT(0);
+            }
             WM_SETTINGCHANGE => {
                 dock.sync_adaptive_theme();
                 return LRESULT(0);
@@ -5355,9 +5843,7 @@ unsafe extern "system" fn dock_wnd_proc(
                 if wparam.0 == DOCK_ANIM_TIMER {
                     dock.tick_animation();
                 } else if wparam.0 == DOCK_STATUS_TIMER {
-                    if let Some(ref proxy) = dock.tray_proxy {
-                        proxy.ensure_topmost_if_needed();
-                    }
+                    dock.guard_tray_zorder();
                     dock.sync_desktop_docked_state();
                     dock.sync_top_bar_live_state();
                     dock.sync_adaptive_theme();
@@ -5435,6 +5921,29 @@ unsafe extern "system" fn dock_wnd_proc(
                 } else if wparam.0 == DOCK_LAUNCH_FOCUS_TIMER {
                     dock.refresh_running_apps();
                     dock.check_pending_launch_focus();
+                } else if wparam.0 == DOCK_TRAY_RECOVER_TIMER {
+                    let _ = KillTimer(hwnd, DOCK_TRAY_RECOVER_TIMER);
+                    if !dock.is_flyout_open()
+                        && !dock.is_context_menu_open()
+                        && !dock.taskbar_guard.is_tray_peeking()
+                    {
+                        if let Some(ref mut proxy) = dock.tray_proxy {
+                            proxy.request_refresh();
+                            dock.tray_zorder_checks_left = 8;
+                            let _ = SetTimer(hwnd, DOCK_TRAY_ZORDER_TIMER, 120, None);
+                        }
+                    }
+                } else if wparam.0 == DOCK_UPDATE_CHECK_TIMER {
+                    // Clean up leftover installer temp files once on startup
+                    if dock.last_auto_update_check.is_none() {
+                        std::thread::spawn(updater::cleanup_old_installers);
+                    }
+                    // Reschedule periodic background check every 6 hours
+                    let _ = SetTimer(hwnd, DOCK_UPDATE_CHECK_TIMER, 6 * 3600 * 1000, None);
+                    if dock.config.auto_update_enabled {
+                        dock.last_auto_update_check = Some(Instant::now());
+                        updater::check_for_updates_async(hwnd, true);
+                    }
                 }
                 return LRESULT(0);
             }
@@ -5685,6 +6194,56 @@ fn apply_preview_acrylic(hwnd: HWND, is_light: bool) {
     }
 }
 
+/// Determines the split index inside `config.pinned` separating the Left Pinned Zone (`0..split`)
+/// from the Right Pinned Zone (`split..`) purely from dividers:
+/// - Finds the rightmost divider at index `>= min_sep_idx`, where `min_sep_idx = 0` when the
+///   built-in Launchpad divider is visible, or `1` when disabled (so a leading divider right after
+///   Launchpad is not mistaken for the right fixed zone boundary).
+/// - Falls back to `pinned.len()` when no right-zone divider exists (temp running apps appear just
+///   to the left of Trash).
+fn compute_right_pinned_split(pinned: &[PinnedDockApp], show_launchpad_divider: bool) -> usize {
+    let min_sep_idx = if show_launchpad_divider { 0 } else { 1 };
+    pinned
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|&(i, p)| i >= min_sep_idx && p.is_divider())
+        .map(|(i, _)| i)
+        .unwrap_or(pinned.len())
+}
+
+/// Computes the visual index in `apps` before which the auto-appearing macOS Transient Running
+/// Divider (`┆`) should appear:
+/// - Strictly separates Left Pinned Zone from Temp Running Zone (which sits to the LEFT of the
+///   Right Pinned Zone's divider!).
+/// - Returns `None` when there are no left pinned items, no remaining unpinned running apps in
+///   the temp zone, or when the last left pinned item is already a manual divider (never draws
+///   two adjacent vertical lines!).
+fn compute_running_divider_split(
+    left_pinned_len: usize,
+    unpinned_count: usize,
+    last_left_pinned_is_sep: bool,
+    unpinned_drag_in_left_zone: bool,
+    unpinned_drag_in_right_zone: bool,
+) -> Option<usize> {
+    if left_pinned_len == 0 || last_left_pinned_is_sep || unpinned_count == 0 {
+        return None;
+    }
+    let remaining_in_temp = if unpinned_drag_in_left_zone || unpinned_drag_in_right_zone {
+        unpinned_count.saturating_sub(1)
+    } else {
+        unpinned_count
+    };
+    if remaining_in_temp == 0 {
+        return None;
+    }
+    if unpinned_drag_in_left_zone {
+        Some(left_pinned_len + 1)
+    } else {
+        Some(left_pinned_len)
+    }
+}
+
 fn fit_aspect_rect(bounds: RECT, src_w: i32, src_h: i32) -> RECT {
     let bw = (bounds.right - bounds.left).max(1) as f32;
     let bh = (bounds.bottom - bounds.top).max(1) as f32;
@@ -5785,40 +6344,50 @@ fn point_in_dock_keep_alive_zone(
         && pt.y <= mon_rect.bottom + 2
 }
 
-/// Fallback matcher for Pass 2 of `refresh_running_apps()`:
-/// Matches a pinned stub/wrapper launcher (such as Firefox's Desktop `Firefox.exe` stub spawning
-/// `C:\Program Files\Mozilla Firefox\firefox.exe`, or Squirrel `Update.exe` shortcuts) to its
-/// remaining unmatched runtime `RunningAppGroup` so the Dock never shows duplicate app icons!
+/// Fallback matcher for Pass 2 & Pass 3 of `refresh_running_apps()`:
+/// Matches a pinned launcher/versioned/stub shortcut (such as Douyin `douyin_launcher.exe` ->
+/// `4.8.0\douyin.exe`, Steam `Steam.exe` -> `steamwebhelper.exe`, Firefox's Desktop `Firefox.exe`,
+/// or Squirrel `Update.exe` -> `app-1.0\Discord.exe`) to its runtime `RunningAppGroup` so the
+/// Dock NEVER shows duplicate app icons!
 fn find_fallback_running_match(
     pinned: &PinnedDockApp,
     effective_launch: &Path,
     live_target: Option<&Path>,
+    pinned_aumid: Option<&str>,
     remaining: &HashMap<String, RunningAppGroup>,
 ) -> Option<String> {
-    // 2a. Same non-generic `.exe` basename (e.g. Desktop/Vault `Firefox.exe` <-> `Program Files\Mozilla Firefox\firefox.exe`)
-    let pinned_base = live_target
-        .and_then(crate::dock_config::non_generic_exe_basename)
-        .or_else(|| crate::dock_config::non_generic_exe_basename(effective_launch))
-        .or_else(|| crate::dock_config::non_generic_exe_basename_from_key(&pinned.match_key));
-    if let Some(ref base) = pinned_base {
-        for (k, g) in remaining {
-            let run_base = g
-                .exe_path
-                .as_deref()
-                .and_then(crate::dock_config::non_generic_exe_basename)
-                .or_else(|| crate::dock_config::non_generic_exe_basename_from_key(k));
-            if run_base.as_deref() == Some(base.as_str()) {
+    let pinned_exe = live_target.unwrap_or(effective_launch);
+
+    // 2a. Universal Windows identity comparator: AUMID, non-generic `.exe` basename,
+    //     same canonical app install root + launcher/helper/stem relation, or cross-dir launcher stem!
+    for (k, g) in remaining {
+        if let Some(ref run_exe) = g.exe_path {
+            if crate::dock_config::are_same_app_exes(
+                pinned_exe,
+                pinned_aumid,
+                run_exe,
+                g.aumid.as_deref(),
+            ) {
                 return Some(k.clone());
             }
         }
     }
 
     // 2b. For wrapper shortcuts without a specific `.exe` basename (e.g. `Update.exe` Squirrel apps or `.url` games),
-    // match a remaining running group whose normalized exe stem equals the pinned display name.
+    // match a remaining running group whose normalized exe stem equals the pinned display name (respecting AUMID conflicts).
+    let pinned_base = live_target
+        .and_then(crate::dock_config::non_generic_exe_basename)
+        .or_else(|| crate::dock_config::non_generic_exe_basename(effective_launch))
+        .or_else(|| crate::dock_config::non_generic_exe_basename_from_key(&pinned.match_key));
     if pinned_base.is_none() {
         let norm_pin = crate::app_catalog::normalize_dedup_name(&pinned.name);
         if norm_pin.len() >= 2 {
             for (k, g) in remaining {
+                if let (Some(pa), Some(ga)) = (pinned_aumid, g.aumid.as_deref()) {
+                    if pa != ga {
+                        continue;
+                    }
+                }
                 let run_stem = g
                     .exe_path
                     .as_deref()
@@ -5846,6 +6415,7 @@ mod tests {
             name: "Firefox".to_string(),
             launch_path: PathBuf::from(r"C:\Users\h1586\Desktop\Firefox.exe"),
             target_exe: Some(PathBuf::from(r"C:\Users\h1586\Desktop\Firefox.exe")),
+            aumid: None,
             is_separator: false,
         };
         let mut remaining = HashMap::new();
@@ -5855,6 +6425,7 @@ mod tests {
                 match_key: r"c:\program files\mozilla firefox\firefox.exe".to_string(),
                 name: "firefox".to_string(),
                 exe_path: Some(PathBuf::from(r"C:\Program Files\Mozilla Firefox\firefox.exe")),
+                aumid: None,
                 windows: Vec::new(),
                 is_foreground: true,
             },
@@ -5863,6 +6434,7 @@ mod tests {
             &pinned_ff,
             Path::new(r"C:\Users\h1586\AppData\Local\DeskPad\Vault\user\Firefox.exe"),
             Some(Path::new(r"C:\Users\h1586\AppData\Local\DeskPad\Vault\user\Firefox.exe")),
+            None,
             &remaining,
         );
         assert_eq!(
@@ -5876,6 +6448,114 @@ mod tests {
             crate::dock_config::non_generic_exe_basename(Path::new(r"C:\Users\h1586\Desktop\Firefox.exe")).as_deref(),
             Some("firefox.exe")
         );
+    }
+
+    #[test]
+    fn deduplicates_douyin_launcher_versioned_steam_discord_and_protects_office_and_pwas() {
+        use crate::dock_config::{are_same_app_exes, canonical_app_root_dir};
+
+        // 1. Douyin launcher -> versioned Douyin.exe (even with NO AUMID!)
+        assert_eq!(
+            canonical_app_root_dir(Path::new(r"C:\Program Files\ByteDance\douyin\douyin_launcher.exe")).as_deref(),
+            Some(r"c:\program files\bytedance\douyin")
+        );
+        assert_eq!(
+            canonical_app_root_dir(Path::new(r"C:\Program Files\ByteDance\douyin\4.8.0\douyin.exe")).as_deref(),
+            Some(r"c:\program files\bytedance\douyin")
+        );
+        assert!(are_same_app_exes(
+            Path::new(r"C:\Program Files\ByteDance\douyin\douyin_launcher.exe"),
+            None,
+            Path::new(r"C:\Program Files\ByteDance\douyin\4.8.0\douyin.exe"),
+            None,
+        ));
+        // Even if launcher spawns a differently-named runtime exe inside the same Douyin root
+        assert!(are_same_app_exes(
+            Path::new(r"C:\Program Files\ByteDance\douyin\douyin_launcher.exe"),
+            None,
+            Path::new(r"C:\Program Files\ByteDance\douyin\4.8.0\AwemeDesktop.exe"),
+            None,
+        ));
+
+        // 2. Steam.exe <-> bin\cef\cef.win64\steamwebhelper.exe & Discord Update.exe <-> app-1.0\Discord.exe
+        assert!(are_same_app_exes(
+            Path::new(r"D:\Program Files (x86)\Steam\Steam.exe"),
+            None,
+            Path::new(r"D:\Program Files (x86)\Steam\bin\cef\cef.win64\steamwebhelper.exe"),
+            None,
+        ));
+        assert!(are_same_app_exes(
+            Path::new(r"C:\Users\h1586\AppData\Local\Discord\Update.exe"),
+            None,
+            Path::new(r"C:\Users\h1586\AppData\Local\Discord\app-1.0.9275\Discord.exe"),
+            None,
+        ));
+
+        // 3. Simultaneous Douyin launcher + main window inside WindowTracker merge into ONE group
+        //    and promote main Douyin.exe over douyin_launcher.exe!
+        let mut groups = Vec::new();
+        window_tracker::insert_window_into_groups(
+            &mut groups,
+            TrackedWindow {
+                hwnd: HWND(0x1001 as *mut _),
+                title: "抖音".into(),
+                minimized: false,
+                is_foreground: false,
+            },
+            Some(PathBuf::from(r"C:\Program Files\ByteDance\douyin\douyin_launcher.exe")),
+            None,
+        );
+        window_tracker::insert_window_into_groups(
+            &mut groups,
+            TrackedWindow {
+                hwnd: HWND(0x1002 as *mut _),
+                title: "抖音 - 记录美好生活".into(),
+                minimized: false,
+                is_foreground: true,
+            },
+            Some(PathBuf::from(r"C:\Program Files\ByteDance\douyin\4.8.0\douyin.exe")),
+            None,
+        );
+        assert_eq!(groups.len(), 1, "Douyin launcher + main window must merge into 1 Dock icon");
+        assert_eq!(groups[0].windows.len(), 2);
+        assert!(groups[0].is_foreground);
+        assert_eq!(
+            groups[0].match_key,
+            r"c:\program files\bytedance\douyin\4.8.0\douyin.exe"
+        );
+
+        // 4. Negative safety checks: NEVER falsely merge distinct apps!
+        // Office Word vs Excel in shared Office16 folder
+        assert!(!are_same_app_exes(
+            Path::new(r"C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE"),
+            None,
+            Path::new(r"C:\Program Files\Microsoft Office\root\Office16\EXCEL.EXE"),
+            None,
+        ));
+        // Chrome vs Chrome Douyin PWA (distinct AUMIDs!)
+        assert!(!are_same_app_exes(
+            Path::new(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            Some("chrome"),
+            Path::new(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            Some("chrome._crx_douyin123"),
+        ));
+        // Same PWA AUMID between chrome_proxy.exe shortcut and running chrome.exe PWA window -> MATCHES!
+        assert!(are_same_app_exes(
+            Path::new(r"C:\Program Files\Google\Chrome\Application\chrome_proxy.exe"),
+            Some("chrome._crx_douyin123"),
+            Path::new(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            Some("chrome._crx_douyin123"),
+        ));
+        // Two unrelated portable EXEs sitting directly on Desktop
+        assert!(!are_same_app_exes(
+            Path::new(r"C:\Users\h1586\Desktop\ToolA.exe"),
+            None,
+            Path::new(r"C:\Users\h1586\Desktop\ToolB.exe"),
+            None,
+        ));
+
+        // Verify PROPVARIANT::default() (VT_EMPTY) formats as empty string (never fake AUMID)
+        assert!(windows::core::PROPVARIANT::default().to_string().trim().is_empty());
     }
 
     #[test]
@@ -5942,6 +6622,7 @@ mod tests {
                 name: "A".into(),
                 launch_path: PathBuf::from("a.exe"),
                 target_exe: Some(PathBuf::from("a.exe")),
+                aumid: None,
                 is_separator: false,
             },
             PinnedDockApp::new_divider(),
@@ -5950,6 +6631,7 @@ mod tests {
                 name: "B".into(),
                 launch_path: PathBuf::from("b.exe"),
                 target_exe: Some(PathBuf::from("b.exe")),
+                aumid: None,
                 is_separator: false,
             },
             PinnedDockApp::new_divider(),
@@ -5966,5 +6648,78 @@ mod tests {
         pinned.retain(|p| p.match_key != sep_key);
         assert_eq!(pinned.len(), 3);
         assert!(pinned[2].is_divider());
+    }
+
+    #[test]
+    fn running_divider_auto_appears_dedups_and_tracks_cross_drag() {
+        // No unpinned apps -> hidden (0 extra width)
+        assert_eq!(compute_running_divider_split(10, 0, false, false, false), None);
+        // 0 left pinned apps -> hidden (no orphan divider)
+        assert_eq!(compute_running_divider_split(0, 2, false, false, false), None);
+        // 10 left pinned + 2 unpinned -> appears cleanly at index 10 (left of temp apps)
+        assert_eq!(compute_running_divider_split(10, 2, false, false, false), Some(10));
+        // Last left pinned slot is already a manual category divider -> deduplicated!
+        assert_eq!(compute_running_divider_split(10, 2, true, false, false), None);
+        // Dragging 1 of 2 unpinned apps left into Left Pinned Zone -> shifts to 11
+        assert_eq!(compute_running_divider_split(10, 2, false, true, false), Some(11));
+        // Dragging 1 of 2 unpinned apps right into Right Pinned Zone -> stays at 10 (1 temp app remains!)
+        assert_eq!(compute_running_divider_split(10, 2, false, false, true), Some(10));
+        // Dragging the ONLY unpinned app into Left OR Right Pinned Zone -> hides cleanly mid-drag!
+        assert_eq!(compute_running_divider_split(10, 1, false, true, false), None);
+        assert_eq!(compute_running_divider_split(10, 1, false, false, true), None);
+    }
+
+    #[test]
+    fn divider_based_left_right_pinned_zones_place_temp_apps_left_of_right_zone() {
+        let mk_app = |k: &str| PinnedDockApp {
+            match_key: k.into(),
+            name: k.into(),
+            launch_path: PathBuf::from(k),
+            target_exe: Some(PathBuf::from(k)),
+            aumid: None,
+            is_separator: false,
+        };
+
+        // 1. User's exact layout: [Sep0, App1, App2, Sep3, Downloads] with show_launchpad_divider=false
+        //    Temp running apps must be inserted at index 3 (strictly LEFT of Sep3 + Downloads!).
+        let user_pinned = vec![
+            PinnedDockApp::new_divider(),
+            mk_app("chrome.exe"),
+            mk_app("steam.exe"),
+            PinnedDockApp::new_divider(),
+            mk_app("downloads"),
+        ];
+        assert_eq!(compute_right_pinned_split(&user_pinned, false), 3);
+
+        // 2. Multi-category left layout: [Sep0, Work1, Sep2, Chat1, Sep4, Downloads]
+        //    Rightmost divider is Sep4 -> Left Zone=[0..4], Temp Apps inserted at 4, Right Zone=[Sep4, Downloads]!
+        let multi_cat = vec![
+            PinnedDockApp::new_divider(),
+            mk_app("vscode.exe"),
+            PinnedDockApp::new_divider(),
+            mk_app("weixin.exe"),
+            PinnedDockApp::new_divider(),
+            mk_app("downloads"),
+        ];
+        assert_eq!(compute_right_pinned_split(&multi_cat, false), 4);
+
+        // 3. Only a leading divider after Launchpad (show_launchpad_divider=false): [Sep0, App1, App2]
+        //    Sep0 is NOT a right-zone divider -> falls back to len=3 (temp apps appear left of Trash).
+        let leading_only = vec![
+            PinnedDockApp::new_divider(),
+            mk_app("chrome.exe"),
+            mk_app("steam.exe"),
+        ];
+        assert_eq!(compute_right_pinned_split(&leading_only, false), 3);
+
+        // 4. Built-in Launchpad divider enabled + custom divider at index 0 ([Sep0, Downloads]):
+        //    Sep0 IS the right-zone divider (empty Left Zone, Temp Apps at 0, Right Zone=[Sep0, Downloads])!
+        let right_only = vec![PinnedDockApp::new_divider(), mk_app("downloads")];
+        assert_eq!(compute_right_pinned_split(&right_only, true), 0);
+
+        // 5. No custom dividers at all -> falls back to len (left of Trash).
+        let no_dividers = vec![mk_app("chrome.exe"), mk_app("steam.exe")];
+        assert_eq!(compute_right_pinned_split(&no_dividers, true), 2);
+        assert_eq!(compute_right_pinned_split(&no_dividers, false), 2);
     }
 }

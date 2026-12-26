@@ -1,6 +1,6 @@
 [package]
 name = "deskpad"
-version = "0.1.0"
+version = "4.7.6"
 edition = "2021"
 build = "build.rs"
 
@@ -45,6 +45,7 @@ features = [
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_NetworkManagement_WiFi",
+    "Win32_Networking_WinHttp",
     "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Storage_FileSystem",

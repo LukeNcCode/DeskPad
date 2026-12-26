@@ -5,8 +5,8 @@ use std::path::Path;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
-    DeleteObject, GetDIBits, GetObjectW, HBITMAP, SelectObject,
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDIBits, GetObjectW, HBITMAP, SelectObject,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{
@@ -16,7 +16,7 @@ use windows::Win32::UI::Shell::{
     SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, GetIconInfo, HICON, ICONINFO, PrivateExtractIconsW,
+    DI_NORMAL, DestroyIcon, DrawIconEx, GetIconInfo, HICON, ICONINFO, PrivateExtractIconsW,
 };
 
 use crate::shortcuts::{read_lnk_pidl, IconSource, LaunchTarget};
@@ -300,6 +300,9 @@ fn hicon_to_pixels(hicon: HICON) -> Option<IconPixels> {
             }
             premultiply_bgra(&mut color_px.bgra);
             Some(color_px)
+        } else if !info.hbmMask.is_invalid() {
+            // Monochrome / mask-only HICON (no hbmColor): render cleanly via DrawIconEx onto a 32-bit DIB!
+            draw_hicon_via_dib(hicon, 32)
         } else {
             None
         };
@@ -311,6 +314,76 @@ fn hicon_to_pixels(hicon: HICON) -> Option<IconPixels> {
             let _ = DeleteObject(info.hbmMask);
         }
         result
+    }
+}
+
+/// Fallback HICON rasterizer using `DrawIconEx` onto a 32-bit top-down DIB for monochrome/DDB icons.
+fn draw_hicon_via_dib(hicon: HICON, size: u32) -> Option<IconPixels> {
+    unsafe {
+        let hdc = CreateCompatibleDC(None);
+        if hdc.is_invalid() {
+            return None;
+        }
+        let mut bi = BITMAPINFO::default();
+        bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bi.bmiHeader.biWidth = size as i32;
+        bi.bmiHeader.biHeight = -(size as i32);
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB.0;
+
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let Ok(hbmp) = CreateDIBSection(hdc, &bi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            let _ = DeleteDC(hdc);
+            return None;
+        };
+        let byte_len = (size as usize) * (size as usize) * 4;
+        if bits.is_null() {
+            let _ = DeleteObject(hbmp);
+            let _ = DeleteDC(hdc);
+            return None;
+        }
+        std::ptr::write_bytes(bits as *mut u8, 0, byte_len);
+        let old = SelectObject(hdc, hbmp);
+        let ok = DrawIconEx(
+            hdc,
+            0,
+            0,
+            hicon,
+            size as i32,
+            size as i32,
+            0,
+            None,
+            DI_NORMAL,
+        )
+        .is_ok();
+        SelectObject(hdc, old);
+
+        let mut buf = if ok {
+            std::slice::from_raw_parts(bits as *const u8, byte_len).to_vec()
+        } else {
+            Vec::new()
+        };
+        let _ = DeleteObject(hbmp);
+        let _ = DeleteDC(hdc);
+
+        if !ok {
+            return None;
+        }
+        let any_alpha = buf.chunks_exact(4).any(|p| p[3] != 0);
+        if !any_alpha {
+            for p in buf.chunks_exact_mut(4) {
+                if p[0] != 0 || p[1] != 0 || p[2] != 0 {
+                    p[3] = 255;
+                }
+            }
+        }
+        premultiply_bgra(&mut buf);
+        Some(IconPixels {
+            width: size,
+            height: size,
+            bgra: buf,
+        })
     }
 }
 

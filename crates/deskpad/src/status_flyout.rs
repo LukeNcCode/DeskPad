@@ -65,6 +65,7 @@ use crate::renderer::{point_in_rect, rect, rgba};
 use crate::system_status::{self, AudioDeviceInfo, PowerPlanInfo, SystemStatus};
 use crate::theme::PanelPalette;
 use crate::tray_proxy::{TrayIconId, TrayIconItem, TrayMouseEvent};
+use crate::updater::{UpdatePhase, UpdateSnapshot};
 
 const FLYOUT_CLASS: PCWSTR = w!("DeskPad_LiquidGlass_Flyout_v3");
 const FLYOUT_ANIM_TIMER: usize = 201;
@@ -109,6 +110,8 @@ pub enum SettingsAction {
     ToggleHideNativeTaskbar,
     ToggleShowDockTrash,
     ToggleSpotlightHotkey,
+    ToggleAutoUpdate,
+    TriggerUpdateAction,
     CycleHotCorner(u8),
     ToggleKeepAwake,
     ToggleDoNotDisturb,
@@ -191,6 +194,7 @@ enum FlyoutHit {
     SettingsTheme(ThemeMode),
     SettingsIconSlider,
     SettingsToggle(usize),
+    SettingsUpdateAction,
     SettingsHotCorner(u8),
     SettingsRemoveGame(usize),
 }
@@ -241,6 +245,7 @@ pub struct StatusFlyout {
     media: MediaSnapshot,
     media_thumb_ver: u64,
     settings_cfg: DockConfig,
+    update_snap: UpdateSnapshot,
     audio_devices: Vec<AudioDeviceInfo>,
     power_plans: Vec<PowerPlanInfo>,
     power_confirm: Option<(PowerConfirmKind, Instant)>,
@@ -362,6 +367,7 @@ impl StatusFlyout {
                 media: MediaSnapshot::default(),
                 media_thumb_ver: 0,
                 settings_cfg: DockConfig::default(),
+                update_snap: UpdateSnapshot::default(),
                 audio_devices: Vec::new(),
                 power_plans: Vec::new(),
                 power_confirm: None,
@@ -519,6 +525,13 @@ impl StatusFlyout {
         self.tray_notice = Some((msg.into(), Instant::now()));
         if self.is_open_kind(FlyoutKind::Tray) {
             self.render_frame();
+        }
+    }
+
+    pub fn set_update_snapshot(&mut self, snap: UpdateSnapshot) {
+        self.update_snap = snap;
+        if self.is_open_kind(FlyoutKind::Settings) {
+            self.request_render();
         }
     }
 
@@ -813,7 +826,6 @@ impl StatusFlyout {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
             let _ = PostMessageW(self.dock_hwnd, WM_FLYOUT_CLOSED, WPARAM(0), LPARAM(0));
         }
-        self.renderer.trim_gpu();
     }
 
     fn refresh_data(&mut self) {
@@ -931,7 +943,8 @@ impl StatusFlyout {
                         .div_ceil(2) as f32;
                     32.0 + rows * 26.0
                 };
-                (348.0, 524.0 + game_extra)
+                // 10 toggles + Hot Corners + Auto-Update card
+                (352.0, 602.0 + game_extra)
             }
         }
     }
@@ -2087,7 +2100,7 @@ impl StatusFlyout {
         rect(p.left + 16.0, p.top + 124.0, p.right - 16.0, p.top + 142.0)
     }
 
-    fn settings_toggles(&self) -> [(&'static str, bool); 9] {
+    fn settings_toggles(&self) -> [(&'static str, bool); 10] {
         let c = &self.settings_cfg;
         [
             ("启用顶部 macOS 状态横条", c.top_bar_enabled),
@@ -2099,12 +2112,20 @@ impl StatusFlyout {
             ("屏蔽 Windows 原生任务栏", c.hide_native_taskbar),
             ("软件坞右侧显示废纸篓", c.show_dock_trash),
             ("Alt + Space 呼出 Spotlight 搜索", c.spotlight_hotkey_enabled),
+            ("自动检查更新（国内加速节点）", c.auto_update_enabled),
         ]
+    }
+
+    fn settings_update_card_rects(&self, p: D2D_RECT_F) -> (D2D_RECT_F, D2D_RECT_F) {
+        let top = p.top + 162.0 + 10.0 * 30.0 + 8.0;
+        let card = rect(p.left + 16.0, top, p.right - 16.0, top + 36.0);
+        let btn = rect(card.right - 82.0, card.top + 5.0, card.right - 6.0, card.bottom - 5.0);
+        (card, btn)
     }
 
     fn settings_hot_corner_rects(&self, p: D2D_RECT_F) -> [(D2D_RECT_F, u8, &'static str, &'static str, bool); 4] {
         let hc = &self.settings_cfg.hot_corners;
-        let top = p.top + 162.0 + 9.0 * 30.0 + 30.0;
+        let top = p.top + 162.0 + 10.0 * 30.0 + 50.0 + 30.0;
         let gap = 8.0;
         let cw = (p.right - p.left - 32.0 - gap) * 0.5;
         let x0 = p.left + 16.0;
@@ -2126,7 +2147,7 @@ impl StatusFlyout {
             self.ink(0.96 * alpha),
         );
         self.renderer.draw_text(
-            "v4.7.4",
+            &format!("v{}", crate::updater::CURRENT_VERSION),
             &self.renderer.fmt_body_right,
             rect(p.right - 74.0, p.top + 14.0, p.right - 18.0, p.top + 38.0),
             self.accent_col(0.86 * alpha),
@@ -2202,8 +2223,95 @@ impl StatusFlyout {
             self.draw_toggle_pill(sw, if *on { 1.0 } else { 0.0 }, hov, alpha);
         }
 
+        // Auto-Update status & action bar (built-in China GitHub acceleration nodes)
+        let (upd_card, upd_btn) = self.settings_update_card_rects(p);
+        self.renderer
+            .fill_rr(upd_card, 9.0, self.surface(0.075, 0.055, alpha));
+        self.renderer
+            .stroke_rr(upd_card, 9.0, 1.0, self.surface(0.13, 0.11, alpha));
+
+        let status_txt = self.update_snap.status_text();
+        let status_col = match &self.update_snap.phase {
+            UpdatePhase::Available { .. } | UpdatePhase::ReadyToInstall { .. } => {
+                self.accent_col(0.96 * alpha)
+            }
+            UpdatePhase::Error(_) => rgba(pal.danger.r, pal.danger.g, pal.danger.b, 0.92 * alpha),
+            _ => self.ink(0.76 * alpha),
+        };
+        self.renderer.draw_text(
+            &status_txt,
+            &self.renderer.fmt_small,
+            rect(upd_card.left + 10.0, upd_card.top + 2.0, upd_btn.left - 6.0, upd_card.bottom - 4.0),
+            status_col,
+        );
+
+        // Live download progress bar along the bottom edge of the update card
+        if let Some(frac) = self.update_snap.download_fraction() {
+            let track = rect(upd_card.left + 8.0, upd_card.bottom - 4.5, upd_btn.left - 8.0, upd_card.bottom - 2.0);
+            self.renderer.fill_rr(track, 1.25, self.surface(0.16, 0.14, alpha));
+            let fill_w = ((track.right - track.left) * frac).max(3.0);
+            self.renderer.fill_rr(
+                rect(track.left, track.top, track.left + fill_w, track.bottom),
+                1.25,
+                rgba(pal.accent.r, pal.accent.g, pal.accent.b, 0.96 * alpha),
+            );
+        }
+
+        let upd_hov = self.hovered == Some(FlyoutHit::SettingsUpdateAction);
+        let (btn_lbl, btn_accent, btn_green, btn_busy) = match &self.update_snap.phase {
+            UpdatePhase::Checking => ("检查中...", false, false, true),
+            UpdatePhase::Available { .. } => ("立即更新", true, false, false),
+            UpdatePhase::Downloading { .. } => ("下载中...", false, false, true),
+            UpdatePhase::ReadyToInstall { .. } => ("安装更新", false, true, false),
+            UpdatePhase::Installing { .. } => ("安装中...", false, true, true),
+            UpdatePhase::Idle | UpdatePhase::UpToDate | UpdatePhase::Error(_) => {
+                ("检查更新", false, false, false)
+            }
+        };
+        if btn_accent {
+            self.renderer.fill_rr(
+                upd_btn,
+                7.0,
+                rgba(pal.accent.r, pal.accent.g, pal.accent.b, (if upd_hov { 0.96 } else { 0.84 }) * alpha),
+            );
+            self.renderer.draw_text(
+                btn_lbl,
+                &self.renderer.fmt_small_center,
+                upd_btn,
+                rgba(1.0, 1.0, 1.0, 0.98 * alpha),
+            );
+        } else if btn_green {
+            self.renderer.fill_rr(
+                upd_btn,
+                7.0,
+                rgba(pal.green.r, pal.green.g, pal.green.b, (if upd_hov { 0.94 } else { 0.82 }) * alpha),
+            );
+            self.renderer.draw_text(
+                btn_lbl,
+                &self.renderer.fmt_small_center,
+                upd_btn,
+                rgba(1.0, 1.0, 1.0, 0.98 * alpha),
+            );
+        } else {
+            self.renderer.fill_rr(
+                upd_btn,
+                7.0,
+                self.surface(
+                    if upd_hov && !btn_busy { 0.18 } else { 0.10 },
+                    if upd_hov && !btn_busy { 0.13 } else { 0.07 },
+                    alpha,
+                ),
+            );
+            self.renderer.draw_text(
+                btn_lbl,
+                &self.renderer.fmt_small_center,
+                upd_btn,
+                self.ink((if btn_busy { 0.54 } else { 0.90 }) * alpha),
+            );
+        }
+
         // Hot Corners 2x2 selector
-        let hc_div = list_top + 9.0 * 30.0 + 4.0;
+        let hc_div = list_top + 10.0 * 30.0 + 50.0;
         self.renderer.draw_line(
             p.left + 16.0,
             hc_div,
@@ -3147,11 +3255,15 @@ impl StatusFlyout {
                     return Some(FlyoutHit::SettingsIconSlider);
                 }
                 let list_top = p.top + 162.0;
-                for i in 0..9 {
+                for i in 0..10 {
                     let ry = list_top + i as f32 * 30.0;
                     if point_in_rect(x, y, rect(p.left + 12.0, ry, p.right - 12.0, ry + 27.0)) {
                         return Some(FlyoutHit::SettingsToggle(i));
                     }
+                }
+                let (_, upd_btn) = self.settings_update_card_rects(p);
+                if point_in_rect(x, y, upd_btn) {
+                    return Some(FlyoutHit::SettingsUpdateAction);
                 }
                 for (cr, corner_id, _, _, _) in self.settings_hot_corner_rects(p) {
                     if point_in_rect(x, y, cr) {
@@ -3159,7 +3271,7 @@ impl StatusFlyout {
                     }
                 }
                 if !self.settings_cfg.game_fullscreen_blacklist.is_empty() {
-                    let chip_top = list_top + 9.0 * 30.0 + 4.0 + 88.0 + 24.0;
+                    let chip_top = list_top + 10.0 * 30.0 + 50.0 + 88.0 + 24.0;
                     let gap = 8.0;
                     let cw = (p.right - p.left - 32.0 - gap) * 0.5;
                     for i in 0..self.settings_cfg.game_fullscreen_blacklist.len().min(6) {
@@ -3629,14 +3741,30 @@ impl StatusFlyout {
                         self.settings_cfg.show_dock_trash = !self.settings_cfg.show_dock_trash;
                         SettingsAction::ToggleShowDockTrash
                     }
-                    _ => {
+                    8 => {
                         self.settings_cfg.spotlight_hotkey_enabled =
                             !self.settings_cfg.spotlight_hotkey_enabled;
                         SettingsAction::ToggleSpotlightHotkey
                     }
+                    _ => {
+                        self.settings_cfg.auto_update_enabled =
+                            !self.settings_cfg.auto_update_enabled;
+                        SettingsAction::ToggleAutoUpdate
+                    }
                 };
                 self.push_settings_action(act);
                 self.render_frame();
+            }
+            FlyoutHit::SettingsUpdateAction => {
+                if !matches!(
+                    self.update_snap.phase,
+                    UpdatePhase::Checking
+                        | UpdatePhase::Downloading { .. }
+                        | UpdatePhase::Installing { .. }
+                ) {
+                    self.push_settings_action(SettingsAction::TriggerUpdateAction);
+                    self.render_frame();
+                }
             }
             FlyoutHit::SettingsHotCorner(corner_id) => {
                 match corner_id {

@@ -30,6 +30,7 @@ mod taskbar_guard;
 mod theme;
 mod top_bar;
 mod tray_proxy;
+mod updater;
 mod window_tracker;
 
 use std::path::PathBuf;
@@ -320,6 +321,7 @@ mod tests {
             show_launchpad_divider: true,
             show_trash_divider: true,
             spotlight_hotkey_enabled: false,
+            auto_update_enabled: false,
             hot_corners: dock_config::HotCornersConfig::default(),
             original_taskbar_autohide: None,
             pinned: Vec::new(),

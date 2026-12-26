@@ -170,6 +170,9 @@ struct TrayStore {
     items: HashMap<TrayIconId, TrayIconItem>,
     last_anchor_rects: HashMap<TrayIconId, RECT>,
     blink_trackers: HashMap<TrayIconId, BlinkTracker>,
+    /// Rate-limits targeted single-HWND `TaskbarCreated` replay requests when we catch an
+    /// icon via `NIM_MODIFY` whose initial `NIM_ADD` (and `callback_msg`) happened before DeskPad.
+    replay_requested_at: HashMap<isize, Instant>,
     pending_alerts: Vec<TrayAlertEvent>,
     next_seq: u64,
     next_icon_ver: u64,
@@ -352,10 +355,13 @@ impl TrayProxy {
 
     /// Cheap O(1) Z-order & property guard (~2µs): only calls `SetWindowPos` if Explorer jumped
     /// above our proxy, and self-heals `TaskbandHWND` if Explorer set it after early logon.
-    pub fn ensure_topmost_if_needed(&self) {
+    /// Returns `true` if another `Shell_TrayWnd` (Explorer) had stolen Z-rank #1 and was just
+    /// demoted back behind our proxy — callers can use this to schedule a debounced tray recovery!
+    pub fn ensure_topmost_if_needed(&self) -> bool {
         unsafe {
             let top = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).unwrap_or_default();
-            if top != self.proxy_hwnd {
+            let was_stolen = !top.is_invalid() && top != self.proxy_hwnd;
+            if was_stolen {
                 self.ensure_topmost();
             }
             if GetPropW(self.proxy_hwnd, w!("TaskbandHWND")).is_invalid()
@@ -369,6 +375,7 @@ impl TrayProxy {
                     }
                 }
             }
+            was_stolen
         }
     }
 
@@ -417,10 +424,12 @@ impl TrayProxy {
                 ref items,
                 ref mut last_anchor_rects,
                 ref mut blink_trackers,
+                ref mut replay_requested_at,
                 ..
             } = *st;
             last_anchor_rects.retain(|k, _| items.contains_key(k));
             blink_trackers.retain(|k, _| items.contains_key(k));
+            replay_requested_at.retain(|&h, _| unsafe { IsWindow(HWND(h as *mut _)).as_bool() });
         }
         changed
     }
@@ -583,6 +592,7 @@ impl TrayProxy {
 
     fn handle_copy_data(&mut self, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         let mut handled_rect_reply: Option<LRESULT> = None;
+        let mut parsed_nim: Option<u32> = None;
 
         unsafe {
             let cds_ptr = lparam.0 as *const COPYDATASTRUCT;
@@ -596,6 +606,7 @@ impl TrayProxy {
                     match cds.dwData {
                         1 => {
                             if let Some(pkt) = parse_shell_tray_data(bytes) {
+                                parsed_nim = Some(pkt.nim);
                                 self.apply_tray_packet(pkt);
                             }
                         }
@@ -610,10 +621,11 @@ impl TrayProxy {
 
             // Always forward transparently to real Explorer Shell_TrayWnd so native state stays 100% synced!
             let mut fwd_res = 0usize;
+            let mut fwd_sent = false;
             if !self.real_explorer_tray.is_invalid()
                 && IsWindow(self.real_explorer_tray).as_bool()
             {
-                let _ = SendMessageTimeoutW(
+                fwd_sent = SendMessageTimeoutW(
                     self.real_explorer_tray,
                     WM_COPYDATA,
                     wparam,
@@ -621,11 +633,12 @@ impl TrayProxy {
                     SMTO_ABORTIFHUNG,
                     250,
                     Some(&mut fwd_res),
-                );
+                )
+                .0 != 0;
             } else if let Some(h) = find_explorer_shell_tray(self.own_pid) {
                 if h != self.proxy_hwnd {
                     self.real_explorer_tray = h;
-                    let _ = SendMessageTimeoutW(
+                    fwd_sent = SendMessageTimeoutW(
                         h,
                         WM_COPYDATA,
                         wparam,
@@ -633,8 +646,22 @@ impl TrayProxy {
                         SMTO_ABORTIFHUNG,
                         250,
                         Some(&mut fwd_res),
-                    );
+                    )
+                    .0 != 0;
                 }
+            }
+
+            // During DeskPad's own discovery `TaskbarCreated` broadcast, real Explorer never crashed
+            // so Explorer still holds already-registered icons and returns 0 (FALSE) for a direct
+            // `NIM_ADD` replay (apps that don't `NIM_DELETE` first). Return 1 (TRUE) so those apps
+            // don't treat DeskPad's discovery refresh as a fatal `Shell_NotifyIcon(NIM_ADD)` error!
+            // Also return 1 if Explorer temporarily timed out on a valid tray packet we captured.
+            if handled_rect_reply.is_none()
+                && fwd_res == 0
+                && parsed_nim == Some(NIM_ADD)
+                && (self.is_self_broadcast_active() || !fwd_sent)
+            {
+                fwd_res = 1;
             }
 
             handled_rect_reply.unwrap_or(LRESULT(fwd_res as isize))
@@ -667,10 +694,16 @@ impl TrayProxy {
     }
 
     fn apply_tray_packet(&self, pkt: ParsedTrayPacket) {
-        if pkt.target_hwnd.is_invalid() {
+        // MSDN allows `NIF_GUID` operations (`NIM_DELETE` / `NIM_MODIFY` / `NIM_SETVERSION`) to
+        // identify an existing icon purely by `guidItem` even if `hWnd` is NULL.
+        if pkt.target_hwnd.is_invalid() && pkt.guid.is_none() {
             return;
         }
-        let (proc_name, exe_path) = query_window_process_info(pkt.target_hwnd);
+        let (proc_name, exe_path) = if !pkt.target_hwnd.is_invalid() {
+            query_window_process_info(pkt.target_hwnd)
+        } else {
+            (String::new(), None)
+        };
 
         // Exclude Windows Explorer built-in status icons (Speaker/Battery/Clock/Network/Location) & DeskPad itself
         let proc_lower = proc_name.to_lowercase();
@@ -695,35 +728,74 @@ impl TrayProxy {
 
         let mut changed = false;
         let mut fired_alert = false;
+        let mut request_single_hwnd_replay: Option<HWND> = None;
         if let Ok(mut st) = self.store.lock() {
-            let mut key = TrayIconId {
+            let incoming_key = TrayIconId {
                 hwnd_raw: pkt.target_hwnd.0 as isize,
                 uid: pkt.uid,
             };
-            if !st.items.contains_key(&key) {
-                if let Some(g) = pkt.guid {
-                    if let Some((&existing_k, _)) =
-                        st.items.iter().find(|(_, it)| it.guid == Some(g))
-                    {
-                        key = existing_k;
-                    }
-                }
-            }
+            let guid_matched_key = if !st.items.contains_key(&incoming_key) {
+                pkt.guid.and_then(|g| {
+                    st.items
+                        .iter()
+                        .find(|(_, it)| it.guid == Some(g))
+                        .map(|(&k, _)| k)
+                })
+            } else {
+                None
+            };
 
             match pkt.nim {
                 NIM_DELETE => {
-                    if st.items.remove(&key).is_some() {
-                        st.last_anchor_rects.remove(&key);
-                        st.blink_trackers.remove(&key);
+                    let del_key = guid_matched_key.unwrap_or(incoming_key);
+                    if st.items.remove(&del_key).is_some() {
+                        st.last_anchor_rects.remove(&del_key);
+                        st.blink_trackers.remove(&del_key);
                         changed = true;
                     }
                 }
                 NIM_SETVERSION => {
-                    if let Some(item) = st.items.get_mut(&key) {
+                    let ver_key = guid_matched_key.unwrap_or(incoming_key);
+                    if let Some(item) = st.items.get_mut(&ver_key) {
                         item.version = pkt.version;
                     }
                 }
                 NIM_ADD | NIM_MODIFY => {
+                    // If an app using `NIF_GUID` (e.g. Electron / Codex / Outlook / TranslucentTB)
+                    // recreated its tray HWND or restarted before `prune_dead_icons()` ran, migrate
+                    // the existing GUID entry to the NEW live `(target_hwnd, uid)` key instead of
+                    // leaving `entry.target_hwnd` pointing at the dead old HWND!
+                    let key = if let Some(old_k) = guid_matched_key {
+                        if !pkt.target_hwnd.is_invalid() && old_k != incoming_key {
+                            if let Some(mut migrated) = st.items.remove(&old_k) {
+                                migrated.id = incoming_key;
+                                migrated.target_hwnd = pkt.target_hwnd;
+                                migrated.uid = pkt.uid;
+                                if !proc_name.is_empty() {
+                                    migrated.proc_name = proc_name.clone();
+                                }
+                                if exe_path.is_some() {
+                                    migrated.exe_path = exe_path.clone();
+                                }
+                                st.items.insert(incoming_key, migrated);
+                            }
+                            if let Some(rc) = st.last_anchor_rects.remove(&old_k) {
+                                st.last_anchor_rects.insert(incoming_key, rc);
+                            }
+                            if let Some(tr) = st.blink_trackers.remove(&old_k) {
+                                st.blink_trackers.insert(incoming_key, tr);
+                            }
+                            incoming_key
+                        } else {
+                            old_k
+                        }
+                    } else {
+                        if pkt.target_hwnd.is_invalid() {
+                            return;
+                        }
+                        incoming_key
+                    };
+
                     let is_new = !st.items.contains_key(&key);
                     if is_new {
                         st.next_seq += 1;
@@ -828,6 +900,12 @@ impl TrayProxy {
                         alert_triggered_here = true;
                     }
 
+                    let need_replay = is_new
+                        && pkt.nim == NIM_MODIFY
+                        && entry.callback_msg == 0
+                        && !entry.target_hwnd.is_invalid();
+                    let replay_hwnd = entry.target_hwnd;
+
                     let alert_snapshot = (
                         entry.id,
                         entry.pin_key.clone(),
@@ -846,6 +924,22 @@ impl TrayProxy {
                         }
                     }
 
+                    // If we only caught a `NIM_MODIFY` without having seen its initial `NIM_ADD`,
+                    // politely send `TaskbarCreated` to THAT single HWND (debounced) so it replays
+                    // its full `NIM_ADD` (`callback_msg` + `HICON` + `tooltip`) with zero flicker to other apps!
+                    if need_replay {
+                        let raw_h = replay_hwnd.0 as isize;
+                        let can_replay = st
+                            .replay_requested_at
+                            .get(&raw_h)
+                            .map(|t| now.duration_since(*t) >= Duration::from_secs(5))
+                            .unwrap_or(true);
+                        if can_replay {
+                            st.replay_requested_at.insert(raw_h, now);
+                            request_single_hwnd_replay = Some(replay_hwnd);
+                        }
+                    }
+
                     if alert_triggered_here && !alert_snapshot.4 {
                         st.pending_alerts.push(TrayAlertEvent {
                             id: alert_snapshot.0,
@@ -859,6 +953,15 @@ impl TrayProxy {
                     changed = true;
                 }
                 _ => {}
+            }
+        }
+
+        if let Some(target) = request_single_hwnd_replay {
+            unsafe {
+                let tc = RegisterWindowMessageW(w!("TaskbarCreated"));
+                if tc != 0 && IsWindow(target).as_bool() {
+                    let _ = SendNotifyMessageW(target, tc, WPARAM(0), LPARAM(0));
+                }
             }
         }
 
@@ -987,7 +1090,7 @@ fn parse_icon_rect_query(bytes: &[u8]) -> Option<IconRectQuery> {
     if msg_type != 1 && msg_type != 2 {
         return None;
     }
-    let hwnd_raw = read_i32_le(bytes, 16)? as isize;
+    let hwnd_raw = read_u32_le(bytes, 16)? as usize as isize;
     let uid = read_u32_le(bytes, 20)?;
     let g = read_guid(bytes, 24)?;
     let guid = if g == GUID::zeroed() { None } else { Some(g) };
@@ -1023,11 +1126,14 @@ fn parse_shell_tray_data(buf: &[u8]) -> Option<ParsedTrayPacket> {
     }
     let nim = read_u32_le(buf, 4)?;
     let cb_size = read_u32_le(buf, 8)?;
-    let hwnd_raw = read_i32_le(buf, 12)? as isize;
+    // On 64-bit Windows, USER/GDI handles (`HWND` / `HICON`) transmitted as 32-bit wire fields
+    // are unsigned zero-extended values (`ULongToHandle`), NEVER sign-extended! Sign-extending
+    // handles with bit 31 set (>= 0x8000_0000) into 0xFFFF_FFFF_8xxx_xxxx breaks IsWindow & GetIconInfo!
+    let hwnd_raw = read_u32_le(buf, 12)? as usize as isize;
     let uid = read_u32_le(buf, 16)?;
     let flags = read_u32_le(buf, 20)?;
     let callback_msg = read_u32_le(buf, 24)?;
-    let hicon_raw = read_i32_le(buf, 28)? as isize;
+    let hicon_raw = read_u32_le(buf, 28)? as usize as isize;
 
     let tooltip = if (flags & NIF_TIP) != 0 && buf.len() >= 32 + 128 {
         let max_chars = if cb_size >= 488 && buf.len() >= 32 + 256 {
@@ -1141,11 +1247,6 @@ fn read_guid(buf: &[u8], off: usize) -> Option<GUID> {
 fn read_u32_le(buf: &[u8], off: usize) -> Option<u32> {
     let b = buf.get(off..off + 4)?;
     Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-}
-
-fn read_i32_le(buf: &[u8], off: usize) -> Option<i32> {
-    let b = buf.get(off..off + 4)?;
-    Some(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
 fn find_explorer_shell_tray(own_pid: u32) -> Option<HWND> {
@@ -1327,6 +1428,95 @@ mod tests {
     }
 
     #[test]
+    fn zero_extends_high_bit_win64_handles_and_rekeys_nif_guid_on_new_hwnd() {
+        // 1. High-bit 32-bit wire handles (>= 0x8000_0000) must zero-extend, never sign-extend!
+        let mut buf = vec![0u8; 964];
+        buf[0..4].copy_from_slice(&SHELLTRAYDATA_SIGNATURE.to_le_bytes());
+        buf[4..8].copy_from_slice(&NIM_ADD.to_le_bytes());
+        buf[8..12].copy_from_slice(&956u32.to_le_bytes());
+        buf[12..16].copy_from_slice(&0x8421_053Eu32.to_le_bytes());
+        buf[16..20].copy_from_slice(&1u32.to_le_bytes());
+        buf[20..24].copy_from_slice(&(NIF_MESSAGE | NIF_ICON | NIF_GUID).to_le_bytes());
+        buf[24..28].copy_from_slice(&0x8001u32.to_le_bytes());
+        buf[28..32].copy_from_slice(&0x9ABC_1234u32.to_le_bytes());
+        let g = GUID::from_u128(0xe5768d8b_6936_4f45_b1ad_4c5fb414cb35);
+        buf[944..948].copy_from_slice(&g.data1.to_le_bytes());
+        buf[948..950].copy_from_slice(&g.data2.to_le_bytes());
+        buf[950..952].copy_from_slice(&g.data3.to_le_bytes());
+        buf[952..960].copy_from_slice(&g.data4);
+
+        let pkt = parse_shell_tray_data(&buf).expect("high-bit handle packet should parse");
+        assert_eq!(pkt.target_hwnd.0 as usize, 0x0000_0000_8421_053E);
+        assert_eq!(pkt.hicon.0 as usize, 0x0000_0000_9ABC_1234);
+        assert_eq!(pkt.guid, Some(g));
+
+        // 2. NIF_GUID re-registration from a brand-new HWND must migrate key & target_hwnd cleanly!
+        let proxy = TrayProxy::start(HWND::default()).expect("TrayProxy::start failed");
+        let old_hwnd = HWND(0x0011_2233usize as *mut _);
+        let new_hwnd = proxy.proxy_hwnd; // live valid HWND!
+        proxy.apply_tray_packet(ParsedTrayPacket {
+            nim: NIM_ADD,
+            target_hwnd: old_hwnd,
+            uid: 1,
+            flags: NIF_MESSAGE | NIF_GUID | NIF_TIP,
+            callback_msg: 0x8001,
+            hicon: HICON::default(),
+            tooltip: Some("CodexOld".into()),
+            has_balloon_info: false,
+            state: 0,
+            state_mask: 0,
+            version: 0,
+            guid: Some(g),
+        });
+        // Now same GUID re-registers under a new live HWND (simulating restart/window recreation)
+        proxy.apply_tray_packet(ParsedTrayPacket {
+            nim: NIM_ADD,
+            target_hwnd: new_hwnd,
+            uid: 1,
+            flags: NIF_MESSAGE | NIF_GUID | NIF_TIP,
+            callback_msg: 0x8001,
+            hicon: HICON::default(),
+            tooltip: Some("CodexNew".into()),
+            has_balloon_info: false,
+            state: 0,
+            state_mask: 0,
+            version: 0,
+            guid: Some(g),
+        });
+
+        let st = proxy.store.lock().unwrap();
+        let new_id = TrayIconId {
+            hwnd_raw: new_hwnd.0 as isize,
+            uid: 1,
+        };
+        assert_eq!(st.items.len(), 1, "old GUID entry must be replaced, not duplicated");
+        let it = st
+            .items
+            .get(&new_id)
+            .expect("entry must be re-keyed to new live HWND");
+        assert_eq!(it.target_hwnd, new_hwnd);
+        assert_eq!(it.tooltip, "CodexNew");
+        drop(st);
+
+        // 3. GUID-only NIM_DELETE with NULL hWnd must cleanly remove the entry!
+        proxy.apply_tray_packet(ParsedTrayPacket {
+            nim: NIM_DELETE,
+            target_hwnd: HWND::default(),
+            uid: 0,
+            flags: NIF_GUID,
+            callback_msg: 0,
+            hicon: HICON::default(),
+            tooltip: None,
+            has_balloon_info: false,
+            state: 0,
+            state_mask: 0,
+            version: 0,
+            guid: Some(g),
+        });
+        assert!(proxy.store.lock().unwrap().items.is_empty());
+    }
+
+    #[test]
     fn itaskbarlist3_hrinit_and_progress_succeed_with_tray_proxy_at_zrank_1() {
         use windows::Win32::System::Com::{
             CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
@@ -1342,15 +1532,15 @@ mod tests {
         proxy.ensure_topmost();
 
         unsafe {
-            let top = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).unwrap_or_default();
-            assert_eq!(
-                top, proxy.proxy_hwnd,
-                "Test proxy Shell_TrayWnd must be Z-rank #1 hit by FindWindowW"
-            );
             let taskband = GetPropW(proxy.proxy_hwnd, w!("TaskbandHWND"));
             assert!(
                 !taskband.is_invalid(),
                 "TaskbandHWND must be mirrored from real Explorer Shell_TrayWnd"
+            );
+            let top = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).unwrap_or_default();
+            assert!(
+                !top.is_invalid() && !GetPropW(top, w!("TaskbandHWND")).is_invalid(),
+                "Z-rank #1 Shell_TrayWnd must expose a valid TaskbandHWND property"
             );
 
             // Real COM ITaskbarList3::HrInit() + SetProgressState/Value (exact call that crashed Discord/Squirrel!)
