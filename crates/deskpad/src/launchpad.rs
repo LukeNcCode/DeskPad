@@ -14,7 +14,8 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITORINFO, MONITOR_DEFAULTTONEAREST, MonitorFromPoint, ValidateRect,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, GetClipboardData, OpenClipboard,
+    AddClipboardFormatListener, CloseClipboard, GetClipboardData, OpenClipboard,
+    RemoveClipboardFormatListener,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
@@ -35,7 +36,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, CreateWindowExW, DefWindowProcW,
     DestroyWindow, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId,
     GWLP_USERDATA, HICON, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IDC_IBEAM,
-    IMAGE_ICON, KillTimer, LR_DEFAULTCOLOR, LoadCursorW, LoadImageW, PostMessageW, PostQuitMessage,
+    IMAGE_ICON, IsHungAppWindow, KillTimer, LR_DEFAULTCOLOR, LoadCursorW, LoadImageW, PostMessageW,
+    PostQuitMessage,
     RegisterClassW, SC_MINIMIZE, SPI_SETDESKWALLPAPER, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
     SW_SHOW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY,
@@ -50,19 +52,24 @@ use crate::anim::{self, Spring1D, VsyncSubscription, WM_VSYNC_TICK};
 use crate::app_catalog::{self, AppsFolderEntry};
 use crate::app_vault::{self, VaultState};
 use crate::autostart;
+use crate::clipboard_history::{ClipboardPanel, ClipboardStore, PendingPinImage};
 use crate::config::AppConfig;
 use crate::desktop_icons;
 use crate::dock::LiquidGlassDock;
 #[cfg(test)]
 use crate::dock_config::DockConfig;
 use crate::icon_loader::{self, IconPixels};
+use crate::image_codec;
 use crate::ipc::{
     self, IPC_WINDOW_CLASS, IPC_WINDOW_TITLE, WM_DESKPAD_APPS_INDEXED, WM_DESKPAD_COLLECT,
-    WM_DESKPAD_QUIT, WM_DESKPAD_REFRESH, WM_DESKPAD_RESTORE, WM_DESKPAD_SHOW, WM_DESKPAD_TOGGLE,
-    WM_DESKPAD_TOGGLE_SPOTLIGHT,
+    WM_DESKPAD_PIN_IMAGE, WM_DESKPAD_QUIT, WM_DESKPAD_REFRESH, WM_DESKPAD_RESTORE,
+    WM_DESKPAD_SHOW, WM_DESKPAD_START_SCREENSHOT, WM_DESKPAD_SYNC_CLIPBOARD_CFG, WM_DESKPAD_TOGGLE,
+    WM_DESKPAD_TOGGLE_CLIPBOARD, WM_DESKPAD_TOGGLE_SPOTLIGHT,
 };
 use crate::liquid_glass::SharedGpuContext;
+use crate::long_screenshot::WM_LONG_CAPTURE_FINISHED;
 use crate::renderer::{mat_identity, point_in_rect, rect, rgba, Renderer};
+use crate::screenshot::{ScreenshotManager, WM_PIN_CLOSE_ALL, WM_PIN_CLOSED, WM_SCREENSHOT_FINISHED};
 use crate::search;
 use crate::shortcuts::{self, AppShortcut, LaunchTarget};
 use crate::spotlight::{SpotlightBar, WM_SPOTLIGHT_COMMAND};
@@ -72,6 +79,7 @@ use crate::wallpaper::{self, WallpaperPreview};
 
 const OVERLAY_CLASS: PCWSTR = w!("DeskPad_Launchpad_Overlay_v1");
 const WM_LAUNCHPAD_WALLPAPER_READY: u32 = WM_APP + 63;
+const WM_CLIPBOARDUPDATE: u32 = 0x031D;
 const CARET_TIMER_ID: usize = 2;
 const STARTUP_WARMUP_TIMER_ID: usize = 3;
 const LAUNCHPAD_PHASE_TIMER_ID: usize = 4;
@@ -187,6 +195,11 @@ pub struct LaunchpadApp {
     pub dock: Option<Box<LiquidGlassDock>>,
     shared_gpu: SharedGpuContext,
     spotlight: Option<Box<SpotlightBar>>,
+    clipboard_store: Arc<Mutex<ClipboardStore>>,
+    clipboard_panel: Option<Box<ClipboardPanel>>,
+    clipboard_listener_registered: bool,
+    pending_pin_image: Arc<Mutex<Option<PendingPinImage>>>,
+    screenshot: ScreenshotManager,
     renderer: Renderer,
     config: AppConfig,
     vault_state: VaultState,
@@ -381,6 +394,7 @@ impl LaunchpadApp {
             // GPU driver startups on reboot!
             let shared_gpu = SharedGpuContext::new()?;
 
+            let is_test_mode = override_dock_cfg.is_some();
             // Bring up TopMenuBar + LiquidGlassDock FIRST so the user sees them immediately at boot!
             let dock = match override_dock_cfg {
                 Some(cfg) => {
@@ -409,6 +423,18 @@ impl LaunchpadApp {
                 Renderer::new_with_shared(&shared_gpu, overlay_hwnd, init_w, init_h, init_dpi)?;
             let config = AppConfig::load();
             let vault_state = VaultState::load();
+            let init_clip_days = dock
+                .as_ref()
+                .map(|d| d.config.clipboard_retention_days)
+                .unwrap_or(7);
+            let clipboard_store = Arc::new(Mutex::new(ClipboardStore::load_default(init_clip_days)));
+            let pending_pin_image = Arc::new(Mutex::new(None));
+            let screenshot = ScreenshotManager::new(ipc_hwnd, shared_gpu.clone());
+            let clipboard_listener_registered = if !is_test_mode {
+                AddClipboardFormatListener(ipc_hwnd).is_ok()
+            } else {
+                false
+            };
 
             let mut app = Box::new(Self {
                 ipc_hwnd,
@@ -416,6 +442,11 @@ impl LaunchpadApp {
                 dock,
                 shared_gpu,
                 spotlight: None,
+                clipboard_store,
+                clipboard_panel: None,
+                clipboard_listener_registered,
+                pending_pin_image,
+                screenshot,
                 renderer,
                 config,
                 vault_state,
@@ -1127,7 +1158,105 @@ impl LaunchpadApp {
                 SpotlightCommandId::OpenWindowsSettings => {
                     system_status::open_uri("ms-settings:");
                 }
+                SpotlightCommandId::StartScreenshot => {
+                    self.handle_start_screenshot();
+                }
+                SpotlightCommandId::OpenClipboardHistory => {
+                    self.handle_toggle_clipboard();
+                }
             }
+        }
+    }
+
+    pub fn handle_start_screenshot(&mut self) {
+        if self.state != VisibilityState::Hidden {
+            self.finish_close();
+        }
+        if let Some(ref mut sp) = self.spotlight {
+            sp.close();
+        }
+        if let Some(ref mut cb) = self.clipboard_panel {
+            cb.hide();
+        }
+        self.screenshot.start_capture();
+    }
+
+    pub fn handle_toggle_clipboard(&mut self) {
+        if self.state != VisibilityState::Hidden {
+            self.finish_close();
+        }
+        if let Some(ref mut sp) = self.spotlight {
+            sp.close();
+        }
+        let is_light = self
+            .dock
+            .as_ref()
+            .map(|d| d.panel_light_theme())
+            .unwrap_or(false);
+        if self.clipboard_panel.is_none() {
+            if let Ok(panel) = ClipboardPanel::create(
+                &self.shared_gpu,
+                self.ipc_hwnd,
+                Arc::clone(&self.clipboard_store),
+                Arc::clone(&self.pending_pin_image),
+            ) {
+                self.clipboard_panel = Some(panel);
+            }
+        }
+        if let Some(ref mut panel) = self.clipboard_panel {
+            panel.toggle(is_light);
+        }
+    }
+
+    fn handle_clipboard_update(&mut self) {
+        let enabled = self
+            .dock
+            .as_ref()
+            .map(|d| d.config.clipboard_enabled)
+            .unwrap_or(true);
+        if !enabled {
+            return;
+        }
+        let ignore = self
+            .clipboard_store
+            .lock()
+            .map(|st| st.should_ignore_update())
+            .unwrap_or(false);
+        if ignore {
+            return;
+        }
+        let mut own = vec![self.ipc_hwnd, self.overlay_hwnd];
+        own.extend(self.screenshot.own_hwnds());
+        if let Some(ref cb) = self.clipboard_panel {
+            own.push(cb.hwnd);
+        }
+        let (mut label, exe_lower) = system_status::query_foreground_app_label(&own);
+        if self.screenshot.is_capturing() {
+            label = "DeskPad 截图".to_string();
+        }
+        if let Some(payload) = image_codec::read_clipboard_payload(exe_lower.as_deref()) {
+            let changed = self
+                .clipboard_store
+                .lock()
+                .map(|mut st| st.record_payload(payload, label))
+                .unwrap_or(false);
+            if changed {
+                if let Some(ref mut panel) = self.clipboard_panel {
+                    panel.notify_store_changed();
+                }
+            }
+        }
+    }
+
+    fn handle_pin_image_from_clipboard(&mut self) {
+        let req = self
+            .pending_pin_image
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some(img) = req {
+            self.screenshot
+                .pin_image_centered(img.width, img.height, img.bgra);
         }
     }
 
@@ -3312,9 +3441,15 @@ impl LaunchpadApp {
 impl Drop for LaunchpadApp {
     fn drop(&mut self) {
         self.spotlight = None;
+        self.clipboard_panel = None;
+        self.screenshot.close_all_pins();
         self.restore_dock_on_exit();
         self.dock = None;
         unsafe {
+            if self.clipboard_listener_registered && !self.ipc_hwnd.is_invalid() {
+                let _ = RemoveClipboardFormatListener(self.ipc_hwnd);
+                self.clipboard_listener_registered = false;
+            }
             if !self.overlay_hwnd.is_invalid() {
                 SetWindowLongPtrW(self.overlay_hwnd, GWLP_USERDATA, 0);
                 let _ = DestroyWindow(self.overlay_hwnd);
@@ -3343,6 +3478,48 @@ unsafe extern "system" fn ipc_wnd_proc(
             }
             WM_DESKPAD_TOGGLE_SPOTLIGHT => {
                 app.handle_toggle_spotlight();
+                return LRESULT(0);
+            }
+            WM_DESKPAD_START_SCREENSHOT => {
+                app.handle_start_screenshot();
+                return LRESULT(0);
+            }
+            WM_DESKPAD_TOGGLE_CLIPBOARD => {
+                app.handle_toggle_clipboard();
+                return LRESULT(0);
+            }
+            WM_DESKPAD_SYNC_CLIPBOARD_CFG => {
+                let days = wparam.0 as u32;
+                if let Ok(mut st) = app.clipboard_store.lock() {
+                    st.set_retention_days(days);
+                }
+                if let Some(ref mut panel) = app.clipboard_panel {
+                    panel.notify_store_changed();
+                }
+                return LRESULT(0);
+            }
+            WM_DESKPAD_PIN_IMAGE => {
+                app.handle_pin_image_from_clipboard();
+                return LRESULT(0);
+            }
+            WM_SCREENSHOT_FINISHED => {
+                app.screenshot.on_overlay_finished();
+                return LRESULT(0);
+            }
+            WM_LONG_CAPTURE_FINISHED => {
+                app.screenshot.on_long_capture_finished();
+                return LRESULT(0);
+            }
+            WM_PIN_CLOSED => {
+                app.screenshot.close_pin(wparam.0);
+                return LRESULT(0);
+            }
+            WM_PIN_CLOSE_ALL => {
+                app.screenshot.close_all_pins();
+                return LRESULT(0);
+            }
+            WM_CLIPBOARDUPDATE => {
+                app.handle_clipboard_update();
                 return LRESULT(0);
             }
             WM_SPOTLIGHT_COMMAND => {
@@ -3601,7 +3778,7 @@ fn force_activate_window(hwnd: HWND) {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
         let cur_tid = GetCurrentThreadId();
         let fg = GetForegroundWindow();
-        let fg_tid = if !fg.is_invalid() {
+        let fg_tid = if !fg.is_invalid() && !IsHungAppWindow(fg).as_bool() {
             GetWindowThreadProcessId(fg, None)
         } else {
             0

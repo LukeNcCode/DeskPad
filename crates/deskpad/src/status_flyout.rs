@@ -19,20 +19,22 @@ use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, VIRTUAL_KEY, VK_BACK, VK_CONTROL,
-    VK_ESCAPE, VK_LBUTTON, VK_RBUTTON, VK_RETURN, VK_V,
+    VK_DELETE, VK_ESCAPE, VK_LBUTTON, VK_LWIN, VK_MENU, VK_RBUTTON, VK_RETURN, VK_RWIN, VK_SHIFT,
+    VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, CreateWindowExW, DefWindowProcW,
     DestroyWindow, GA_ROOT, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow,
     GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, GWL_EXSTYLE, GWLP_USERDATA,
-    HWND_TOPMOST, IDC_ARROW, IDC_HAND, KillTimer, LoadCursorW, MA_NOACTIVATE, PostMessageW,
+    HWND_TOPMOST, IDC_ARROW, IDC_HAND, IsHungAppWindow, KillTimer, LoadCursorW, MA_NOACTIVATE,
+    PostMessageW,
     RegisterClassW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WA_ACTIVE,
     WA_CLICKACTIVE, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY,
     WM_DWMCOMPOSITIONCHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
     WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
+    WM_SETCURSOR, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
 };
 
 #[repr(C)]
@@ -58,7 +60,7 @@ extern "system" {
 use crate::anim::{self, Spring1D, VsyncSubscription, WM_VSYNC_TICK};
 use crate::brightness::{self, BrightnessSnapshot};
 use crate::connectivity::{self, ConnectivitySnapshot, WifiNetworkInfo};
-use crate::dock_config::{DockConfig, ThemeMode};
+use crate::dock_config::{DockConfig, HotkeySpec, ThemeMode};
 use crate::liquid_glass::{LiquidGlassRenderer, SharedGpuContext};
 use crate::media_control::{self, MediaCommand, MediaSnapshot};
 use crate::renderer::{point_in_rect, rect, rgba};
@@ -97,6 +99,12 @@ pub enum TrayFlyoutAction {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyTarget {
+    Screenshot,
+    Clipboard,
+}
+
 #[derive(Debug, Clone)]
 pub enum SettingsAction {
     SetThemeMode(ThemeMode),
@@ -110,9 +118,16 @@ pub enum SettingsAction {
     ToggleHideNativeTaskbar,
     ToggleShowDockTrash,
     ToggleSpotlightHotkey,
+    ToggleClipboardEnabled,
     ToggleAutoUpdate,
     ToggleMultiMonitorTopBar,
     ToggleDockFollowCursorMonitor,
+    SetScreenshotHotkey(HotkeySpec),
+    SetClipboardHotkey(HotkeySpec),
+    SetHotkeyRecording(bool),
+    CycleClipboardRetention,
+    LaunchScreenshotNow,
+    OpenClipboardNow,
     TriggerUpdateAction,
     CloneWindowsTaskbar,
     RestoreDockPinBackup,
@@ -198,6 +213,10 @@ enum FlyoutHit {
     SettingsTheme(ThemeMode),
     SettingsIconSlider,
     SettingsToggle(usize),
+    SettingsRecordHotkey(HotkeyTarget),
+    SettingsCycleClipboardRetention,
+    SettingsQuickScreenshot,
+    SettingsQuickClipboard,
     SettingsUpdateAction,
     SettingsCloneTaskbar,
     SettingsRestorePinBackup,
@@ -251,6 +270,9 @@ pub struct StatusFlyout {
     media: MediaSnapshot,
     media_thumb_ver: u64,
     settings_cfg: DockConfig,
+    recording_hotkey: Option<HotkeyTarget>,
+    screenshot_hotkey_conflict: bool,
+    clipboard_hotkey_conflict: bool,
     update_snap: UpdateSnapshot,
     pin_clone_notice: Option<(String, bool)>,
     audio_devices: Vec<AudioDeviceInfo>,
@@ -374,6 +396,9 @@ impl StatusFlyout {
                 media: MediaSnapshot::default(),
                 media_thumb_ver: 0,
                 settings_cfg: DockConfig::default(),
+                recording_hotkey: None,
+                screenshot_hotkey_conflict: false,
+                clipboard_hotkey_conflict: false,
                 update_snap: UpdateSnapshot::default(),
                 pin_clone_notice: None,
                 audio_devices: Vec::new(),
@@ -449,6 +474,14 @@ impl StatusFlyout {
                 WPARAM(0),
                 LPARAM(0),
             );
+        }
+    }
+
+    pub fn set_hotkey_conflicts(&mut self, screenshot: bool, clipboard: bool) {
+        self.screenshot_hotkey_conflict = screenshot;
+        self.clipboard_hotkey_conflict = clipboard;
+        if self.is_open_kind(FlyoutKind::Settings) {
+            self.render_frame();
         }
     }
 
@@ -711,6 +744,9 @@ impl StatusFlyout {
         self.wifi_pwd_target = None;
         self.wifi_pwd_text.clear();
         self.wifi_pwd_reveal = false;
+        if self.recording_hotkey.take().is_some() {
+            self.push_settings_action(SettingsAction::SetHotkeyRecording(false));
+        }
         self.refresh_data();
         self.vol_spring.snap(if self.status.muted {
             0.0
@@ -830,6 +866,9 @@ impl StatusFlyout {
         self.wifi_pwd_target = None;
         self.wifi_pwd_text.clear();
         self.wifi_pwd_reveal = false;
+        if self.recording_hotkey.take().is_some() {
+            self.push_settings_action(SettingsAction::SetHotkeyRecording(false));
+        }
         self.set_keyboard_focus_mode(false);
         self.power_confirm = None;
         self.tray_rclick_at = None;
@@ -905,7 +944,7 @@ impl StatusFlyout {
                     count.div_ceil(cols).min(5)
                 } as f32;
                 let w = cols as f32 * TRAY_CELL_W + 24.0;
-                let h = 34.0 + rows * TRAY_CELL_H + 28.0;
+                let h = 32.0 + rows * TRAY_CELL_H + 10.0;
                 (w, h)
             }
             FlyoutKind::Bluetooth => {
@@ -961,10 +1000,10 @@ impl StatusFlyout {
                         .len()
                         .min(6)
                         .div_ceil(2) as f32;
-                    32.0 + rows * 26.0
+                    30.0 + rows * 26.0
                 };
-                // 13 compact toggles + Auto-Update card + Taskbar Clone Backup card + Hot Corners
-                (352.0, 682.0 + game_extra)
+                // 14 compact toggles (24 DIP pitch) + Hotkey & Clipboard Retention Card (102) + Update & Pin Backup + Hot Corners
+                (360.0, 778.0 + game_extra)
             }
         }
     }
@@ -1170,17 +1209,49 @@ impl StatusFlyout {
     }
 
     fn draw_tray_panel(&self, p: D2D_RECT_F, alpha: f32) {
+        let (header_text, header_col) = match self.hovered {
+            Some(FlyoutHit::TrayPinBtn(i)) => {
+                let pinned = self
+                    .tray_icons
+                    .get(i)
+                    .map(|it| self.tray_pinned_keys.iter().any(|k| k == &it.pin_key))
+                    .unwrap_or(false);
+                (
+                    if pinned { "取消置顶" } else { "置顶到顶栏" }.to_string(),
+                    self.accent_col(0.94 * alpha),
+                )
+            }
+            Some(FlyoutHit::TrayIcon(i)) => (
+                self.tray_icons
+                    .get(i)
+                    .map(|it| it.display_label())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "托盘".to_string()),
+                self.ink(0.94 * alpha),
+            ),
+            _ => {
+                if let Some((ref msg, since)) = self.tray_notice {
+                    if since.elapsed().as_secs() < 6 {
+                        (msg.clone(), self.pal().amber)
+                    } else {
+                        ("托盘".to_string(), self.ink(0.94 * alpha))
+                    }
+                } else {
+                    ("托盘".to_string(), self.ink(0.94 * alpha))
+                }
+            }
+        };
         self.renderer.draw_text(
-            "托盘",
+            &header_text,
             &self.renderer.fmt_body,
-            rect(p.left + 14.0, p.top + 8.0, p.right - 56.0, p.top + 28.0),
-            self.ink(0.94 * alpha),
+            rect(p.left + 14.0, p.top + 8.0, p.right - 38.0, p.top + 28.0),
+            header_col,
         );
         let badge = format!("{}", self.tray_icons.len());
         self.renderer.draw_text(
             &badge,
             &self.renderer.fmt_body_right,
-            rect(p.right - 56.0, p.top + 8.0, p.right - 14.0, p.top + 28.0),
+            rect(p.right - 38.0, p.top + 8.0, p.right - 14.0, p.top + 28.0),
             self.ink(0.62 * alpha),
         );
 
@@ -1236,54 +1307,6 @@ impl StatusFlyout {
                 }
             }
         }
-
-        let tip_y = p.bottom - 28.0;
-        self.renderer.draw_line(
-            p.left + 12.0,
-            tip_y,
-            p.right - 12.0,
-            tip_y,
-            1.0,
-            self.surface(0.10, 0.11, alpha),
-        );
-
-        let (tip_text, tip_col) = match self.hovered {
-            Some(FlyoutHit::TrayPinBtn(i)) => {
-                let pinned = self
-                    .tray_icons
-                    .get(i)
-                    .map(|it| self.tray_pinned_keys.iter().any(|k| k == &it.pin_key))
-                    .unwrap_or(false);
-                (
-                    if pinned { "取消置顶" } else { "置顶到顶栏" }.to_string(),
-                    self.accent_col(0.94 * alpha),
-                )
-            }
-            Some(FlyoutHit::TrayIcon(i)) => (
-                self.tray_icons
-                    .get(i)
-                    .map(|it| it.display_label())
-                    .unwrap_or_default(),
-                self.ink(0.92 * alpha),
-            ),
-            _ => {
-                if let Some((ref msg, since)) = self.tray_notice {
-                    if since.elapsed().as_secs() < 6 {
-                        (msg.clone(), self.pal().amber)
-                    } else {
-                        ("左键/右键 · 圆点置顶".to_string(), self.ink(0.52 * alpha))
-                    }
-                } else {
-                    ("左键/右键 · 圆点置顶".to_string(), self.ink(0.52 * alpha))
-                }
-            }
-        };
-        self.renderer.draw_text(
-            &tip_text,
-            &self.renderer.fmt_small_center,
-            rect(p.left + 10.0, tip_y + 3.0, p.right - 10.0, p.bottom - 4.0),
-            tip_col,
-        );
     }
 
     // ==================== BLUETOOTH PANEL ====================
@@ -2122,7 +2145,7 @@ impl StatusFlyout {
         rect(p.left + 16.0, p.top + 124.0, p.right - 16.0, p.top + 142.0)
     }
 
-    fn settings_toggles(&self) -> [(&'static str, bool); 13] {
+    fn settings_toggles(&self) -> [(&'static str, bool); 14] {
         let c = &self.settings_cfg;
         [
             ("启用顶部 macOS 状态横条", c.top_bar_enabled),
@@ -2137,19 +2160,53 @@ impl StatusFlyout {
             ("屏蔽 Windows 原生任务栏", c.hide_native_taskbar),
             ("软件坞右侧显示废纸篓", c.show_dock_trash),
             ("Alt + Space 呼出 Spotlight 搜索", c.spotlight_hotkey_enabled),
+            ("记录剪贴板历史（自动过滤密码）", c.clipboard_enabled),
             ("自动检查更新（国内加速节点）", c.auto_update_enabled),
         ]
     }
 
+    fn settings_toggles_bottom(&self, p: D2D_RECT_F) -> f32 {
+        p.top + 160.0 + 14.0 * 24.0
+    }
+
+    fn settings_hotkey_card_rects(
+        &self,
+        p: D2D_RECT_F,
+    ) -> (
+        D2D_RECT_F,
+        D2D_RECT_F,
+        D2D_RECT_F,
+        D2D_RECT_F,
+        D2D_RECT_F,
+        D2D_RECT_F,
+        D2D_RECT_F,
+    ) {
+        let top = self.settings_toggles_bottom(p) + 4.0;
+        let card = rect(p.left + 16.0, top, p.right - 16.0, top + 102.0);
+        let row1_y = card.top + 6.0;
+        let row2_y = card.top + 38.0;
+        let row3_y = card.top + 70.0;
+        let btn_h = 26.0;
+        let act_w = 46.0;
+        let rec_w = 136.0;
+        let ss_act = rect(card.right - act_w - 6.0, row1_y, card.right - 6.0, row1_y + btn_h);
+        let ss_rec = rect(ss_act.left - rec_w - 6.0, row1_y, ss_act.left - 6.0, row1_y + btn_h);
+        let cb_act = rect(card.right - act_w - 6.0, row2_y, card.right - 6.0, row2_y + btn_h);
+        let cb_rec = rect(cb_act.left - rec_w - 6.0, row2_y, cb_act.left - 6.0, row2_y + btn_h);
+        let ret_note = rect(card.right - act_w - 6.0, row3_y, card.right - 6.0, row3_y + btn_h);
+        let ret_btn = rect(ret_note.left - rec_w - 6.0, row3_y, ret_note.left - 6.0, row3_y + btn_h);
+        (card, ss_rec, ss_act, cb_rec, cb_act, ret_btn, ret_note)
+    }
+
     fn settings_update_card_rects(&self, p: D2D_RECT_F) -> (D2D_RECT_F, D2D_RECT_F) {
-        let top = p.top + 162.0 + 13.0 * 26.0 + 6.0;
+        let top = self.settings_toggles_bottom(p) + 112.0;
         let card = rect(p.left + 16.0, top, p.right - 16.0, top + 34.0);
         let btn = rect(card.right - 82.0, card.top + 4.0, card.right - 6.0, card.bottom - 4.0);
         (card, btn)
     }
 
     fn settings_taskbar_clone_rects(&self, p: D2D_RECT_F) -> (D2D_RECT_F, D2D_RECT_F, Option<D2D_RECT_F>) {
-        let top = p.top + 162.0 + 13.0 * 26.0 + 46.0;
+        let top = self.settings_toggles_bottom(p) + 152.0;
         let card = rect(p.left + 16.0, top, p.right - 16.0, top + 34.0);
         if DockConfig::has_pre_clone_backup() {
             let clone_btn = rect(card.right - 72.0, card.top + 4.0, card.right - 6.0, card.bottom - 4.0);
@@ -2163,7 +2220,7 @@ impl StatusFlyout {
 
     fn settings_hot_corner_rects(&self, p: D2D_RECT_F) -> [(D2D_RECT_F, u8, &'static str, &'static str, bool); 4] {
         let hc = &self.settings_cfg.hot_corners;
-        let top = p.top + 162.0 + 13.0 * 26.0 + 88.0 + 26.0;
+        let top = self.settings_toggles_bottom(p) + 192.0 + 24.0;
         let gap = 8.0;
         let cw = (p.right - p.left - 32.0 - gap) * 0.5;
         let x0 = p.left + 16.0;
@@ -2243,10 +2300,10 @@ impl StatusFlyout {
             self.surface(0.12, 0.12, alpha),
         );
 
-        let list_top = div_y + 8.0;
+        let list_top = p.top + 160.0;
         for (i, (label, on)) in self.settings_toggles().iter().enumerate() {
-            let ry = list_top + i as f32 * 26.0;
-            let rr = rect(p.left + 12.0, ry, p.right - 12.0, ry + 23.0);
+            let ry = list_top + i as f32 * 24.0;
+            let rr = rect(p.left + 12.0, ry, p.right - 12.0, ry + 22.0);
             let hov = self.hovered == Some(FlyoutHit::SettingsToggle(i));
             if hov {
                 self.renderer.fill_rr(rr, 8.0, self.surface(0.09, 0.07, alpha));
@@ -2257,9 +2314,140 @@ impl StatusFlyout {
                 rect(rr.left + 8.0, rr.top, rr.right - 52.0, rr.bottom),
                 self.ink(0.90 * alpha),
             );
-            let sw = rect(rr.right - 44.0, rr.top + 3.0, rr.right - 8.0, rr.bottom - 3.0);
+            let sw = rect(rr.right - 44.0, rr.top + 2.5, rr.right - 8.0, rr.bottom - 2.5);
             self.draw_toggle_pill(sw, if *on { 1.0 } else { 0.0 }, hov, alpha);
         }
+
+        // Interactive Customizable Hotkey Recorder + Clipboard Retention Card
+        let (hk_card, ss_rec, ss_act, cb_rec, cb_act, ret_btn, ret_note) =
+            self.settings_hotkey_card_rects(p);
+        self.renderer
+            .fill_rr(hk_card, 9.0, self.surface(0.075, 0.055, alpha));
+        self.renderer
+            .stroke_rr(hk_card, 9.0, 1.0, self.surface(0.13, 0.11, alpha));
+
+        let rows = [
+            (
+                HotkeyTarget::Screenshot,
+                "截图快捷键",
+                self.settings_cfg.screenshot_hotkey,
+                self.screenshot_hotkey_conflict,
+                ss_rec,
+                ss_act,
+                FlyoutHit::SettingsQuickScreenshot,
+                "截图",
+            ),
+            (
+                HotkeyTarget::Clipboard,
+                "剪贴板快捷键",
+                self.settings_cfg.clipboard_hotkey,
+                self.clipboard_hotkey_conflict,
+                cb_rec,
+                cb_act,
+                FlyoutHit::SettingsQuickClipboard,
+                "打开",
+            ),
+        ];
+        for (target, title, spec, conflict, rec_r, act_r, act_hit, act_lbl) in rows {
+            self.renderer.draw_text(
+                title,
+                &self.renderer.fmt_small,
+                rect(hk_card.left + 10.0, rec_r.top, rec_r.left - 4.0, rec_r.bottom),
+                self.ink(0.84 * alpha),
+            );
+            let is_rec = self.recording_hotkey == Some(target);
+            let rec_hov = self.hovered == Some(FlyoutHit::SettingsRecordHotkey(target));
+            let rec_txt = if is_rec {
+                "请按键 (退格清除)".to_string()
+            } else if conflict && spec.is_valid() {
+                format!("{} (被占用)", spec.display_label())
+            } else {
+                spec.display_label()
+            };
+            let (r_bg, r_bd, r_col) = if is_rec {
+                (
+                    rgba(pal.accent.r, pal.accent.g, pal.accent.b, 0.28 * alpha),
+                    rgba(pal.accent.r, pal.accent.g, pal.accent.b, 0.90 * alpha),
+                    self.accent_col(0.99 * alpha),
+                )
+            } else if conflict && spec.is_valid() {
+                (
+                    rgba(0.92, 0.56, 0.14, 0.22 * alpha),
+                    rgba(0.96, 0.66, 0.22, 0.72 * alpha),
+                    rgba(1.0, 0.78, 0.36, 0.98 * alpha),
+                )
+            } else {
+                (
+                    self.surface(if rec_hov { 0.18 } else { 0.11 }, if rec_hov { 0.13 } else { 0.08 }, alpha),
+                    self.surface(if rec_hov { 0.26 } else { 0.16 }, if rec_hov { 0.20 } else { 0.14 }, alpha),
+                    self.ink(0.92 * alpha),
+                )
+            };
+            self.renderer.fill_rr(rec_r, 7.0, r_bg);
+            self.renderer.stroke_rr(rec_r, 7.0, 1.0, r_bd);
+            self.renderer
+                .draw_text(&rec_txt, &self.renderer.fmt_small_center, rec_r, r_col);
+
+            let act_hov = self.hovered.as_ref() == Some(&act_hit);
+            self.renderer.fill_rr(
+                act_r,
+                7.0,
+                self.surface(if act_hov { 0.20 } else { 0.10 }, if act_hov { 0.14 } else { 0.07 }, alpha),
+            );
+            self.renderer.draw_text(
+                act_lbl,
+                &self.renderer.fmt_small_center,
+                act_r,
+                self.accent_col(0.95 * alpha),
+            );
+        }
+
+        // Row 3: Clipboard History Retention Duration cycle pill (1天 / 3天 / 7天 / 30天 / 永久)
+        self.renderer.draw_text(
+            "剪贴板保存时间",
+            &self.renderer.fmt_small,
+            rect(hk_card.left + 10.0, ret_btn.top, ret_btn.left - 4.0, ret_btn.bottom),
+            self.ink(0.84 * alpha),
+        );
+        let ret_hov = self.hovered == Some(FlyoutHit::SettingsCycleClipboardRetention);
+        let ret_days = self.settings_cfg.clipboard_retention_days;
+        let ret_lbl = crate::dock_config::clipboard_retention_label(ret_days);
+        let ret_pill_txt = if ret_days == 0 {
+            format!("{}保存 (点击切换)", ret_lbl)
+        } else {
+            format!("保留 {} (点击切换)", ret_lbl)
+        };
+        self.renderer.fill_rr(
+            ret_btn,
+            7.0,
+            self.surface(
+                if ret_hov { 0.18 } else { 0.11 },
+                if ret_hov { 0.13 } else { 0.08 },
+                alpha,
+            ),
+        );
+        self.renderer.stroke_rr(
+            ret_btn,
+            7.0,
+            1.0,
+            self.surface(
+                if ret_hov { 0.26 } else { 0.16 },
+                if ret_hov { 0.20 } else { 0.14 },
+                alpha,
+            ),
+        );
+        self.renderer.draw_text(
+            &ret_pill_txt,
+            &self.renderer.fmt_small_center,
+            ret_btn,
+            self.accent_col(0.95 * alpha),
+        );
+        self.renderer.draw_text(
+            "收藏永存",
+            &self.renderer.fmt_small_center,
+            ret_note,
+            self.ink(0.50 * alpha),
+        );
 
         // Auto-Update status & action bar (built-in China GitHub acceleration nodes)
         let (upd_card, upd_btn) = self.settings_update_card_rects(p);
@@ -2405,7 +2593,7 @@ impl StatusFlyout {
         );
 
         // Hot Corners 2x2 selector
-        let hc_div = list_top + 13.0 * 26.0 + 88.0;
+        let hc_div = self.settings_toggles_bottom(p) + 192.0;
         self.renderer.draw_line(
             p.left + 16.0,
             hc_div,
@@ -3348,12 +3536,29 @@ impl StatusFlyout {
                 if point_in_rect(x, y, rect(isr.left - 4.0, isr.top - 4.0, isr.right + 4.0, isr.bottom + 4.0)) {
                     return Some(FlyoutHit::SettingsIconSlider);
                 }
-                let list_top = p.top + 162.0;
-                for i in 0..13 {
-                    let ry = list_top + i as f32 * 26.0;
-                    if point_in_rect(x, y, rect(p.left + 12.0, ry, p.right - 12.0, ry + 23.0)) {
+                let list_top = p.top + 160.0;
+                for i in 0..14 {
+                    let ry = list_top + i as f32 * 24.0;
+                    if point_in_rect(x, y, rect(p.left + 12.0, ry, p.right - 12.0, ry + 22.0)) {
                         return Some(FlyoutHit::SettingsToggle(i));
                     }
+                }
+                let (_, ss_rec, ss_act, cb_rec, cb_act, ret_btn, _) =
+                    self.settings_hotkey_card_rects(p);
+                if point_in_rect(x, y, ss_rec) {
+                    return Some(FlyoutHit::SettingsRecordHotkey(HotkeyTarget::Screenshot));
+                }
+                if point_in_rect(x, y, ss_act) {
+                    return Some(FlyoutHit::SettingsQuickScreenshot);
+                }
+                if point_in_rect(x, y, cb_rec) {
+                    return Some(FlyoutHit::SettingsRecordHotkey(HotkeyTarget::Clipboard));
+                }
+                if point_in_rect(x, y, cb_act) {
+                    return Some(FlyoutHit::SettingsQuickClipboard);
+                }
+                if point_in_rect(x, y, ret_btn) {
+                    return Some(FlyoutHit::SettingsCycleClipboardRetention);
                 }
                 let (_, upd_btn) = self.settings_update_card_rects(p);
                 if point_in_rect(x, y, upd_btn) {
@@ -3374,7 +3579,7 @@ impl StatusFlyout {
                     }
                 }
                 if !self.settings_cfg.game_fullscreen_blacklist.is_empty() {
-                    let chip_top = list_top + 13.0 * 26.0 + 88.0 + 88.0 + 24.0;
+                    let chip_top = self.settings_toggles_bottom(p) + 192.0 + 88.0 + 24.0;
                     let gap = 8.0;
                     let cw = (p.right - p.left - 32.0 - gap) * 0.5;
                     for i in 0..self.settings_cfg.game_fullscreen_blacklist.len().min(6) {
@@ -3864,6 +4069,10 @@ impl StatusFlyout {
                             !self.settings_cfg.spotlight_hotkey_enabled;
                         SettingsAction::ToggleSpotlightHotkey
                     }
+                    12 => {
+                        self.settings_cfg.clipboard_enabled = !self.settings_cfg.clipboard_enabled;
+                        SettingsAction::ToggleClipboardEnabled
+                    }
                     _ => {
                         self.settings_cfg.auto_update_enabled =
                             !self.settings_cfg.auto_update_enabled;
@@ -3872,6 +4081,34 @@ impl StatusFlyout {
                 };
                 self.push_settings_action(act);
                 self.render_frame();
+            }
+            FlyoutHit::SettingsRecordHotkey(target) => {
+                if self.recording_hotkey == Some(target) {
+                    self.recording_hotkey = None;
+                    self.set_keyboard_focus_mode(false);
+                    self.push_settings_action(SettingsAction::SetHotkeyRecording(false));
+                } else {
+                    self.recording_hotkey = Some(target);
+                    self.push_settings_action(SettingsAction::SetHotkeyRecording(true));
+                    self.set_keyboard_focus_mode(true);
+                }
+                self.render_frame();
+            }
+            FlyoutHit::SettingsCycleClipboardRetention => {
+                self.settings_cfg.clipboard_retention_days =
+                    crate::dock_config::next_clipboard_retention_days(
+                        self.settings_cfg.clipboard_retention_days,
+                    );
+                self.push_settings_action(SettingsAction::CycleClipboardRetention);
+                self.render_frame();
+            }
+            FlyoutHit::SettingsQuickScreenshot => {
+                self.hide_immediately();
+                self.push_settings_action(SettingsAction::LaunchScreenshotNow);
+            }
+            FlyoutHit::SettingsQuickClipboard => {
+                self.hide_immediately();
+                self.push_settings_action(SettingsAction::OpenClipboardNow);
             }
             FlyoutHit::SettingsUpdateAction => {
                 if !matches!(
@@ -4044,6 +4281,63 @@ impl StatusFlyout {
     }
 
     fn on_key_down(&mut self, vk: VIRTUAL_KEY) {
+        if self.kind == FlyoutKind::Settings {
+            if let Some(target) = self.recording_hotkey {
+                if vk == VK_ESCAPE {
+                    self.recording_hotkey = None;
+                    self.set_keyboard_focus_mode(false);
+                    self.push_settings_action(SettingsAction::SetHotkeyRecording(false));
+                    self.render_frame();
+                    return;
+                }
+                let ctrl = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
+                let alt = unsafe { (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 };
+                let shift = unsafe { (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
+                let win = unsafe {
+                    ((GetKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0)
+                        || ((GetKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0)
+                };
+                if (vk == VK_BACK || vk == VK_DELETE) && !ctrl && !alt && !shift && !win {
+                    let cleared = HotkeySpec::disabled();
+                    self.recording_hotkey = None;
+                    self.set_keyboard_focus_mode(false);
+                    match target {
+                        HotkeyTarget::Screenshot => {
+                            self.settings_cfg.screenshot_hotkey = cleared;
+                            self.screenshot_hotkey_conflict = false;
+                            self.push_settings_action(SettingsAction::SetScreenshotHotkey(cleared));
+                        }
+                        HotkeyTarget::Clipboard => {
+                            self.settings_cfg.clipboard_hotkey = cleared;
+                            self.clipboard_hotkey_conflict = false;
+                            self.push_settings_action(SettingsAction::SetClipboardHotkey(cleared));
+                        }
+                    }
+                    self.push_settings_action(SettingsAction::SetHotkeyRecording(false));
+                    self.render_frame();
+                    return;
+                }
+                if let Some(spec) =
+                    HotkeySpec::from_recorded_key(vk.0 as u32, ctrl, alt, shift, win)
+                {
+                    self.recording_hotkey = None;
+                    self.set_keyboard_focus_mode(false);
+                    match target {
+                        HotkeyTarget::Screenshot => {
+                            self.settings_cfg.screenshot_hotkey = spec;
+                            self.push_settings_action(SettingsAction::SetScreenshotHotkey(spec));
+                        }
+                        HotkeyTarget::Clipboard => {
+                            self.settings_cfg.clipboard_hotkey = spec;
+                            self.push_settings_action(SettingsAction::SetClipboardHotkey(spec));
+                        }
+                    }
+                    self.push_settings_action(SettingsAction::SetHotkeyRecording(false));
+                    self.render_frame();
+                }
+                return;
+            }
+        }
         if self.kind == FlyoutKind::Network && self.wifi_pwd_target.is_some() {
             match vk {
                 VK_ESCAPE => {
@@ -4177,8 +4471,11 @@ impl StatusFlyout {
             return;
         }
         unsafe {
-            // Dismiss cleanly on Esc even when flyout is non-activating (unless typing Wi-Fi password, handled by WM_KEYDOWN)
-            if self.wifi_pwd_target.is_none() && self.click_watch_armed {
+            // Dismiss cleanly on Esc even when flyout is non-activating (unless typing Wi-Fi password or recording hotkey)
+            if self.wifi_pwd_target.is_none()
+                && self.recording_hotkey.is_none()
+                && self.click_watch_armed
+            {
                 let esc = GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16;
                 if (esc & 0x0001) != 0 {
                     self.start_close();
@@ -4337,7 +4634,7 @@ unsafe extern "system" fn flyout_wnd_proc(
                 return LRESULT(0);
             }
             WM_MOUSEACTIVATE => {
-                if f.wifi_pwd_target.is_none() {
+                if f.wifi_pwd_target.is_none() && f.recording_hotkey.is_none() {
                     return LRESULT(MA_NOACTIVATE as isize);
                 }
             }
@@ -4363,6 +4660,12 @@ unsafe extern "system" fn flyout_wnd_proc(
             WM_KEYDOWN => {
                 f.on_key_down(VIRTUAL_KEY(wparam.0 as u16));
                 return LRESULT(0);
+            }
+            WM_SYSKEYDOWN => {
+                if f.recording_hotkey.is_some() {
+                    f.on_key_down(VIRTUAL_KEY(wparam.0 as u16));
+                    return LRESULT(0);
+                }
             }
             WM_CHAR => {
                 f.on_char(wparam.0 as u32);
@@ -4519,7 +4822,7 @@ fn force_activate_flyout(hwnd: HWND) {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
         let cur_tid = GetCurrentThreadId();
         let fg = GetForegroundWindow();
-        let fg_tid = if !fg.is_invalid() {
+        let fg_tid = if !fg.is_invalid() && !IsHungAppWindow(fg).as_bool() {
             GetWindowThreadProcessId(fg, None)
         } else {
             0

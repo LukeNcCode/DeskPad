@@ -106,6 +106,8 @@ pub enum HotCornerAction {
     Off,
     Launchpad,
     Spotlight,
+    Screenshot,
+    Clipboard,
     ShowDesktop,
     TaskView,
     LockScreen,
@@ -123,6 +125,8 @@ impl HotCornerAction {
             HotCornerAction::Off => "关闭",
             HotCornerAction::Launchpad => "启动台",
             HotCornerAction::Spotlight => "Spotlight",
+            HotCornerAction::Screenshot => "截图",
+            HotCornerAction::Clipboard => "剪贴板",
             HotCornerAction::ShowDesktop => "显示桌面",
             HotCornerAction::TaskView => "任务视图",
             HotCornerAction::LockScreen => "锁定屏幕",
@@ -133,11 +137,148 @@ impl HotCornerAction {
         match self {
             HotCornerAction::Off => HotCornerAction::Launchpad,
             HotCornerAction::Launchpad => HotCornerAction::Spotlight,
-            HotCornerAction::Spotlight => HotCornerAction::ShowDesktop,
+            HotCornerAction::Spotlight => HotCornerAction::Screenshot,
+            HotCornerAction::Screenshot => HotCornerAction::Clipboard,
+            HotCornerAction::Clipboard => HotCornerAction::ShowDesktop,
             HotCornerAction::ShowDesktop => HotCornerAction::TaskView,
             HotCornerAction::TaskView => HotCornerAction::LockScreen,
             HotCornerAction::LockScreen => HotCornerAction::Off,
         }
+    }
+}
+
+/// User-customizable Win32 global hotkey (`RegisterHotKey` modifiers + virtual key).
+/// `modifiers` uses Win32 bitmask: `1 = Alt`, `2 = Ctrl`, `4 = Shift`, `8 = Win`.
+/// `vk == 0` disables the hotkey cleanly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotkeySpec {
+    #[serde(default)]
+    pub modifiers: u32,
+    #[serde(default)]
+    pub vk: u32,
+}
+
+impl HotkeySpec {
+    pub const MOD_ALT_BIT: u32 = 0x0001;
+    pub const MOD_CTRL_BIT: u32 = 0x0002;
+    pub const MOD_SHIFT_BIT: u32 = 0x0004;
+    pub const MOD_WIN_BIT: u32 = 0x0008;
+
+    pub const fn disabled() -> Self {
+        Self { modifiers: 0, vk: 0 }
+    }
+
+    pub const fn default_screenshot() -> Self {
+        Self {
+            modifiers: Self::MOD_ALT_BIT,
+            vk: 0x41, // 'A' -> Alt + A
+        }
+    }
+
+    pub const fn default_clipboard() -> Self {
+        Self {
+            modifiers: Self::MOD_ALT_BIT,
+            vk: 0x56, // 'V' -> Alt + V
+        }
+    }
+
+    /// Returns true if this hotkey can be safely registered without hijacking normal typing:
+    /// - Single unmodified keys allowed ONLY for F1–F12 or PrintScreen (`VK_SNAPSHOT`).
+    /// - All other keys require at least one modifier (`Ctrl`, `Alt`, `Shift`, or `Win`).
+    pub fn is_valid(&self) -> bool {
+        if self.vk == 0 || Self::is_modifier_vk(self.vk) {
+            return false;
+        }
+        let mods = self.modifiers & 0x0F;
+        if mods != 0 {
+            return true;
+        }
+        // F1..=F12 (0x70..=0x7B) or PrintScreen (0x2C)
+        (0x70..=0x7B).contains(&self.vk) || self.vk == 0x2C
+    }
+
+    pub fn is_modifier_vk(vk: u32) -> bool {
+        matches!(
+            vk,
+            0x10 | 0x11 | 0x12 | 0xA0 | 0xA1 | 0xA2 | 0xA3 | 0xA4 | 0xA5 | 0x5B | 0x5C
+        )
+    }
+
+    /// Builds a validated `HotkeySpec` from a recorded key press during Preferences hotkey capture.
+    pub fn from_recorded_key(vk: u32, ctrl: bool, alt: bool, shift: bool, win: bool) -> Option<Self> {
+        if vk == 0 || Self::is_modifier_vk(vk) || vk == 0x1B /* Esc */ {
+            return None;
+        }
+        let mut mods = 0u32;
+        if ctrl {
+            mods |= Self::MOD_CTRL_BIT;
+        }
+        if alt {
+            mods |= Self::MOD_ALT_BIT;
+        }
+        if shift {
+            mods |= Self::MOD_SHIFT_BIT;
+        }
+        if win {
+            mods |= Self::MOD_WIN_BIT;
+        }
+        let spec = Self { modifiers: mods, vk };
+        if spec.is_valid() {
+            Some(spec)
+        } else {
+            None
+        }
+    }
+
+    pub fn display_label(&self) -> String {
+        if !self.is_valid() {
+            return "未设置".to_string();
+        }
+        let mut parts: Vec<String> = Vec::with_capacity(5);
+        if (self.modifiers & Self::MOD_CTRL_BIT) != 0 {
+            parts.push("Ctrl".to_string());
+        }
+        if (self.modifiers & Self::MOD_ALT_BIT) != 0 {
+            parts.push("Alt".to_string());
+        }
+        if (self.modifiers & Self::MOD_SHIFT_BIT) != 0 {
+            parts.push("Shift".to_string());
+        }
+        if (self.modifiers & Self::MOD_WIN_BIT) != 0 {
+            parts.push("Win".to_string());
+        }
+        parts.push(vk_display_name(self.vk));
+        parts.join(" + ")
+    }
+}
+
+fn vk_display_name(vk: u32) -> String {
+    match vk {
+        0x30..=0x39 | 0x41..=0x5A => (vk as u8 as char).to_string(),
+        0x70..=0x7B => format!("F{}", vk - 0x6F),
+        0x20 => "Space".to_string(),
+        0x2C => "PrtSc".to_string(),
+        0x09 => "Tab".to_string(),
+        0x0D => "Enter".to_string(),
+        0x2D => "Ins".to_string(),
+        0x2E => "Del".to_string(),
+        0x24 => "Home".to_string(),
+        0x23 => "End".to_string(),
+        0x21 => "PgUp".to_string(),
+        0x22 => "PgDn".to_string(),
+        0xC0 => "`".to_string(),
+        0xBD => "-".to_string(),
+        0xBB => "=".to_string(),
+        0xDB => "[".to_string(),
+        0xDD => "]".to_string(),
+        0xBA => ";".to_string(),
+        0xDE => "'".to_string(),
+        0xBC => ",".to_string(),
+        0xBE => ".".to_string(),
+        0xBF => "/".to_string(),
+        0xDC => "\\".to_string(),
+        0x60..=0x69 => format!("Num{}", vk - 0x60),
+        _ => format!("Key({:#X})", vk),
     }
 }
 
@@ -235,6 +376,19 @@ pub struct DockConfig {
     /// Enable `Alt + Space` floating Spotlight search bar (apps, math/units, commands, Everything files).
     #[serde(default = "default_true")]
     pub spotlight_hotkey_enabled: bool,
+    /// User-customizable global hotkey for DeskPad Screenshot & Pin suite (default `Alt + A`).
+    #[serde(default = "default_screenshot_hotkey")]
+    pub screenshot_hotkey: HotkeySpec,
+    /// User-customizable global hotkey for DeskPad Liquid Glass Clipboard History (default `Alt + V`).
+    #[serde(default = "default_clipboard_hotkey")]
+    pub clipboard_hotkey: HotkeySpec,
+    /// Enable zero-polling background Clipboard History recording (`AddClipboardFormatListener`).
+    #[serde(default = "default_true")]
+    pub clipboard_enabled: bool,
+    /// Unpinned clipboard history retention duration in days (`1`, `3`, `7`, `30`, or `0` = forever).
+    /// Pinned favorites (`★`) are always preserved indefinitely.
+    #[serde(default = "default_clipboard_retention_days")]
+    pub clipboard_retention_days: u32,
     /// Enable automatic background update checks via built-in China GitHub acceleration mirrors.
     #[serde(default = "default_true")]
     pub auto_update_enabled: bool,
@@ -259,6 +413,39 @@ fn default_dock_icon_size() -> f32 {
     36.0
 }
 
+fn default_screenshot_hotkey() -> HotkeySpec {
+    HotkeySpec::default_screenshot()
+}
+
+fn default_clipboard_hotkey() -> HotkeySpec {
+    HotkeySpec::default_clipboard()
+}
+
+fn default_clipboard_retention_days() -> u32 {
+    7
+}
+
+pub fn clipboard_retention_label(days: u32) -> &'static str {
+    match days {
+        0 => "永久保留",
+        1 => "1 天",
+        3 => "3 天",
+        7 => "7 天",
+        30 => "30 天",
+        _ => "7 天",
+    }
+}
+
+pub fn next_clipboard_retention_days(days: u32) -> u32 {
+    match days {
+        1 => 3,
+        3 => 7,
+        7 => 30,
+        30 => 0,
+        _ => 1,
+    }
+}
+
 impl Default for DockConfig {
     fn default() -> Self {
         Self {
@@ -280,6 +467,10 @@ impl Default for DockConfig {
             show_launchpad_divider: true,
             show_trash_divider: true,
             spotlight_hotkey_enabled: true,
+            screenshot_hotkey: HotkeySpec::default_screenshot(),
+            clipboard_hotkey: HotkeySpec::default_clipboard(),
+            clipboard_enabled: true,
+            clipboard_retention_days: 7,
             auto_update_enabled: true,
             hot_corners: HotCornersConfig::default(),
             original_taskbar_autohide: None,
@@ -1785,5 +1976,45 @@ pub fn resolve_lnk_aumid(path: &Path) -> Option<String> {
         let pv = store.GetValue(&PKEY_APP_USER_MODEL_ID).ok()?;
         let s = pv.to_string().trim().to_ascii_lowercase();
         if s.is_empty() { None } else { Some(s) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hotkey_spec_validates_formats_and_roundtrips_json() {
+        let def_ss = HotkeySpec::default_screenshot();
+        assert!(def_ss.is_valid());
+        assert_eq!(def_ss.display_label(), "Alt + A");
+
+        let def_cb = HotkeySpec::default_clipboard();
+        assert!(def_cb.is_valid());
+        assert_eq!(def_cb.display_label(), "Alt + V");
+
+        // Single F1 or PrintScreen allowed cleanly (Snipaste / PixPin habit!)
+        let f1 = HotkeySpec::from_recorded_key(0x70, false, false, false, false).expect("F1 valid");
+        assert_eq!(f1.display_label(), "F1");
+        let prtsc =
+            HotkeySpec::from_recorded_key(0x2C, false, false, false, false).expect("PrtSc valid");
+        assert_eq!(prtsc.display_label(), "PrtSc");
+
+        // Bare letter 'A' without modifiers or bare modifier key must be rejected!
+        assert!(HotkeySpec::from_recorded_key(0x41, false, false, false, false).is_none());
+        assert!(HotkeySpec::from_recorded_key(0x11, true, false, false, false).is_none());
+        assert!(HotkeySpec::from_recorded_key(0x1B, false, false, false, false).is_none());
+
+        // Combo formatting + disabled label
+        let combo =
+            HotkeySpec::from_recorded_key(0x41, true, false, true, false).expect("Ctrl+Shift+A");
+        assert_eq!(combo.display_label(), "Ctrl + Shift + A");
+        assert_eq!(HotkeySpec::disabled().display_label(), "未设置");
+        assert!(!HotkeySpec::disabled().is_valid());
+
+        // JSON roundtrip
+        let json = serde_json::to_string(&combo).unwrap();
+        let back: HotkeySpec = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, combo);
     }
 }

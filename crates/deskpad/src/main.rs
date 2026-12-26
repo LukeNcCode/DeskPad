@@ -5,23 +5,27 @@ mod app_catalog;
 mod app_vault;
 mod autostart;
 mod brightness;
+mod clipboard_history;
 mod config;
 mod connectivity;
 mod context_menu;
 mod desktop_icons;
 mod dock;
 mod dock_config;
-mod everything_ipc;
 mod hotkey_hook;
 mod icon_loader;
+mod image_codec;
 mod ipc;
 mod launchpad;
 mod layout_store;
 mod liquid_glass;
+mod long_screenshot;
 mod lyrics;
 mod media_control;
+mod ntfs_index;
 mod perf_monitor;
 mod renderer;
+mod screenshot;
 mod search;
 mod shortcuts;
 mod spotlight;
@@ -75,6 +79,8 @@ enum LaunchMode {
     MoveShortcuts(PathBuf, PathBuf),
     MoveDir(PathBuf, PathBuf),
     MoveFile(PathBuf, PathBuf),
+    /// Short-lived out-of-process NTFS MFT/USN index builder so resident deskpad.exe never fragments its heap.
+    IndexSync(PathBuf, PathBuf),
 }
 
 fn parse_mode() -> LaunchMode {
@@ -98,6 +104,9 @@ fn parse_mode() -> LaunchMode {
         }
         "--move-file" if args.len() >= 3 => {
             LaunchMode::MoveFile(PathBuf::from(&args[1]), PathBuf::from(&args[2]))
+        }
+        "--index-sync" if args.len() >= 3 => {
+            LaunchMode::IndexSync(PathBuf::from(&args[1]), PathBuf::from(&args[2]))
         }
         _ => LaunchMode::Toggle,
     }
@@ -128,6 +137,11 @@ fn main() {
             unsafe { CoUninitialize() };
             return;
         }
+        LaunchMode::IndexSync(cache, staging) => {
+            let code = ntfs_index::run_index_sync_command(cache, staging);
+            unsafe { CoUninitialize() };
+            std::process::exit(code);
+        }
         LaunchMode::UninstallRestore => {
             let _ = ipc::notify_existing_instance(WM_DESKPAD_QUIT);
             std::thread::sleep(std::time::Duration::from_millis(250));
@@ -155,7 +169,8 @@ fn main() {
         | LaunchMode::RestoreTaskbar
         | LaunchMode::MoveShortcuts(_, _)
         | LaunchMode::MoveDir(_, _)
-        | LaunchMode::MoveFile(_, _) => None,
+        | LaunchMode::MoveFile(_, _)
+        | LaunchMode::IndexSync(_, _) => None,
     };
 
     if let Some(msg) = forward_msg {
@@ -220,7 +235,8 @@ fn main() {
         | LaunchMode::RestoreTaskbar
         | LaunchMode::MoveShortcuts(_, _)
         | LaunchMode::MoveDir(_, _)
-        | LaunchMode::MoveFile(_, _) => {}
+        | LaunchMode::MoveFile(_, _)
+        | LaunchMode::IndexSync(_, _) => {}
     }
 
     unsafe {
@@ -327,6 +343,10 @@ mod tests {
             show_launchpad_divider: true,
             show_trash_divider: true,
             spotlight_hotkey_enabled: false,
+            screenshot_hotkey: dock_config::HotkeySpec::disabled(),
+            clipboard_hotkey: dock_config::HotkeySpec::disabled(),
+            clipboard_enabled: false,
+            clipboard_retention_days: 7,
             auto_update_enabled: false,
             hot_corners: dock_config::HotCornersConfig::default(),
             original_taskbar_autohide: None,

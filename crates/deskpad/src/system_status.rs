@@ -707,6 +707,11 @@ pub fn query_foreground_app_label(exclude_hwnds: &[HWND]) -> (String, Option<Str
                 | "DeskPad_TopMenuBar_v4"
                 | "DeskPad_LiquidGlass_Dock_v3"
                 | "DeskPad_LiquidGlass_Flyout_v3"
+                | "DeskPad_Clipboard_Panel_v1"
+                | "DeskPad_Screenshot_Overlay_v1"
+                | "DeskPad_Pinned_Image_v1"
+                | "DeskPad_LongCapture_Border_v1"
+                | "DeskPad_LongCapture_Panel_v1"
         ) {
             return ("桌面".to_string(), None);
         }
@@ -960,6 +965,11 @@ pub fn classify_foreground_window_with_monitor(
                 | "DeskPad_TopMenuBar_v4"
                 | "DeskPad_LiquidGlass_Dock_v3"
                 | "DeskPad_LiquidGlass_Flyout_v3"
+                | "DeskPad_Clipboard_Panel_v1"
+                | "DeskPad_Screenshot_Overlay_v1"
+                | "DeskPad_Pinned_Image_v1"
+                | "DeskPad_LongCapture_Border_v1"
+                | "DeskPad_LongCapture_Panel_v1"
         ) {
             return (WindowFullscreenTier::Normal, None);
         }
@@ -1022,7 +1032,7 @@ pub fn is_auto_fullscreen_quiet_context(exclude_hwnds: &[HWND]) -> bool {
             let mut cls_buf = [0u16; 64];
             let cls_len = GetClassNameW(fg, &mut cls_buf) as usize;
             let cls = String::from_utf16_lossy(&cls_buf[..cls_len]);
-            if cls == "DeskPad_Launchpad_Overlay_v1" {
+            if cls == "DeskPad_Launchpad_Overlay_v1" || cls == "DeskPad_Screenshot_Overlay_v1" {
                 return true;
             }
         }

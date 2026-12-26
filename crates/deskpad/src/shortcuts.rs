@@ -19,8 +19,9 @@ use windows::Win32::Storage::FileSystem::{
     FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadDirectoryChangesW,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, CoCreateInstance, CoTaskMemFree,
-    IDispatch, IPersistFile, IServiceProvider, STGM_READ,
+    CLSCTX_ALL, CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IDispatch, IPersistFile,
+    IServiceProvider, STGM_READ,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
@@ -647,11 +648,10 @@ fn resolve_explorer_shell_dispatch() -> windows::core::Result<IShellDispatch2> {
     }
 }
 
-/// Launches a file, executable, or URI cleanly:
-/// - If `as_admin == true`: requests elevation (`runas`).
-/// - If `as_admin == false` and DeskPad is currently running elevated (High integrity for
-///   Admin tray capture like EcoPaste / Legion Zone): delegates via Explorer's `IShellDispatch2`
-///   so Chrome, VS Code, QQ, Steam, etc. ALWAYS open at normal Medium user privilege!
+/// Launches a file, executable, or URI cleanly WITHOUT blocking the caller UI thread:
+/// - Grants foreground permission immediately on the UI thread (`AllowSetForegroundWindow`).
+/// - Executes `IShellDispatch2::ShellExecute` / `ShellExecuteW` on a detached STA worker thread so
+///   slow-starting apps, DDE stalls, AV scans, or busy Explorer never freeze DeskPad's Dock!
 pub fn shell_execute_smart(
     file: &str,
     params: Option<&str>,
@@ -661,6 +661,32 @@ pub fn shell_execute_smart(
     unsafe {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
     }
+    let file_owned = file.to_string();
+    let params_owned = params.map(str::to_string);
+    let dir_owned = dir.map(str::to_string);
+    thread::spawn(move || {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        shell_execute_smart_blocking(
+            &file_owned,
+            params_owned.as_deref(),
+            dir_owned.as_deref(),
+            as_admin,
+        );
+        unsafe {
+            CoUninitialize();
+        }
+    });
+}
+
+/// Synchronous inner implementation of [`shell_execute_smart`] (must be called off the UI thread).
+pub(crate) fn shell_execute_smart_blocking(
+    file: &str,
+    params: Option<&str>,
+    dir: Option<&str>,
+    as_admin: bool,
+) {
     if !as_admin && is_current_process_elevated() {
         if let Ok(dispatch) = resolve_explorer_shell_dispatch() {
             let file_bstr = BSTR::from(file);

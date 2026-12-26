@@ -28,6 +28,8 @@ pub enum SpotlightCommandId {
     RestoreDesktopApps,
     OpenSettings,
     OpenWindowsSettings,
+    StartScreenshot,
+    OpenClipboardHistory,
 }
 
 #[derive(Debug, Clone)]
@@ -99,6 +101,18 @@ const SYSTEM_COMMANDS: &[CmdSpec] = &[
         title: "还原桌面应用图标",
         subtitle: "DeskPad · 将应用快捷方式按原坐标放回桌面",
         keywords: &["还原桌面", "恢复桌面", "hyzm", "hfzm", "restore desktop", "restore"],
+    },
+    CmdSpec {
+        id: SpotlightCommandId::StartScreenshot,
+        title: "区域截图 / 贴图 / 取色",
+        subtitle: "DeskPad · 框选窗口吸附、标注马赛克与屏幕贴图",
+        keywords: &["截图", "截屏", "贴图", "取色", "jt", "jp", "screenshot", "snip", "capture"],
+    },
+    CmdSpec {
+        id: SpotlightCommandId::OpenClipboardHistory,
+        title: "打开剪贴板历史",
+        subtitle: "DeskPad · 搜索粘贴历史文本、截图与文件",
+        keywords: &["剪贴板", "剪切板", "粘贴板", "jtb", "jqb", "clipboard", "paste", "history"],
     },
     CmdSpec {
         id: SpotlightCommandId::OpenSettings,

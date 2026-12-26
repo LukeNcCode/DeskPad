@@ -21,6 +21,10 @@ pub const WM_DESKPAD_REFRESH: u32 = WM_APP + 5;
 pub const WM_DESKPAD_QUIT: u32 = WM_APP + 6;
 pub const WM_DESKPAD_APPS_INDEXED: u32 = WM_APP + 7;
 pub const WM_DESKPAD_TOGGLE_SPOTLIGHT: u32 = WM_APP + 8;
+pub const WM_DESKPAD_START_SCREENSHOT: u32 = WM_APP + 9;
+pub const WM_DESKPAD_TOGGLE_CLIPBOARD: u32 = WM_APP + 10;
+pub const WM_DESKPAD_PIN_IMAGE: u32 = WM_APP + 11;
+pub const WM_DESKPAD_SYNC_CLIPBOARD_CFG: u32 = WM_APP + 12;
 
 pub struct SingleInstanceGuard {
     handle: HANDLE,
@@ -75,6 +79,10 @@ pub fn allow_uipi_messages(hwnd: HWND) {
             WM_DESKPAD_REFRESH,
             WM_DESKPAD_QUIT,
             WM_DESKPAD_TOGGLE_SPOTLIGHT,
+            WM_DESKPAD_START_SCREENSHOT,
+            WM_DESKPAD_TOGGLE_CLIPBOARD,
+            WM_DESKPAD_PIN_IMAGE,
+            WM_DESKPAD_SYNC_CLIPBOARD_CFG,
         ] {
             let _ = ChangeWindowMessageFilterEx(hwnd, msg, MSGFLT_ALLOW, None);
         }

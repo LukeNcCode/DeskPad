@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -32,8 +32,8 @@ use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, MOD_ALT, MOD_NOREPEAT, RegisterHotKey, ReleaseCapture,
-    SetCapture, UnregisterHotKey, VK_CONTROL, VK_LBUTTON, VK_RBUTTON, VK_SPACE,
+    GetAsyncKeyState, GetKeyState, HOT_KEY_MODIFIERS, MOD_ALT, MOD_NOREPEAT, RegisterHotKey,
+    ReleaseCapture, SetCapture, UnregisterHotKey, VK_CONTROL, VK_LBUTTON, VK_RBUTTON, VK_SPACE,
 };
 use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, HDROP,
@@ -63,7 +63,8 @@ use crate::dock_config::{DockConfig, HotCornerAction, PinnedDockApp, ThemeMode};
 use crate::hotkey_hook::{self, WinKeyHook};
 use crate::icon_loader::{self, IconPixels};
 use crate::ipc::{
-    WM_DESKPAD_COLLECT, WM_DESKPAD_QUIT, WM_DESKPAD_RESTORE, WM_DESKPAD_TOGGLE,
+    WM_DESKPAD_COLLECT, WM_DESKPAD_QUIT, WM_DESKPAD_RESTORE, WM_DESKPAD_START_SCREENSHOT,
+    WM_DESKPAD_SYNC_CLIPBOARD_CFG, WM_DESKPAD_TOGGLE, WM_DESKPAD_TOGGLE_CLIPBOARD,
     WM_DESKPAD_TOGGLE_SPOTLIGHT,
 };
 use crate::liquid_glass::{LiquidGlassRenderer, SharedGpuContext};
@@ -102,10 +103,14 @@ const DOCK_LAUNCH_FOCUS_TIMER: usize = 109;
 const DOCK_TRAY_RECOVER_TIMER: usize = 110;
 const DOCK_UPDATE_CHECK_TIMER: usize = 111;
 const DOCK_TRAY_WAKE_TIMER: usize = 112;
+const DOCK_WIN_DEBOUNCE_TIMER: usize = 113;
 
 const WM_TRASH_UPDATED: u32 = WM_APP + 55;
 const WM_FOLDER_PICKED: u32 = WM_APP + 56;
+const WM_DOCK_ICON_READY: u32 = WM_APP + 70;
 const HOTKEY_SPOTLIGHT_ID: i32 = 0x4450;
+const HOTKEY_SCREENSHOT_ID: i32 = 0x4451;
+const HOTKEY_CLIPBOARD_ID: i32 = 0x4452;
 
 #[repr(C)]
 struct PreviewAccentPolicy {
@@ -349,6 +354,11 @@ pub struct LiquidGlassDock {
     apps: Vec<DockAppEntry>,
     unpinned_order: Vec<String>,
     icon_cache: HashMap<String, IconPixels>,
+    pending_async_icons: Arc<Mutex<Vec<(String, IconPixels)>>>,
+    loading_icon_keys: HashSet<String>,
+    win_refresh_pending: bool,
+    last_win_refresh_at: Instant,
+    last_event_theme_sync_at: Instant,
     resolved_icon_paths: HashMap<String, PathBuf>,
     resolved_aumids: HashMap<String, Option<String>>,
     status: SystemStatus,
@@ -388,6 +398,11 @@ pub struct LiquidGlassDock {
     launchpad_open: bool,
     allow_global_hooks: bool,
     spotlight_hotkey_registered: bool,
+    screenshot_hotkey_registered: bool,
+    clipboard_hotkey_registered: bool,
+    screenshot_hotkey_conflict: bool,
+    clipboard_hotkey_conflict: bool,
+    hotkey_recording_paused: bool,
     keep_awake: bool,
     do_not_disturb: bool,
     dnd_ext_on_streak: u8,
@@ -635,6 +650,11 @@ impl LiquidGlassDock {
                 apps: Vec::new(),
                 unpinned_order: Vec::new(),
                 icon_cache,
+                pending_async_icons: Arc::new(Mutex::new(Vec::new())),
+                loading_icon_keys: HashSet::new(),
+                win_refresh_pending: false,
+                last_win_refresh_at: Instant::now() - Duration::from_secs(1),
+                last_event_theme_sync_at: Instant::now() - Duration::from_secs(1),
                 resolved_icon_paths: HashMap::new(),
                 resolved_aumids: HashMap::new(),
                 status,
@@ -668,6 +688,11 @@ impl LiquidGlassDock {
                 launchpad_open: false,
                 allow_global_hooks: enable_tray_proxy,
                 spotlight_hotkey_registered: false,
+                screenshot_hotkey_registered: false,
+                clipboard_hotkey_registered: false,
+                screenshot_hotkey_conflict: false,
+                clipboard_hotkey_conflict: false,
+                hotkey_recording_paused: false,
                 keep_awake: false,
                 do_not_disturb: system_status::query_do_not_disturb()
                     && !system_status::is_auto_fullscreen_quiet_context(&[]),
@@ -1316,6 +1341,22 @@ impl LiquidGlassDock {
                         LPARAM(0),
                     );
                 }
+                HotCornerAction::Screenshot => {
+                    let _ = PostMessageW(
+                        self.ipc_hwnd,
+                        WM_DESKPAD_START_SCREENSHOT,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+                HotCornerAction::Clipboard => {
+                    let _ = PostMessageW(
+                        self.ipc_hwnd,
+                        WM_DESKPAD_TOGGLE_CLIPBOARD,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
                 HotCornerAction::ShowDesktop => {
                     let excl = self.own_hwnds();
                     system_status::toggle_show_desktop(&excl);
@@ -1353,6 +1394,70 @@ impl LiquidGlassDock {
                 let _ = UnregisterHotKey(self.dock_hwnd, HOTKEY_SPOTLIGHT_ID);
                 self.spotlight_hotkey_registered = false;
             }
+        }
+        self.sync_custom_hotkeys();
+    }
+
+    pub fn sync_custom_hotkeys(&mut self) {
+        if !self.allow_global_hooks {
+            return;
+        }
+        unsafe {
+            if self.screenshot_hotkey_registered {
+                let _ = UnregisterHotKey(self.dock_hwnd, HOTKEY_SCREENSHOT_ID);
+                self.screenshot_hotkey_registered = false;
+            }
+            if self.clipboard_hotkey_registered {
+                let _ = UnregisterHotKey(self.dock_hwnd, HOTKEY_CLIPBOARD_ID);
+                self.clipboard_hotkey_registered = false;
+            }
+            if self.hotkey_recording_paused {
+                return;
+            }
+
+            let ss = self.config.screenshot_hotkey;
+            if ss.is_valid() {
+                if RegisterHotKey(
+                    self.dock_hwnd,
+                    HOTKEY_SCREENSHOT_ID,
+                    HOT_KEY_MODIFIERS(ss.modifiers & 0x0F) | MOD_NOREPEAT,
+                    ss.vk,
+                )
+                .is_ok()
+                {
+                    self.screenshot_hotkey_registered = true;
+                    self.screenshot_hotkey_conflict = false;
+                } else {
+                    self.screenshot_hotkey_conflict = true;
+                }
+            } else {
+                self.screenshot_hotkey_conflict = false;
+            }
+
+            let cb = self.config.clipboard_hotkey;
+            if cb.is_valid() {
+                if RegisterHotKey(
+                    self.dock_hwnd,
+                    HOTKEY_CLIPBOARD_ID,
+                    HOT_KEY_MODIFIERS(cb.modifiers & 0x0F) | MOD_NOREPEAT,
+                    cb.vk,
+                )
+                .is_ok()
+                {
+                    self.clipboard_hotkey_registered = true;
+                    self.clipboard_hotkey_conflict = false;
+                } else {
+                    self.clipboard_hotkey_conflict = true;
+                }
+            } else {
+                self.clipboard_hotkey_conflict = false;
+            }
+        }
+        if let Some(ref mut f) = self.flyout {
+            f.set_hotkey_conflicts(
+                self.screenshot_hotkey_conflict,
+                self.clipboard_hotkey_conflict,
+            );
         }
     }
 
@@ -1424,6 +1529,10 @@ impl LiquidGlassDock {
             let cx = (self.mon_rect.left + self.mon_rect.right) / 2;
             if let Some(ref mut f) = self.flyout {
                 f.set_settings_config(self.config.clone());
+                f.set_hotkey_conflicts(
+                    self.screenshot_hotkey_conflict,
+                    self.clipboard_hotkey_conflict,
+                );
                 f.set_update_snapshot(updater::get_snapshot());
                 f.open(
                     FlyoutKind::Settings,
@@ -1450,6 +1559,18 @@ impl LiquidGlassDock {
                 let _ = UnregisterHotKey(self.dock_hwnd, HOTKEY_SPOTLIGHT_ID);
             }
             self.spotlight_hotkey_registered = false;
+        }
+        if self.screenshot_hotkey_registered {
+            unsafe {
+                let _ = UnregisterHotKey(self.dock_hwnd, HOTKEY_SCREENSHOT_ID);
+            }
+            self.screenshot_hotkey_registered = false;
+        }
+        if self.clipboard_hotkey_registered {
+            unsafe {
+                let _ = UnregisterHotKey(self.dock_hwnd, HOTKEY_CLIPBOARD_ID);
+            }
+            self.clipboard_hotkey_registered = false;
         }
         self.win_key_hook = None;
         perf_monitor::shutdown();
@@ -1924,9 +2045,42 @@ impl LiquidGlassDock {
         let mut unpinned_entries = Vec::with_capacity(unpinned.len());
         for g in unpinned {
             if !self.icon_cache.contains_key(&g.match_key) {
-                let px = window_tracker::load_running_app_icon(&g);
-                self.renderer.ensure_icon(&g.match_key, &px);
-                self.icon_cache.insert(g.match_key.clone(), px);
+                // Seed a lightweight placeholder immediately and decode the real `.exe`/window icon
+                // on a background STA thread so AV-locked `.exe` disk I/O or hung startup windows
+                // NEVER block Dock summoning on the UI thread!
+                let placeholder = icon_loader::make_fallback_icon(64);
+                self.renderer.ensure_icon(&g.match_key, &placeholder);
+                self.icon_cache.insert(g.match_key.clone(), placeholder);
+                if self.loading_icon_keys.insert(g.match_key.clone()) {
+                    let key_owned = g.match_key.clone();
+                    let exe_owned = g.exe_path.clone();
+                    let first_hwnd_raw = g
+                        .windows
+                        .first()
+                        .map(|w| w.hwnd.0 as isize)
+                        .unwrap_or(0);
+                    let slot = Arc::clone(&self.pending_async_icons);
+                    let raw_hwnd = self.dock_hwnd.0 as isize;
+                    std::thread::spawn(move || {
+                        unsafe {
+                            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                        }
+                        let px = window_tracker::load_running_app_icon_by_parts(
+                            exe_owned.as_deref(),
+                            first_hwnd_raw,
+                        );
+                        if let Ok(mut q) = slot.lock() {
+                            q.push((key_owned, px));
+                        }
+                        unsafe {
+                            let h = HWND(raw_hwnd as *mut _);
+                            if !h.is_invalid() {
+                                let _ = PostMessageW(h, WM_DOCK_ICON_READY, WPARAM(0), LPARAM(0));
+                            }
+                            CoUninitialize();
+                        }
+                    });
+                }
             }
             let (hv, bt, bl) = prev_hover
                 .get(&g.match_key)
@@ -1981,6 +2135,77 @@ impl LiquidGlassDock {
             self.renderer.retain_icons(|k| live_keys.contains(k));
         }
         self.update_dock_window_geometry();
+    }
+
+    fn consume_async_icons(&mut self) {
+        let ready: Vec<(String, IconPixels)> = self
+            .pending_async_icons
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        if ready.is_empty() {
+            return;
+        }
+        let mut updated = false;
+        for (key, px) in ready {
+            self.loading_icon_keys.remove(&key);
+            if self.apps.iter().any(|a| a.key == key) {
+                self.renderer.set_icon(&key, &px);
+                self.icon_cache.insert(key, px);
+                updated = true;
+            }
+        }
+        if updated && self.vis == DockVisibility::Shown {
+            self.request_render();
+        }
+    }
+
+    /// Coalesces & throttles rapid WinEvent / ShellHook storms during heavy app launches so
+    /// DeskPad stays 100% responsive and never starves bottom-edge summon timers!
+    fn schedule_window_refresh(&mut self) {
+        if !self.win_refresh_pending
+            && self.last_win_refresh_at.elapsed() >= Duration::from_millis(55)
+        {
+            self.handle_windows_changed();
+        } else if !self.win_refresh_pending {
+            self.win_refresh_pending = true;
+            unsafe {
+                let _ = SetTimer(self.dock_hwnd, DOCK_WIN_DEBOUNCE_TIMER, 55, None);
+            }
+        }
+    }
+
+    fn handle_windows_changed(&mut self) {
+        self.win_refresh_pending = false;
+        self.last_win_refresh_at = Instant::now();
+        unsafe {
+            let _ = KillTimer(self.dock_hwnd, DOCK_WIN_DEBOUNCE_TIMER);
+        }
+        self.refresh_running_apps();
+        self.check_pending_tray_wake_resolved();
+        self.check_pending_launch_focus();
+        self.clear_foreground_and_stale_alerts();
+        self.sync_desktop_docked_state();
+        self.guard_tray_zorder();
+        self.sync_top_bar_live_state();
+        if self.last_event_theme_sync_at.elapsed() >= Duration::from_millis(240) {
+            self.last_event_theme_sync_at = Instant::now();
+            self.sync_adaptive_theme();
+        }
+        let tier = system_status::classify_foreground_window(
+            &self.own_hwnds(),
+            &self.config.game_fullscreen_blacklist,
+        );
+        // Keep 3px bottom sentinel on top of normal/maximized windows (never interrupt 3D games)
+        if self.config.enabled
+            && self.config.auto_hide
+            && tier == WindowFullscreenTier::Normal
+        {
+            self.position_sentinel();
+        }
+        if self.vis == DockVisibility::Shown {
+            self.request_render();
+        }
     }
 
     fn refresh_tray_icons(&mut self) {
@@ -2786,6 +3011,14 @@ impl LiquidGlassDock {
                     self.vis = DockVisibility::Arming;
                     self.arm_since = Some(Instant::now());
                     self.start_arm_timer();
+                } else if self.vis == DockVisibility::Arming {
+                    if self
+                        .arm_since
+                        .map(|t| t.elapsed() >= Duration::from_millis(65))
+                        .unwrap_or(true)
+                    {
+                        self.show_dock();
+                    }
                 } else if self.vis == DockVisibility::Hiding {
                     self.show_dock();
                 }
@@ -5265,6 +5498,10 @@ impl LiquidGlassDock {
         if let Some(ref mut flyout) = self.flyout {
             if kind == FlyoutKind::Settings {
                 flyout.set_settings_config(self.config.clone());
+                flyout.set_hotkey_conflicts(
+                    self.screenshot_hotkey_conflict,
+                    self.clipboard_hotkey_conflict,
+                );
                 flyout.set_update_snapshot(updater::get_snapshot());
             }
             flyout.toggle(
@@ -5490,6 +5727,17 @@ impl LiquidGlassDock {
             items.push(MenuItem::Separator);
         }
         items.push(MenuItem::action(201, "打开 DeskPad 启动台"));
+        items.push(MenuItem::action_with_trailing(
+            223,
+            "区域截图 / 贴图",
+            self.config.screenshot_hotkey.display_label(),
+        ));
+        items.push(MenuItem::action_with_trailing(
+            224,
+            "剪贴板历史",
+            self.config.clipboard_hotkey.display_label(),
+        ));
+        items.push(MenuItem::Separator);
         items.push(MenuItem::action(216, "添加文件夹到软件坞..."));
         items.push(MenuItem::action(217, "添加分类竖条"));
         if !self.config.show_launchpad_divider || !self.config.show_trash_divider {
@@ -5673,6 +5921,22 @@ impl LiquidGlassDock {
                     201 => {
                         let _ = PostMessageW(self.ipc_hwnd, WM_DESKPAD_TOGGLE, WPARAM(0), LPARAM(0));
                     }
+                    223 => {
+                        let _ = PostMessageW(
+                            self.ipc_hwnd,
+                            WM_DESKPAD_START_SCREENSHOT,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                    224 => {
+                        let _ = PostMessageW(
+                            self.ipc_hwnd,
+                            WM_DESKPAD_TOGGLE_CLIPBOARD,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
                     217 => {
                         let insert_idx = if let Some(cx) = click_x_dip {
                             let layout = self.compute_layout(0.0);
@@ -5855,6 +6119,55 @@ impl LiquidGlassDock {
                     self.config.save();
                     self.sync_spotlight_hotkey();
                 }
+                SettingsAction::ToggleClipboardEnabled => {
+                    self.config.clipboard_enabled = !self.config.clipboard_enabled;
+                    self.config.save();
+                }
+                SettingsAction::SetScreenshotHotkey(spec) => {
+                    self.config.screenshot_hotkey = spec;
+                    self.config.save();
+                    self.sync_custom_hotkeys();
+                }
+                SettingsAction::SetClipboardHotkey(spec) => {
+                    self.config.clipboard_hotkey = spec;
+                    self.config.save();
+                    self.sync_custom_hotkeys();
+                }
+                SettingsAction::SetHotkeyRecording(paused) => {
+                    self.hotkey_recording_paused = paused;
+                    self.sync_custom_hotkeys();
+                }
+                SettingsAction::CycleClipboardRetention => {
+                    let next_days = crate::dock_config::next_clipboard_retention_days(
+                        self.config.clipboard_retention_days,
+                    );
+                    self.config.clipboard_retention_days = next_days;
+                    self.config.save();
+                    unsafe {
+                        let _ = PostMessageW(
+                            self.ipc_hwnd,
+                            WM_DESKPAD_SYNC_CLIPBOARD_CFG,
+                            WPARAM(next_days as usize),
+                            LPARAM(0),
+                        );
+                    }
+                }
+                SettingsAction::LaunchScreenshotNow => unsafe {
+                    let _ = PostMessageW(
+                        self.ipc_hwnd,
+                        WM_DESKPAD_START_SCREENSHOT,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                },
+                SettingsAction::OpenClipboardNow => unsafe {
+                    let _ = PostMessageW(
+                        self.ipc_hwnd,
+                        WM_DESKPAD_TOGGLE_CLIPBOARD,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                },
                 SettingsAction::ToggleAutoUpdate => {
                     self.config.auto_update_enabled = !self.config.auto_update_enabled;
                     self.config.save();
@@ -6354,6 +6667,7 @@ impl Drop for LiquidGlassDock {
             let _ = KillTimer(self.dock_hwnd, DOCK_TRAY_RECOVER_TIMER);
             let _ = KillTimer(self.dock_hwnd, DOCK_UPDATE_CHECK_TIMER);
             let _ = KillTimer(self.dock_hwnd, DOCK_TRAY_WAKE_TIMER);
+            let _ = KillTimer(self.dock_hwnd, DOCK_WIN_DEBOUNCE_TIMER);
             if self.wts_registered && !self.dock_hwnd.is_invalid() {
                 let _ = WTSUnRegisterSessionNotification(self.dock_hwnd);
                 self.wts_registered = false;
@@ -6430,13 +6744,7 @@ unsafe extern "system" fn dock_wnd_proc(
             if wparam.0 == HSHELL_FLASH {
                 dock.on_window_flashed(HWND(lparam.0 as *mut _));
             }
-            dock.refresh_running_apps();
-            dock.check_pending_tray_wake_resolved();
-            dock.check_pending_launch_focus();
-            dock.clear_foreground_and_stale_alerts();
-            if dock.vis == DockVisibility::Shown {
-                dock.request_render();
-            }
+            dock.schedule_window_refresh();
             return LRESULT(0);
         }
 
@@ -6446,28 +6754,12 @@ unsafe extern "system" fn dock_wnd_proc(
                 return LRESULT(0);
             }
             WM_DOCK_WINDOWS_CHANGED => {
-                dock.refresh_running_apps();
-                dock.check_pending_tray_wake_resolved();
-                dock.check_pending_launch_focus();
-                dock.clear_foreground_and_stale_alerts();
-                dock.sync_desktop_docked_state();
-                dock.guard_tray_zorder();
-                dock.sync_top_bar_live_state();
-                dock.sync_adaptive_theme();
-                let tier = system_status::classify_foreground_window(
-                    &dock.own_hwnds(),
-                    &dock.config.game_fullscreen_blacklist,
-                );
-                // Keep 3px bottom sentinel on top of normal/maximized windows (never interrupt 3D games)
-                if dock.config.enabled
-                    && dock.config.auto_hide
-                    && tier == WindowFullscreenTier::Normal
-                {
-                    dock.position_sentinel();
-                }
-                if dock.vis == DockVisibility::Shown {
-                    dock.request_render();
-                }
+                window_tracker::ack_window_event();
+                dock.schedule_window_refresh();
+                return LRESULT(0);
+            }
+            WM_DOCK_ICON_READY => {
+                dock.consume_async_icons();
                 return LRESULT(0);
             }
             WM_FLYOUT_STATUS_CHANGED => {
@@ -6691,6 +6983,8 @@ unsafe extern "system" fn dock_wnd_proc(
                     dock.check_pending_launch_focus();
                 } else if wparam.0 == DOCK_TRAY_WAKE_TIMER {
                     dock.tick_pending_tray_wake();
+                } else if wparam.0 == DOCK_WIN_DEBOUNCE_TIMER {
+                    dock.handle_windows_changed();
                 } else if wparam.0 == DOCK_TRAY_RECOVER_TIMER {
                     let _ = KillTimer(hwnd, DOCK_TRAY_RECOVER_TIMER);
                     if !dock.is_flyout_open()
@@ -6718,19 +7012,21 @@ unsafe extern "system" fn dock_wnd_proc(
                 return LRESULT(0);
             }
             WM_HOTKEY => {
-                if wparam.0 as i32 == HOTKEY_SPOTLIGHT_ID {
+                let id = wparam.0 as i32;
+                let msg_to_post = match id {
+                    HOTKEY_SPOTLIGHT_ID => Some(WM_DESKPAD_TOGGLE_SPOTLIGHT),
+                    HOTKEY_SCREENSHOT_ID => Some(WM_DESKPAD_START_SCREENSHOT),
+                    HOTKEY_CLIPBOARD_ID => Some(WM_DESKPAD_TOGGLE_CLIPBOARD),
+                    _ => None,
+                };
+                if let Some(ipc_msg) = msg_to_post {
                     let own = dock.own_hwnds();
                     let tier = system_status::classify_foreground_window(
                         &own,
                         &dock.config.game_fullscreen_blacklist,
                     );
                     if tier != WindowFullscreenTier::GameFullscreen {
-                        let _ = PostMessageW(
-                            dock.ipc_hwnd,
-                            WM_DESKPAD_TOGGLE_SPOTLIGHT,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
+                        let _ = PostMessageW(dock.ipc_hwnd, ipc_msg, WPARAM(0), LPARAM(0));
                     }
                 }
                 return LRESULT(0);

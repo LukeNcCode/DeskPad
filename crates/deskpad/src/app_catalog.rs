@@ -17,7 +17,7 @@ use windows::Win32::UI::Shell::{
     IApplicationActivationManager, IEnumShellItems, IShellItem, IShellItem2, KF_FLAG_DEFAULT,
     SHGetKnownFolderItem, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
 };
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow, PostMessageW};
 
 use crate::ipc::WM_DESKPAD_APPS_INDEXED;
 use crate::shortcuts;
@@ -1169,27 +1169,38 @@ pub fn launch_apps_folder_app(aumid: &str, target_path: Option<&Path>, as_admin:
         return;
     }
 
-    // 3. Native zero-flash activation via IApplicationActivationManager (when running normal Medium)
-    let aumid_w = to_wide(OsStr::new(aumid));
-    let activated = unsafe {
-        if let Ok(mgr) = CoCreateInstance::<_, IApplicationActivationManager>(
-            &ApplicationActivationManager,
-            None,
-            CLSCTX_LOCAL_SERVER,
-        ) {
-            mgr.ActivateApplication(PCWSTR(aumid_w.as_ptr()), PCWSTR::null(), AO_NONE)
-                .is_ok()
-        } else {
-            false
-        }
-    };
-    if activated {
-        return;
+    // 3. Native zero-flash activation via IApplicationActivationManager off the UI thread so
+    //    slow-starting UWP/Store apps or busy Shell RPC never freeze DeskPad's Dock message loop!
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
     }
-
-    // 4. Universal fallback via shell:AppsFolder\<AUMID>
-    let shell_arg = format!("shell:AppsFolder\\{}", aumid);
-    shortcuts::shell_execute_smart("explorer.exe", Some(&shell_arg), None, false);
+    let aumid_owned = aumid.to_string();
+    std::thread::spawn(move || {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let aumid_w = to_wide(OsStr::new(&aumid_owned));
+        let activated = unsafe {
+            if let Ok(mgr) = CoCreateInstance::<_, IApplicationActivationManager>(
+                &ApplicationActivationManager,
+                None,
+                CLSCTX_LOCAL_SERVER,
+            ) {
+                mgr.ActivateApplication(PCWSTR(aumid_w.as_ptr()), PCWSTR::null(), AO_NONE)
+                    .is_ok()
+            } else {
+                false
+            }
+        };
+        if !activated {
+            // 4. Universal fallback via shell:AppsFolder\<AUMID>
+            let shell_arg = format!("shell:AppsFolder\\{}", aumid_owned);
+            shortcuts::shell_execute_smart_blocking("explorer.exe", Some(&shell_arg), None, false);
+        }
+        unsafe {
+            CoUninitialize();
+        }
+    });
 }
 
 #[cfg(test)]

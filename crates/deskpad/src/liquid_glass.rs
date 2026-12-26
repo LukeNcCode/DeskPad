@@ -5,14 +5,15 @@ use std::time::{Duration, Instant};
 use windows::core::{s, w, Interface};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
-    D2D_SIZE_U,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
+    D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE,
-    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_INTERPOLATION_MODE_MULTI_SAMPLE_LINEAR,
+    D2D1CreateFactory, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+    D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_INTERPOLATION_MODE_MULTI_SAMPLE_LINEAR, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
     D2D1_ROUNDED_RECT, D2D1_UNIT_MODE_DIPS, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext,
     ID2D1Factory1, ID2D1SolidColorBrush,
 };
@@ -1513,6 +1514,114 @@ impl LiquidGlassRenderer {
             }
         }
         false
+    }
+
+    pub fn push_clip(&self, r: D2D_RECT_F) {
+        unsafe {
+            self.d2d_ctx
+                .PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+    }
+
+    pub fn pop_clip(&self) {
+        unsafe {
+            self.d2d_ctx.PopAxisAlignedClip();
+        }
+    }
+
+    pub fn fill_rect(&self, r: D2D_RECT_F, color: D2D1_COLOR_F) {
+        unsafe {
+            self.brush.SetColor(&color);
+            self.d2d_ctx.FillRectangle(&r, &self.brush);
+        }
+    }
+
+    pub fn stroke_rect(&self, r: D2D_RECT_F, width: f32, color: D2D1_COLOR_F) {
+        unsafe {
+            self.brush.SetColor(&color);
+            self.d2d_ctx.DrawRectangle(&r, &self.brush, width, None);
+        }
+    }
+
+    pub fn stroke_ellipse(&self, r: D2D_RECT_F, width: f32, color: D2D1_COLOR_F) {
+        let cx = (r.left + r.right) * 0.5;
+        let cy = (r.top + r.bottom) * 0.5;
+        let rx = ((r.right - r.left) * 0.5).abs();
+        let ry = ((r.bottom - r.top) * 0.5).abs();
+        unsafe {
+            self.brush.SetColor(&color);
+            self.d2d_ctx.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: cx, y: cy },
+                    radiusX: rx,
+                    radiusY: ry,
+                },
+                &self.brush,
+                width,
+                None,
+            );
+        }
+    }
+
+    pub fn fill_triangle(&self, p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), color: D2D1_COLOR_F) {
+        unsafe {
+            let Ok(geo) = self._d2d_factory.CreatePathGeometry() else {
+                return;
+            };
+            let Ok(sink) = geo.Open() else {
+                return;
+            };
+            sink.BeginFigure(D2D_POINT_2F { x: p0.0, y: p0.1 }, D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(D2D_POINT_2F { x: p1.0, y: p1.1 });
+            sink.AddLine(D2D_POINT_2F { x: p2.0, y: p2.1 });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            if sink.Close().is_ok() {
+                self.brush.SetColor(&color);
+                self.d2d_ctx.FillGeometry(&geo, &self.brush, None);
+            }
+        }
+    }
+
+    pub fn draw_bitmap_src_nearest(
+        &self,
+        bmp: &ID2D1Bitmap1,
+        dest: D2D_RECT_F,
+        src: D2D_RECT_F,
+        opacity: f32,
+    ) {
+        unsafe {
+            self.d2d_ctx.DrawBitmap(
+                bmp,
+                Some(&dest),
+                opacity,
+                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                Some(&src),
+                None,
+            );
+        }
+    }
+
+    pub fn create_text_format_px(&self, size: f32) -> Option<IDWriteTextFormat> {
+        unsafe {
+            let fmt = self
+                ._dwrite
+                .CreateTextFormat(
+                    w!("Segoe UI Variable Display"),
+                    None,
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size.clamp(10.0, 72.0),
+                    w!("zh-CN"),
+                )
+                .ok()?;
+            let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            let _ = fmt.SetParagraphAlignment(
+                windows::Win32::Graphics::DirectWrite::DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+            );
+            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            Some(fmt)
+        }
     }
 
     pub fn fill_rr(&self, r: D2D_RECT_F, radius: f32, color: D2D1_COLOR_F) {

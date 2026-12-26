@@ -17,7 +17,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW,
     DefWindowProcW, DestroyWindow, EnumWindows, FindWindowW, GetClassNameW, GetCursorPos,
     GetForegroundWindow, GetPropW, GetWindowLongPtrW, GetWindowThreadProcessId, GWLP_USERDATA,
-    HICON, HWND_BROADCAST, HWND_TOPMOST, IsWindow, MSGFLT_ALLOW, PostMessageW, RegisterClassW,
+    HICON, HWND_BROADCAST, HWND_TOPMOST, IsHungAppWindow, IsWindow, MSGFLT_ALLOW, PostMessageW,
+    RegisterClassW,
     RegisterWindowMessageW, RemovePropW, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SendMessageTimeoutW, SendNotifyMessageW, SetPropW, SetWindowLongPtrW, SetWindowPos,
     UnregisterClassW, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA, WM_LBUTTONDBLCLK,
@@ -521,7 +522,7 @@ impl TrayProxy {
 
             let fg = GetForegroundWindow();
             let mut fg_pid: u32 = 0;
-            let fg_tid = if !fg.is_invalid() {
+            let fg_tid = if !fg.is_invalid() && !IsHungAppWindow(fg).as_bool() {
                 GetWindowThreadProcessId(fg, Some(&mut fg_pid))
             } else {
                 0
@@ -630,7 +631,7 @@ impl TrayProxy {
                     wparam,
                     lparam,
                     SMTO_ABORTIFHUNG,
-                    250,
+                    80,
                     Some(&mut fwd_res),
                 )
                 .0 != 0;
@@ -643,7 +644,7 @@ impl TrayProxy {
                         wparam,
                         lparam,
                         SMTO_ABORTIFHUNG,
-                        250,
+                        80,
                         Some(&mut fwd_res),
                     )
                     .0 != 0;

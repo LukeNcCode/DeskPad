@@ -1,5 +1,8 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{BOOL, CloseHandle, HANDLE, HWND, LPARAM, MAX_PATH, RECT, WPARAM};
@@ -24,10 +27,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOTOWNER, GCLP_HICON, GCLP_HICONSM, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW,
     GetClassLongPtrW, GetForegroundWindow, GetLastActivePopup, GetWindow, GetWindowLongPtrW,
     GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HICON,
-    HWND_TOP, ICON_BIG, ICON_SMALL2, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
-    RegisterShellHookWindow, RegisterWindowMessageW, SMTO_ABORTIFHUNG, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SW_MINIMIZE, SW_RESTORE, SendMessageTimeoutW, SetForegroundWindow,
-    SetWindowPos, ShowWindowAsync, SwitchToThisWindow, WM_APP, WM_CLOSE, WM_GETICON,
+    HWND_TOP, ICON_BIG, ICON_SMALL2, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible,
+    PostMessageW, RegisterShellHookWindow, RegisterWindowMessageW, SMTO_ABORTIFHUNG,
+    SWP_ASYNCWINDOWPOS, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_MINIMIZE, SW_RESTORE,
+    SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindowAsync, SwitchToThisWindow,
+    WM_APP, WM_CLOSE, WM_GETICON,
     WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY,
     EVENT_OBJECT_HIDE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, WINEVENT_OUTOFCONTEXT,
@@ -40,6 +44,19 @@ use crate::shortcuts::IconSource;
 pub const WM_DOCK_WINDOWS_CHANGED: u32 = WM_APP + 20;
 
 static NOTIFY_HWND: AtomicIsize = AtomicIsize::new(0);
+/// Coalesces WinEvent storms during heavy app launches so `WM_DOCK_WINDOWS_CHANGED` can NEVER
+/// flood the message queue and starve lower-priority `WM_TIMER` (edge watch / 65ms arming dwell).
+static PENDING_WINDOW_EVENT: AtomicBool = AtomicBool::new(false);
+
+/// Acknowledges consumption of a queued `WM_DOCK_WINDOWS_CHANGED` notification so subsequent
+/// WinEvents may post the next coalesced update.
+pub fn ack_window_event() {
+    PENDING_WINDOW_EVENT.store(false, Ordering::Release);
+}
+
+fn try_mark_window_event_pending() -> bool {
+    !PENDING_WINDOW_EVENT.swap(true, Ordering::AcqRel)
+}
 
 #[derive(Debug, Clone)]
 pub struct TrackedWindow {
@@ -73,6 +90,7 @@ pub struct WindowTracker {
 impl WindowTracker {
     pub fn start(notify_hwnd: HWND) -> Self {
         NOTIFY_HWND.store(notify_hwnd.0 as isize, Ordering::SeqCst);
+        PENDING_WINDOW_EVENT.store(false, Ordering::SeqCst);
         let mut hooks = Vec::new();
         let shell_hook_msg = unsafe { RegisterWindowMessageW(windows::core::w!("SHELLHOOK")) };
         let shell_registered = unsafe { RegisterShellHookWindow(notify_hwnd).as_bool() };
@@ -114,6 +132,7 @@ impl WindowTracker {
 impl Drop for WindowTracker {
     fn drop(&mut self) {
         NOTIFY_HWND.store(0, Ordering::SeqCst);
+        PENDING_WINDOW_EVENT.store(false, Ordering::SeqCst);
         unsafe {
             for h in self.hooks.drain(..) {
                 let _ = UnhookWinEvent(h);
@@ -142,7 +161,7 @@ unsafe extern "system" fn window_event_proc(
         return;
     }
     let target = NOTIFY_HWND.load(Ordering::Relaxed);
-    if target != 0 {
+    if target != 0 && try_mark_window_event_pending() {
         let _ = PostMessageW(
             HWND(target as *mut _),
             WM_DOCK_WINDOWS_CHANGED,
@@ -338,50 +357,75 @@ pub(crate) fn insert_window_into_groups(
     });
 }
 
-/// Queries the native Windows 11 `AppUserModelID` for a window:
-/// 1. Window-level `SHGetPropertyStoreForWindow` (`PKEY_APP_USER_MODEL_ID`) — covers PWAs, Electron,
-///    Squirrel, UWP (`ApplicationFrameHost`), Douyin, Office, and custom taskbar grouping.
+/// Queries the native Windows 11 `AppUserModelID` for a window with per-window caching &
+/// hung-window immunity:
+/// 1. Window-level `SHGetPropertyStoreForWindow` (`PKEY_APP_USER_MODEL_ID`) — skipped immediately
+///    if `IsHungAppWindow(hwnd)` is true so a stalled/starting app NEVER stalls DeskPad's UI thread!
 /// 2. Process-level `GetApplicationUserModelId` fallback — covers packaged MSIX/Store Win32 apps.
 pub fn get_window_aumid(hwnd: HWND, exe_path: Option<&Path>) -> Option<String> {
+    static CACHE: OnceLock<Mutex<HashMap<(isize, u32), (Option<String>, Instant)>>> =
+        OnceLock::new();
+
     unsafe {
-        if let Ok(store) = SHGetPropertyStoreForWindow::<_, IPropertyStore>(hwnd) {
-            if let Ok(pv) = store.GetValue(&crate::dock_config::PKEY_APP_USER_MODEL_ID) {
-                let s = pv.to_string().trim().to_ascii_lowercase();
-                if !s.is_empty() {
-                    return Some(s);
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let key = (hwnd.0 as isize, pid);
+        let is_hung = IsHungAppWindow(hwnd).as_bool();
+
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if pid != 0 {
+            if let Ok(guard) = cache.lock() {
+                if let Some((cached, at)) = guard.get(&key) {
+                    // Positive AUMIDs stay valid for the window's lifetime; negative lookups are
+                    // cached for 3s so burst events never hammer COM while still catching late-set AUMIDs.
+                    if cached.is_some() || at.elapsed() < Duration::from_secs(3) {
+                        return cached.clone();
+                    }
+                }
+            }
+        }
+
+        let mut found: Option<String> = None;
+        if !is_hung {
+            if let Ok(store) = SHGetPropertyStoreForWindow::<_, IPropertyStore>(hwnd) {
+                if let Ok(pv) = store.GetValue(&crate::dock_config::PKEY_APP_USER_MODEL_ID) {
+                    let s = pv.to_string().trim().to_ascii_lowercase();
+                    if !s.is_empty() {
+                        found = Some(s);
+                    }
                 }
             }
         }
 
         // Skip process-level AUMID for ApplicationFrameHost (shared UWP shell host)
-        if exe_path.map(is_multi_app_host_exe).unwrap_or(false) {
-            return None;
-        }
-        let mut pid: u32 = 0;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == 0 {
-            return None;
-        }
-        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return None;
-        };
-        let mut len: u32 = 0;
-        let rc = GetApplicationUserModelId(handle, &mut len, std::ptr::null_mut());
-        // ERROR_INSUFFICIENT_BUFFER (122) returns the required character count including NUL
-        let res = if rc == 122 && len > 1 && len <= 512 {
-            let mut buf = vec![0u16; len as usize];
-            if GetApplicationUserModelId(handle, &mut len, buf.as_mut_ptr()) == 0 {
-                let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-                let s = String::from_utf16_lossy(&buf[..nul]).trim().to_ascii_lowercase();
-                if s.is_empty() { None } else { Some(s) }
-            } else {
-                None
+        if found.is_none() && pid != 0 && !exe_path.map(is_multi_app_host_exe).unwrap_or(false) {
+            if let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                let mut len: u32 = 0;
+                let rc = GetApplicationUserModelId(handle, &mut len, std::ptr::null_mut());
+                // ERROR_INSUFFICIENT_BUFFER (122) returns the required character count including NUL
+                if rc == 122 && len > 1 && len <= 512 {
+                    let mut buf = vec![0u16; len as usize];
+                    if GetApplicationUserModelId(handle, &mut len, buf.as_mut_ptr()) == 0 {
+                        let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                        let s = String::from_utf16_lossy(&buf[..nul]).trim().to_ascii_lowercase();
+                        if !s.is_empty() {
+                            found = Some(s);
+                        }
+                    }
+                }
+                let _ = CloseHandle(handle);
             }
-        } else {
-            None
-        };
-        let _ = CloseHandle(handle);
-        res
+        }
+
+        if pid != 0 && (!is_hung || found.is_some()) {
+            if let Ok(mut guard) = cache.lock() {
+                if guard.len() > 256 {
+                    guard.retain(|&(h_raw, _), _| IsWindow(HWND(h_raw as *mut _)).as_bool());
+                }
+                guard.insert(key, (found.clone(), Instant::now()));
+            }
+        }
+        found
     }
 }
 
@@ -490,44 +534,53 @@ pub fn get_window_exe_path(hwnd: HWND) -> Option<PathBuf> {
     }
 }
 
-/// Loads a high-resolution icon for a running application group (exe first, then live window HICON).
-pub fn load_running_app_icon(group: &RunningAppGroup) -> IconPixels {
-    if let Some(ref exe) = group.exe_path {
+/// Loads a high-resolution icon for a running app from `Send`-safe `(exe_path, first_hwnd_raw)`
+/// components so callers can safely decode icons on a background STA thread without blocking Dock UI.
+pub fn load_running_app_icon_by_parts(
+    exe_path: Option<&Path>,
+    first_hwnd_raw: isize,
+) -> IconPixels {
+    if let Some(exe) = exe_path {
         let lower = exe.to_string_lossy().to_lowercase();
         // Skip generic ApplicationFrameHost.exe icon for UWP apps; query window icon instead
         if !lower.ends_with("applicationframehost.exe") {
-            return icon_loader::load_shortcut_icon(exe, &IconSource::ShortcutFile(exe.clone()));
+            return icon_loader::load_shortcut_icon(exe, &IconSource::ShortcutFile(exe.to_path_buf()));
         }
     }
-    if let Some(win) = group.windows.first() {
-        if let Some(px) = extract_hwnd_icon(win.hwnd) {
-            return px;
+    if first_hwnd_raw != 0 {
+        let hwnd = HWND(first_hwnd_raw as *mut _);
+        if unsafe { IsWindow(hwnd).as_bool() } {
+            if let Some(px) = extract_hwnd_icon(hwnd) {
+                return px;
+            }
         }
     }
-    if let Some(ref exe) = group.exe_path {
-        return icon_loader::load_shortcut_icon(exe, &IconSource::ShortcutFile(exe.clone()));
+    if let Some(exe) = exe_path {
+        return icon_loader::load_shortcut_icon(exe, &IconSource::ShortcutFile(exe.to_path_buf()));
     }
     icon_loader::make_fallback_icon(64)
 }
 
 pub fn extract_hwnd_icon(hwnd: HWND) -> Option<IconPixels> {
     unsafe {
-        let mut res: usize = 0;
-        for kind in [ICON_BIG as usize, ICON_SMALL2 as usize] {
-            if SendMessageTimeoutW(
-                hwnd,
-                WM_GETICON,
-                WPARAM(kind),
-                LPARAM(0),
-                SMTO_ABORTIFHUNG,
-                120,
-                Some(&mut res),
-            )
-            .0 != 0
-                && res != 0
-            {
-                if let Some(px) = icon_loader::pixels_from_hicon(HICON(res as *mut _)) {
-                    return Some(px);
+        if !IsHungAppWindow(hwnd).as_bool() {
+            let mut res: usize = 0;
+            for kind in [ICON_BIG as usize, ICON_SMALL2 as usize] {
+                if SendMessageTimeoutW(
+                    hwnd,
+                    WM_GETICON,
+                    WPARAM(kind),
+                    LPARAM(0),
+                    SMTO_ABORTIFHUNG,
+                    35,
+                    Some(&mut res),
+                )
+                .0 != 0
+                    && res != 0
+                {
+                    if let Some(px) = icon_loader::pixels_from_hicon(HICON(res as *mut _)) {
+                        return Some(px);
+                    }
                 }
             }
         }
@@ -622,15 +675,22 @@ pub fn activate_window(hwnd: HWND) {
             let _ = ShowWindowAsync(target, SW_RESTORE);
         }
 
-        // Attach to current foreground thread briefly so BringWindowToTop + SetForegroundWindow bypass Foreground Lock
+        // Attach to current foreground thread briefly so BringWindowToTop + SetForegroundWindow bypass Foreground Lock,
+        // NEVER attaching to a hung/stalling app thread (which would freeze DeskPad's own input queue!).
         let cur_tid = GetCurrentThreadId();
         let fg = GetForegroundWindow();
-        let fg_tid = if !fg.is_invalid() {
+        let fg_hung = !fg.is_invalid() && IsHungAppWindow(fg).as_bool();
+        let target_hung = IsHungAppWindow(target).as_bool();
+        let fg_tid = if !fg.is_invalid() && !fg_hung {
             GetWindowThreadProcessId(fg, None)
         } else {
             0
         };
-        let target_tid = GetWindowThreadProcessId(target, None);
+        let target_tid = if !target_hung {
+            GetWindowThreadProcessId(target, None)
+        } else {
+            0
+        };
 
         let attached_fg = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
         let attached_tgt = target_tid != 0
@@ -645,9 +705,11 @@ pub fn activate_window(hwnd: HWND) {
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS,
         );
-        let _ = BringWindowToTop(target);
+        if !target_hung {
+            let _ = BringWindowToTop(target);
+        }
         let _ = SetForegroundWindow(target);
         // Shell Alt+Tab style activation: reliably brings up Chromium, Qt (WeChat), Tauri (Clash), Flutter & Explorer!
         SwitchToThisWindow(target, true);
@@ -666,5 +728,21 @@ pub fn close_window(hwnd: HWND) {
         if IsWindow(hwnd).as_bool() {
             let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coalesces_window_event_bursts_until_acknowledged() {
+        ack_window_event();
+        assert!(try_mark_window_event_pending());
+        assert!(!try_mark_window_event_pending());
+        assert!(!try_mark_window_event_pending());
+        ack_window_event();
+        assert!(try_mark_window_event_pending());
+        ack_window_event();
     }
 }
