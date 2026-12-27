@@ -345,6 +345,9 @@ fn try_unit_conversion(input: &str) -> Option<CalcResult> {
     for &(cat, lookup) in tables {
         if let (Some((f_mul, f_lbl)), Some((t_mul, t_lbl))) = (lookup(from_unit), lookup(right_unit)) {
             let out = val * f_mul / t_mul;
+            if !out.is_finite() {
+                return None;
+            }
             let raw_num = format_float_clean(out);
             return Some(CalcResult {
                 display: format!("{} {}", format_float_grouped(out), t_lbl),

@@ -23,16 +23,13 @@ use windows::Win32::System::Com::StructuredStorage::{
     CreateStreamOnHGlobal, GetHGlobalFromStream,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-    CoTaskMemFree, CoUninitialize,
+    CLSCTX_ALL, CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW, SetClipboardData,
 };
-use windows::Win32::System::Memory::{
-    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
-};
+use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{CF_BITMAP, CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -101,8 +98,16 @@ pub fn encode_bgra_to_png(width: u32, height: u32, bgra: &[u8]) -> Option<Vec<u8
         frame.Commit().ok()?;
         encoder.Commit().ok()?;
 
+        // Query exact logical stream size via IStream::Stat — NEVER copy GlobalSize() slack bytes
+        // past PNG IEND!
+        let mut stat = windows::Win32::System::Com::STATSTG::default();
+        istream
+            .Stat(&mut stat, windows::Win32::System::Com::STATFLAG_NONAME)
+            .ok()?;
+        let stream_len = usize::try_from(stat.cbSize).ok()?;
         let hglobal = GetHGlobalFromStream(&istream).ok()?;
-        let size = GlobalSize(hglobal);
+        let alloc_size = GlobalSize(hglobal);
+        let size = stream_len.min(alloc_size);
         if size == 0 {
             return None;
         }
@@ -237,6 +242,12 @@ pub fn is_password_manager_exe(exe_lower: &str) -> bool {
             | "roboform.exe"
             | "nordpass.exe"
             | "protonpass.exe"
+            | "keeper.exe"
+            | "keeperpasswordmanager.exe"
+            | "authpass.exe"
+            | "buttercup.exe"
+            | "stickypassword.exe"
+            | "vaultwarden.exe"
     )
 }
 
@@ -266,12 +277,15 @@ unsafe fn clipboard_has_privacy_exclusion() -> bool {
     let fmt_hist = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
     if fmt_hist != 0 && IsClipboardFormatAvailable(fmt_hist).is_ok() {
         if let Ok(h) = GetClipboardData(fmt_hist) {
-            let ptr = GlobalLock(HGLOBAL(h.0)) as *const u32;
-            if !ptr.is_null() {
-                let allow = *ptr;
-                let _ = GlobalUnlock(HGLOBAL(h.0));
-                if allow == 0 {
-                    return true;
+            let hg = HGLOBAL(h.0);
+            if GlobalSize(hg) >= std::mem::size_of::<u32>() {
+                let ptr = GlobalLock(hg) as *const u32;
+                if !ptr.is_null() {
+                    let allow = std::ptr::read_unaligned(ptr);
+                    let _ = GlobalUnlock(hg);
+                    if allow == 0 {
+                        return true;
+                    }
                 }
             }
         }
@@ -380,15 +394,17 @@ unsafe fn read_clipboard_payload_locked() -> Option<ClipboardPayload> {
         if let Ok(h) = GetClipboardData(CF_UNICODETEXT.0 as u32) {
             let hg = HGLOBAL(h.0);
             let max_bytes = GlobalSize(hg).min(2 * 1024 * 1024);
-            let ptr = GlobalLock(hg) as *const u16;
-            if !ptr.is_null() && max_bytes >= 2 {
-                let max_u16 = max_bytes / 2;
-                let slice = std::slice::from_raw_parts(ptr, max_u16);
-                let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-                let text = String::from_utf16_lossy(&slice[..len]);
-                let _ = GlobalUnlock(hg);
-                if !text.trim().is_empty() {
-                    return Some(ClipboardPayload::Text(text));
+            if max_bytes >= 2 {
+                let ptr = GlobalLock(hg) as *const u16;
+                if !ptr.is_null() {
+                    let max_u16 = max_bytes / 2;
+                    let slice = std::slice::from_raw_parts(ptr, max_u16);
+                    let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+                    let text = String::from_utf16_lossy(&slice[..len]);
+                    let _ = GlobalUnlock(hg);
+                    if !text.trim().is_empty() {
+                        return Some(ClipboardPayload::Text(text));
+                    }
                 }
             }
         }
@@ -411,7 +427,26 @@ unsafe fn decode_dib_hglobal(hg: HGLOBAL) -> Option<(u32, u32, Vec<u8>)> {
     res
 }
 
-/// Parses uncompressed 24-bit or 32-bit `CF_DIB` / `CF_DIBV5` bytes into top-down 32-bit BGRA.
+#[inline]
+fn extract_bitfield_channel(px: u32, mask: u32) -> u8 {
+    if mask == 0 {
+        return 0;
+    }
+    let shift = mask.trailing_zeros();
+    let max_val = mask >> shift;
+    if max_val == 0 {
+        return 0;
+    }
+    let raw = (px & mask) >> shift;
+    if max_val == 255 {
+        raw as u8
+    } else {
+        ((raw as u64 * 255 + (max_val as u64 / 2)) / max_val as u64).min(255) as u8
+    }
+}
+
+/// Parses uncompressed 24-bit or 32-bit `CF_DIB` / `CF_DIBV5` bytes into top-down 32-bit BGRA,
+/// honoring custom `BI_BITFIELDS` R/G/B/A channel masks accurately.
 pub fn parse_dib_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     if bytes.len() < std::mem::size_of::<BITMAPINFOHEADER>() {
         return None;
@@ -437,20 +472,43 @@ pub fn parse_dib_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     if comp != BI_RGB.0 && comp != BI_BITFIELDS.0 {
         return None;
     }
-    let mask_extra = if comp == BI_BITFIELDS.0 && hdr_size == 40 {
-        12
+    // Win32 GDI BI_BITFIELDS is only defined for 16bpp / 32bpp DIBs — reject invalid 24bpp BI_BITFIELDS
+    if comp == BI_BITFIELDS.0 && bpp != 32 {
+        return None;
+    }
+
+    let (bitfield_masks, mask_extra) = if comp == BI_BITFIELDS.0 {
+        if hdr_size == 40 {
+            if bytes.len() < 52 {
+                return None;
+            }
+            let r = u32::from_le_bytes(bytes[40..44].try_into().ok()?);
+            let g = u32::from_le_bytes(bytes[44..48].try_into().ok()?);
+            let b = u32::from_le_bytes(bytes[48..52].try_into().ok()?);
+            let a = !(r | g | b);
+            (Some((r, g, b, a)), 12usize)
+        } else if hdr_size >= 56 {
+            let r = u32::from_le_bytes(bytes[40..44].try_into().ok()?);
+            let g = u32::from_le_bytes(bytes[44..48].try_into().ok()?);
+            let b = u32::from_le_bytes(bytes[48..52].try_into().ok()?);
+            let a = u32::from_le_bytes(bytes[52..56].try_into().ok()?);
+            (Some((r, g, b, a)), 0usize)
+        } else {
+            return None;
+        }
     } else {
-        0
+        (None, 0usize)
     };
-    let palette_bytes = (hdr.biClrUsed as usize) * 4;
-    let data_offset = hdr_size + mask_extra + palette_bytes;
+
+    let palette_bytes = (hdr.biClrUsed as usize).checked_mul(4)?;
+    let data_offset = hdr_size.checked_add(mask_extra)?.checked_add(palette_bytes)?;
     let src_stride = (((width as usize * bpp as usize) + 31) / 32) * 4;
     let needed = data_offset.checked_add(src_stride.checked_mul(height as usize)?)?;
     if needed > bytes.len() {
         return None;
     }
 
-    let mut out = vec![0u8; (width as usize) * (height as usize) * 4];
+    let mut out = vec![0u8; (width as usize).checked_mul(height as usize)?.checked_mul(4)?];
     let mut any_non_zero_alpha = false;
     for y in 0..height as usize {
         let src_y = if top_down {
@@ -461,16 +519,40 @@ pub fn parse_dib_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         let src_row = &bytes[data_offset + src_y * src_stride..data_offset + (src_y + 1) * src_stride];
         let dst_row = &mut out[y * width as usize * 4..(y + 1) * width as usize * 4];
         if bpp == 32 {
-            for x in 0..width as usize {
-                let s = x * 4;
-                dst_row[s] = src_row[s];
-                dst_row[s + 1] = src_row[s + 1];
-                dst_row[s + 2] = src_row[s + 2];
-                let a = src_row[s + 3];
-                if a != 0 {
-                    any_non_zero_alpha = true;
+            if let Some((rm, gm, bm, am)) = bitfield_masks {
+                for x in 0..width as usize {
+                    let s = x * 4;
+                    let px = u32::from_le_bytes([
+                        src_row[s],
+                        src_row[s + 1],
+                        src_row[s + 2],
+                        src_row[s + 3],
+                    ]);
+                    dst_row[s] = extract_bitfield_channel(px, bm);
+                    dst_row[s + 1] = extract_bitfield_channel(px, gm);
+                    dst_row[s + 2] = extract_bitfield_channel(px, rm);
+                    let a = if am != 0 {
+                        extract_bitfield_channel(px, am)
+                    } else {
+                        0
+                    };
+                    if a != 0 {
+                        any_non_zero_alpha = true;
+                    }
+                    dst_row[s + 3] = a;
                 }
-                dst_row[s + 3] = a;
+            } else {
+                for x in 0..width as usize {
+                    let s = x * 4;
+                    dst_row[s] = src_row[s];
+                    dst_row[s + 1] = src_row[s + 1];
+                    dst_row[s + 2] = src_row[s + 2];
+                    let a = src_row[s + 3];
+                    if a != 0 {
+                        any_non_zero_alpha = true;
+                    }
+                    dst_row[s + 3] = a;
+                }
             }
         } else {
             any_non_zero_alpha = true;
@@ -549,7 +631,7 @@ unsafe fn decode_hbitmap_to_bgra(hbmp: HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
     Some((w as u32, h as u32, out))
 }
 
-/// Writes UTF-16 text to the Windows clipboard cleanly.
+/// Writes UTF-16 text to the Windows clipboard cleanly (freeing `HGLOBAL` on any error).
 pub fn write_text_to_clipboard(text: &str) -> bool {
     if !open_clipboard_retry() {
         return false;
@@ -558,12 +640,17 @@ pub fn write_text_to_clipboard(text: &str) -> bool {
         let _ = EmptyClipboard();
         let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
         let bytes = wide.len() * 2;
-        if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
-            let dst = GlobalLock(hmem) as *mut u16;
+        if let Some(hmem) = crate::win32_util::OwnedHGlobal::alloc_moveable(bytes) {
+            let dst = GlobalLock(hmem.raw()) as *mut u16;
             if !dst.is_null() {
                 std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
-                let _ = GlobalUnlock(hmem);
-                SetClipboardData(CF_UNICODETEXT.0 as u32, HANDLE(hmem.0)).is_ok()
+                let _ = GlobalUnlock(hmem.raw());
+                if SetClipboardData(CF_UNICODETEXT.0 as u32, HANDLE(hmem.raw().0)).is_ok() {
+                    let _ = hmem.disarm();
+                    true
+                } else {
+                    false
+                }
             } else {
                 false
             }
@@ -624,23 +711,29 @@ pub fn write_bgra_image_to_clipboard(width: u32, height: u32, bgra: &[u8]) -> bo
     let ok = unsafe {
         let _ = EmptyClipboard();
         let mut any_ok = false;
-        if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, dib.len()) {
-            let dst = GlobalLock(hmem) as *mut u8;
+        if let Some(hmem) = crate::win32_util::OwnedHGlobal::alloc_moveable(dib.len()) {
+            let dst = GlobalLock(hmem.raw()) as *mut u8;
             if !dst.is_null() {
                 std::ptr::copy_nonoverlapping(dib.as_ptr(), dst, dib.len());
-                let _ = GlobalUnlock(hmem);
-                any_ok |= SetClipboardData(CF_DIB.0 as u32, HANDLE(hmem.0)).is_ok();
+                let _ = GlobalUnlock(hmem.raw());
+                if SetClipboardData(CF_DIB.0 as u32, HANDLE(hmem.raw().0)).is_ok() {
+                    let _ = hmem.disarm();
+                    any_ok = true;
+                }
             }
         }
         if let Some(ref png_bytes) = png {
             let fmt_png = RegisterClipboardFormatW(w!("PNG"));
             if fmt_png != 0 {
-                if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, png_bytes.len()) {
-                    let dst = GlobalLock(hmem) as *mut u8;
+                if let Some(hmem) = crate::win32_util::OwnedHGlobal::alloc_moveable(png_bytes.len()) {
+                    let dst = GlobalLock(hmem.raw()) as *mut u8;
                     if !dst.is_null() {
                         std::ptr::copy_nonoverlapping(png_bytes.as_ptr(), dst, png_bytes.len());
-                        let _ = GlobalUnlock(hmem);
-                        any_ok |= SetClipboardData(fmt_png, HANDLE(hmem.0)).is_ok();
+                        let _ = GlobalUnlock(hmem.raw());
+                        if SetClipboardData(fmt_png, HANDLE(hmem.raw().0)).is_ok() {
+                            let _ = hmem.disarm();
+                            any_ok = true;
+                        }
                     }
                 }
             }
@@ -671,8 +764,8 @@ pub fn write_files_to_clipboard(paths: &[PathBuf]) -> bool {
     }
     let ok = unsafe {
         let _ = EmptyClipboard();
-        if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, total) {
-            let dst = GlobalLock(hmem) as *mut u8;
+        if let Some(hmem) = crate::win32_util::OwnedHGlobal::alloc_moveable(total) {
+            let dst = GlobalLock(hmem.raw()) as *mut u8;
             if !dst.is_null() {
                 let df = DROPFILES {
                     pFiles: hdr_size as u32,
@@ -689,8 +782,13 @@ pub fn write_files_to_clipboard(paths: &[PathBuf]) -> bool {
                     dst.add(hdr_size),
                     wide_list.len() * 2,
                 );
-                let _ = GlobalUnlock(hmem);
-                SetClipboardData(CF_HDROP.0 as u32, HANDLE(hmem.0)).is_ok()
+                let _ = GlobalUnlock(hmem.raw());
+                if SetClipboardData(CF_HDROP.0 as u32, HANDLE(hmem.raw().0)).is_ok() {
+                    let _ = hmem.disarm();
+                    true
+                } else {
+                    false
+                }
             } else {
                 false
             }
@@ -708,16 +806,11 @@ pub fn write_files_to_clipboard(paths: &[PathBuf]) -> bool {
 /// and writes the encoded PNG file to disk.
 pub fn save_bgra_png_dialog_async(width: u32, height: u32, bgra: Vec<u8>, default_name: String) {
     thread::spawn(move || {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        }
+        let _com = crate::win32_util::ComGuard::init_sta();
         if let Some(path) = save_png_dialog(&default_name) {
             if let Some(png) = encode_bgra_to_png(width, height, &bgra) {
                 let _ = std::fs::write(path, png);
             }
-        }
-        unsafe {
-            CoUninitialize();
         }
     });
 }
@@ -817,9 +910,7 @@ mod tests {
 
     #[test]
     fn png_and_dib_codecs_roundtrip_bgra_pixels_losslessly() {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        }
+        let _com = crate::win32_util::ComGuard::init_sta();
         let w = 16u32;
         let h = 12u32;
         let mut bgra = Vec::with_capacity((w * h * 4) as usize);
@@ -854,9 +945,50 @@ mod tests {
         assert!(is_password_manager_exe(r"c:\program files\keepassxc\keepassxc.exe"));
         assert!(is_password_manager_exe(r"c:\users\u\appdata\local\1password\1password.exe"));
         assert!(!is_password_manager_exe(r"c:\program files\google\chrome\chrome.exe"));
+    }
 
-        unsafe {
-            CoUninitialize();
-        }
+    #[test]
+    fn dib_bitfields_respects_channel_masks_and_rejects_24bpp_bitfields() {
+        // Build a 1x1 32bpp top-down BI_BITFIELDS DIB with RGBA masks (R=0x000000FF, G=0x0000FF00, B=0x00FF0000)
+        let mut dib = Vec::new();
+        let hdr = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: 1,
+            biHeight: -1,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_BITFIELDS.0,
+            biSizeImage: 4,
+            ..Default::default()
+        };
+        let hdr_bytes = unsafe {
+            std::slice::from_raw_parts(
+                &hdr as *const BITMAPINFOHEADER as *const u8,
+                std::mem::size_of::<BITMAPINFOHEADER>(),
+            )
+        };
+        dib.extend_from_slice(hdr_bytes);
+        dib.extend_from_slice(&0x0000_00FFu32.to_le_bytes()); // R mask
+        dib.extend_from_slice(&0x0000_FF00u32.to_le_bytes()); // G mask
+        dib.extend_from_slice(&0x00FF_0000u32.to_le_bytes()); // B mask
+        // Pixel: R=0x11, G=0x22, B=0x33, A=0xFF -> little-endian u32 = 0xFF332211
+        dib.extend_from_slice(&[0x11, 0x22, 0x33, 0xFF]);
+
+        let (dw, dh, bgra) = parse_dib_bytes(&dib).expect("32bpp BI_BITFIELDS must decode");
+        assert_eq!((dw, dh), (1, 1));
+        assert_eq!(bgra, vec![0x33, 0x22, 0x11, 0xFF]);
+
+        // 24bpp BI_BITFIELDS is invalid in Win32 DIB spec and must be rejected cleanly
+        let mut bad_hdr = hdr;
+        bad_hdr.biBitCount = 24;
+        let bad_hdr_bytes = unsafe {
+            std::slice::from_raw_parts(
+                &bad_hdr as *const BITMAPINFOHEADER as *const u8,
+                std::mem::size_of::<BITMAPINFOHEADER>(),
+            )
+        };
+        let mut bad_dib = Vec::from(bad_hdr_bytes);
+        bad_dib.extend_from_slice(&[0u8; 16]);
+        assert!(parse_dib_bytes(&bad_dib).is_none());
     }
 }

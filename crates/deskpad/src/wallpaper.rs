@@ -285,7 +285,7 @@ unsafe fn pwstr_to_string(pw: PWSTR) -> String {
         return String::new();
     }
     let mut len = 0usize;
-    while *pw.0.add(len) != 0 && len < 1024 {
+    while len < 1024 && *pw.0.add(len) != 0 {
         len += 1;
     }
     String::from_utf16_lossy(std::slice::from_raw_parts(pw.0, len))

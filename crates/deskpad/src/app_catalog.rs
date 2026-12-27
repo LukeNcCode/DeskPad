@@ -8,8 +8,7 @@ use std::sync::{Arc, Mutex};
 use windows::core::{GUID, Interface, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_LOCAL_SERVER,
-    COINIT_APARTMENTTHREADED,
+    CoCreateInstance, CoTaskMemFree, CLSCTX_LOCAL_SERVER,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 use windows::Win32::UI::Shell::{
@@ -21,6 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow
 
 use crate::ipc::WM_DESKPAD_APPS_INDEXED;
 use crate::shortcuts;
+use crate::win32_util::ComGuard;
 
 /// `System.Link.TargetParsingPath` (`{B9B4B3FC-2B51-4A42-B5D8-324146AFCF25}`, pid 2).
 const PKEY_LINK_TARGET_PARSING_PATH: PROPERTYKEY = PROPERTYKEY {
@@ -118,7 +118,8 @@ fn matches_word(haystack: &str, word: &str) -> bool {
         if left_ok && right_ok {
             return true;
         }
-        start = abs + 1;
+        let step = haystack[abs..].chars().next().map_or(1, char::len_utf8);
+        start = abs + step;
     }
     false
 }
@@ -1019,9 +1020,12 @@ pub fn enumerate_apps_folder() -> Vec<AppsFolderEntry> {
                     if let Some(tp) =
                         get_shell_item_prop_string(&item2, &PKEY_LINK_TARGET_PARSING_PATH)
                     {
-                        let p = PathBuf::from(&tp);
-                        if !tp.trim().is_empty() && p.exists() {
-                            target_path = Some(p);
+                        let trimmed = tp.trim();
+                        if !trimmed.is_empty() && !trimmed.starts_with("\\\\") {
+                            let p = PathBuf::from(trimmed);
+                            if p.exists() {
+                                target_path = Some(p);
+                            }
                         }
                     }
                 }
@@ -1096,9 +1100,7 @@ pub fn spawn_apps_folder_refresh(
     }
     let hwnd_raw = notify_hwnd.0 as isize;
     std::thread::spawn(move || {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        }
+        let _com = ComGuard::init_sta();
         let entries = enumerate_apps_folder();
         if let Ok(mut guard) = out_slot.lock() {
             *guard = Some(entries);
@@ -1109,7 +1111,6 @@ pub fn spawn_apps_folder_refresh(
             if !h.is_invalid() {
                 let _ = PostMessageW(h, WM_DESKPAD_APPS_INDEXED, WPARAM(0), LPARAM(0));
             }
-            CoUninitialize();
         }
     });
 }
@@ -1176,9 +1177,7 @@ pub fn launch_apps_folder_app(aumid: &str, target_path: Option<&Path>, as_admin:
     }
     let aumid_owned = aumid.to_string();
     std::thread::spawn(move || {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        }
+        let _com = ComGuard::init_sta();
         let aumid_w = to_wide(OsStr::new(&aumid_owned));
         let activated = unsafe {
             if let Ok(mgr) = CoCreateInstance::<_, IApplicationActivationManager>(
@@ -1197,16 +1196,12 @@ pub fn launch_apps_folder_app(aumid: &str, target_path: Option<&Path>, as_admin:
             let shell_arg = format!("shell:AppsFolder\\{}", aumid_owned);
             shortcuts::shell_execute_smart_blocking("explorer.exe", Some(&shell_arg), None, false);
         }
-        unsafe {
-            CoUninitialize();
-        }
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 
     #[test]
     fn classifies_user_apps_into_coherent_categories() {
@@ -1278,9 +1273,7 @@ mod tests {
 
     #[test]
     fn enumerates_live_apps_folder_quickly_and_filters_noise() {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        }
+        let _com = ComGuard::init_sta();
         let t0 = std::time::Instant::now();
         let apps = enumerate_apps_folder();
         let elapsed = t0.elapsed();

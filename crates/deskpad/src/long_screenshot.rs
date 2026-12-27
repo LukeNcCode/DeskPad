@@ -31,14 +31,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_ESCAPE, VK_LBUTTON, VK_RBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, GWLP_USERDATA,
-    HWND_TOPMOST, IDC_ARROW, IDC_HAND, KillTimer, LoadCursorW, MA_NOACTIVATE, PostMessageW,
-    RegisterClassW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, SetCursor, SetCursorPos,
-    SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DWMCOMPOSITIONCHANGED, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, HWND_TOPMOST, IDC_ARROW,
+    IDC_HAND, KillTimer, LoadCursorW, MA_NOACTIVATE, PostMessageW, RegisterClassW, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, SetCursor, SetCursorPos, SetTimer, SetWindowDisplayAffinity,
+    SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_CLOSE, WM_DESTROY,
+    WM_DWMCOMPOSITIONCHANGED, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::icon_loader::IconPixels;
@@ -57,30 +56,12 @@ const AUTO_SCROLL_TIMER: usize = 702;
 
 const SIG_BINS: usize = 64;
 const DEFAULT_MAX_HEIGHT: usize = 24_000;
+/// Cap raw uncompressed long-screenshot canvas to 256 MiB so 4K/5K ultrawide captures never spike >1 GB RAM.
+const DEFAULT_MAX_CANVAS_BYTES: usize = 256 * 1024 * 1024;
 const BORDER_PAD_PX: i32 = 4;
 
 const PANEL_W_DIP: f32 = 244.0;
 const PANEL_H_DIP: f32 = 446.0;
-
-#[repr(C)]
-struct AccentPolicy {
-    accent_state: u32,
-    accent_flags: u32,
-    gradient_color: u32,
-    animation_id: u32,
-}
-
-#[repr(C)]
-struct WindowCompositionAttribData {
-    attrib: u32,
-    pv_data: *mut c_void,
-    cb_data: usize,
-}
-
-#[link(name = "user32")]
-extern "system" {
-    fn SetWindowCompositionAttribute(hwnd: HWND, data: *mut WindowCompositionAttribData) -> i32;
-}
 
 /// Request handed back to `ScreenshotManager` when user clicks `贴图` on the finished long image.
 #[derive(Debug, Clone)]
@@ -119,7 +100,9 @@ pub struct LongStitcher {
 
 impl LongStitcher {
     pub fn new(width: u32, height: u32, first_frame_bgra: Vec<u8>) -> Option<Self> {
-        Self::with_max_height(width, height, first_frame_bgra, DEFAULT_MAX_HEIGHT)
+        let row_bytes = (width as usize).checked_mul(4)?;
+        let budget_rows = (DEFAULT_MAX_CANVAS_BYTES / row_bytes.max(1)).min(DEFAULT_MAX_HEIGHT);
+        Self::with_max_height(width, height, first_frame_bgra, budget_rows)
     }
 
     pub fn with_max_height(
@@ -314,8 +297,8 @@ impl LongStitcher {
             return StitchOutcome::Unchanged;
         }
 
-        // Enforce generous max stitched height cap cleanly
-        let projected_h = self.body_h + best_dy + static_bot;
+        // Actual resulting height after body/footer adjustment is always `total_height() + best_dy`!
+        let projected_h = self.total_height().saturating_add(best_dy);
         if projected_h > self.max_height {
             return StitchOutcome::ReachedMaxHeight;
         }
@@ -362,11 +345,23 @@ impl LongStitcher {
     }
 
     /// Produces the final contiguous straight top-down 32-bit BGRA image (`body + sticky footer`).
+    #[cfg(test)]
     pub fn build_final_bgra(&self) -> (u32, u32, Vec<u8>) {
         let total_h = self.total_height();
         let mut out = Vec::with_capacity(self.body_bgra.len() + self.footer_bgra.len());
         out.extend_from_slice(&self.body_bgra);
         out.extend_from_slice(&self.footer_bgra);
+        (self.width as u32, total_h as u32, out)
+    }
+
+    /// Consuming export that moves `body_bgra` without cloning (cuts peak export RAM in half!).
+    pub fn take_final_bgra(&mut self) -> (u32, u32, Vec<u8>) {
+        let total_h = self.total_height();
+        let mut out = std::mem::take(&mut self.body_bgra);
+        out.extend_from_slice(&self.footer_bgra);
+        self.footer_bgra.clear();
+        self.body_h = 0;
+        self.footer_h = 0;
         (self.width as u32, total_h as u32, out)
     }
 
@@ -766,6 +761,12 @@ enum PanelBtn {
 /// - Renders a non-activating Acrylic live preview & control panel adjacent to `capture_rect`.
 /// - Supports BOTH freehand manual scrolling AND one-click smooth auto-scrolling!
 pub struct LongCaptureSession {
+    border_hwnd: HWND,
+    panel_hwnd: HWND,
+    inner: std::rc::Rc<std::cell::RefCell<LongCaptureSessionInner>>,
+}
+
+struct LongCaptureSessionInner {
     owner_hwnd: HWND,
     border_hwnd: HWND,
     panel_hwnd: HWND,
@@ -793,7 +794,7 @@ pub struct LongCaptureSession {
     hovered_btn: Option<PanelBtn>,
     btn_rects: Vec<(PanelBtn, D2D_RECT_F)>,
 
-    pub pending_pin: Option<LongPinRequest>,
+    pending_pin: Option<LongPinRequest>,
     finished: bool,
 }
 
@@ -837,12 +838,11 @@ impl LongCaptureSession {
             let (mon_rect, dpi) = monitor_info_at_point(center_pt);
             let scale = dpi / 96.0;
 
-            // 1. Hollow click-through capture frame strictly outside `capture_rect`
             let bx = capture_rect.left - BORDER_PAD_PX;
             let by = capture_rect.top - BORDER_PAD_PX;
             let bw = (capture_rect.right - capture_rect.left) + BORDER_PAD_PX * 2;
             let bh = (capture_rect.bottom - capture_rect.top) + BORDER_PAD_PX * 2;
-            let border_hwnd = CreateWindowExW(
+            let owned_border = crate::win32_util::OwnedHwnd::new(CreateWindowExW(
                 WS_EX_TOPMOST
                     | WS_EX_TOOLWINDOW
                     | WS_EX_NOACTIVATE
@@ -859,7 +859,8 @@ impl LongCaptureSession {
                 None,
                 hinst,
                 None,
-            )?;
+            )?);
+            let border_hwnd = owned_border.raw();
             let _ = SetWindowDisplayAffinity(border_hwnd, WDA_EXCLUDEFROMCAPTURE);
             let border_renderer = LiquidGlassRenderer::new_with_shared(
                 shared_gpu,
@@ -870,12 +871,17 @@ impl LongCaptureSession {
                 false,
             )?;
 
-            // 2. Adjacent floating live-preview & control panel (strictly outside capture_rect whenever possible)
             let pw = (PANEL_W_DIP * scale).round() as i32;
             let ph = (PANEL_H_DIP * scale).round() as i32;
-            let (px, py) = choose_panel_position(capture_rect, mon_rect, pw, ph, (12.0 * scale).round() as i32);
+            let (px, py) = choose_panel_position(
+                capture_rect,
+                mon_rect,
+                pw,
+                ph,
+                (12.0 * scale).round() as i32,
+            );
 
-            let panel_hwnd = CreateWindowExW(
+            let owned_panel = crate::win32_util::OwnedHwnd::new(CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
                 LONG_PANEL_CLASS,
                 w!("DeskPad 滚动长截图"),
@@ -888,7 +894,8 @@ impl LongCaptureSession {
                 None,
                 hinst,
                 None,
-            )?;
+            )?);
+            let panel_hwnd = owned_panel.raw();
             let _ = SetWindowDisplayAffinity(panel_hwnd, WDA_EXCLUDEFROMCAPTURE);
             apply_panel_acrylic(panel_hwnd);
 
@@ -902,7 +909,7 @@ impl LongCaptureSession {
             )?;
 
             let esc_down = (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0;
-            let mut session = Box::new(Self {
+            let inner = std::rc::Rc::new(std::cell::RefCell::new(LongCaptureSessionInner {
                 owner_hwnd,
                 border_hwnd,
                 panel_hwnd,
@@ -927,15 +934,18 @@ impl LongCaptureSession {
                 btn_rects: Vec::new(),
                 pending_pin: None,
                 finished: false,
-            });
+            }));
 
-            let ptr = &mut *session as *mut LongCaptureSession as isize;
-            SetWindowLongPtrW(border_hwnd, GWLP_USERDATA, ptr);
-            SetWindowLongPtrW(panel_hwnd, GWLP_USERDATA, ptr);
+            let border_hwnd = owned_border.disarm();
+            let panel_hwnd = owned_panel.disarm();
+            crate::win32_util::bind_wnd_rc(border_hwnd, &inner);
+            crate::win32_util::bind_wnd_rc(panel_hwnd, &inner);
 
-            session.render_border();
-            session.rebuild_preview_texture();
-            session.render_panel();
+            if let Ok(mut session) = inner.try_borrow_mut() {
+                session.render_border();
+                session.rebuild_preview_texture();
+                session.render_panel();
+            }
 
             let _ = SetWindowPos(
                 border_hwnd,
@@ -959,7 +969,11 @@ impl LongCaptureSession {
             let _ = ShowWindow(panel_hwnd, SW_SHOWNOACTIVATE);
 
             let _ = SetTimer(panel_hwnd, CAPTURE_POLL_TIMER, 65, None);
-            Ok(session)
+            Ok(Box::new(Self {
+                border_hwnd,
+                panel_hwnd,
+                inner,
+            }))
         }
     }
 
@@ -967,6 +981,38 @@ impl LongCaptureSession {
         [self.border_hwnd, self.panel_hwnd]
     }
 
+    pub fn take_pending_pin(&mut self) -> Option<LongPinRequest> {
+        self.inner
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut s| s.pending_pin.take())
+    }
+}
+
+impl Drop for LongCaptureSession {
+    fn drop(&mut self) {
+        unsafe {
+            crate::win32_util::unbind_wnd_rc::<LongCaptureSessionInner>(self.panel_hwnd);
+            crate::win32_util::unbind_wnd_rc::<LongCaptureSessionInner>(self.border_hwnd);
+        }
+        if let Ok(mut s) = self.inner.try_borrow_mut() {
+            s.stop_auto_scroll();
+        }
+        unsafe {
+            if !self.panel_hwnd.is_invalid() {
+                let _ = KillTimer(self.panel_hwnd, CAPTURE_POLL_TIMER);
+                let _ = DestroyWindow(self.panel_hwnd);
+                self.panel_hwnd = HWND::default();
+            }
+            if !self.border_hwnd.is_invalid() {
+                let _ = DestroyWindow(self.border_hwnd);
+                self.border_hwnd = HWND::default();
+            }
+        }
+    }
+}
+
+impl LongCaptureSessionInner {
     fn finish_and_notify(&mut self) {
         if self.finished {
             return;
@@ -975,6 +1021,14 @@ impl LongCaptureSession {
         self.stop_auto_scroll();
         unsafe {
             let _ = KillTimer(self.panel_hwnd, CAPTURE_POLL_TIMER);
+            let _ = ShowWindow(
+                self.panel_hwnd,
+                windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
+            );
+            let _ = ShowWindow(
+                self.border_hwnd,
+                windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
+            );
             let _ = PostMessageW(
                 self.owner_hwnd,
                 WM_LONG_CAPTURE_FINISHED,
@@ -1138,6 +1192,9 @@ impl LongCaptureSession {
     }
 
     fn handle_button(&mut self, btn: PanelBtn) {
+        if self.finished {
+            return;
+        }
         match btn {
             PanelBtn::ToggleAuto => {
                 if self.auto_scrolling {
@@ -1167,12 +1224,12 @@ impl LongCaptureSession {
                 self.render_panel();
             }
             PanelBtn::Copy => {
-                let (w, h, bgra) = self.stitcher.build_final_bgra();
+                let (w, h, bgra) = self.stitcher.take_final_bgra();
                 let _ = image_codec::write_bgra_image_to_clipboard(w, h, &bgra);
                 self.finish_and_notify();
             }
             PanelBtn::Save => {
-                let (w, h, bgra) = self.stitcher.build_final_bgra();
+                let (w, h, bgra) = self.stitcher.take_final_bgra();
                 let ts = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_secs())
@@ -1181,7 +1238,7 @@ impl LongCaptureSession {
                 self.finish_and_notify();
             }
             PanelBtn::Pin => {
-                let (w, h, bgra) = self.stitcher.build_final_bgra();
+                let (w, h, bgra) = self.stitcher.take_final_bgra();
                 self.pending_pin = Some(LongPinRequest {
                     width: w,
                     height: h,
@@ -1403,7 +1460,14 @@ impl LongCaptureSession {
             rgba(1.0, 1.0, 1.0, 0.44),
         );
 
-        let _ = self.panel_renderer.end_frame();
+        if self.panel_renderer.end_frame() {
+            apply_panel_acrylic(self.panel_hwnd);
+            self.preview_dirty = true;
+            self.rebuild_preview_texture();
+            let _ = unsafe {
+                windows::Win32::Graphics::Gdi::InvalidateRect(self.panel_hwnd, None, false)
+            };
+        }
     }
 
     fn draw_btn(&self, r: D2D_RECT_F, label: &str, bg: D2D1_COLOR_F, fg: D2D1_COLOR_F) {
@@ -1442,42 +1506,25 @@ impl LongCaptureSession {
     }
 }
 
-impl Drop for LongCaptureSession {
-    fn drop(&mut self) {
-        self.stop_auto_scroll();
-        unsafe {
-            if !self.panel_hwnd.is_invalid() {
-                let _ = KillTimer(self.panel_hwnd, CAPTURE_POLL_TIMER);
-                SetWindowLongPtrW(self.panel_hwnd, GWLP_USERDATA, 0);
-                let _ = DestroyWindow(self.panel_hwnd);
-            }
-            if !self.border_hwnd.is_invalid() {
-                SetWindowLongPtrW(self.border_hwnd, GWLP_USERDATA, 0);
-                let _ = DestroyWindow(self.border_hwnd);
-            }
-        }
-    }
-}
-
 unsafe extern "system" fn long_border_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut LongCaptureSession;
-    if !ptr.is_null() {
-        let s = &mut *ptr;
-        match msg {
-            WM_PAINT => {
-                let _ = ValidateRect(hwnd, None);
-                s.render_border();
-                return LRESULT(0);
+    match msg {
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_CLOSE | WM_DESTROY => return LRESULT(0),
+        WM_PAINT => {
+            if let Some(rc) = crate::win32_util::clone_wnd_rc::<LongCaptureSessionInner>(hwnd) {
+                if let Ok(mut s) = rc.try_borrow_mut() {
+                    let _ = ValidateRect(hwnd, None);
+                    s.render_border();
+                    return LRESULT(0);
+                }
             }
-            WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
-            WM_CLOSE | WM_DESTROY => return LRESULT(0),
-            _ => {}
         }
+        _ => {}
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
@@ -1488,9 +1535,23 @@ unsafe extern "system" fn long_panel_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut LongCaptureSession;
-    if !ptr.is_null() {
-        let s = &mut *ptr;
+    match msg {
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_CLOSE | WM_DESTROY => return LRESULT(0),
+        WM_PAINT
+        | WM_DWMCOMPOSITIONCHANGED
+        | WM_TIMER
+        | WM_MOUSEMOVE
+        | WM_LBUTTONUP
+        | WM_MOUSEWHEEL
+        | WM_SETCURSOR => {}
+        _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+
+    if let Some(rc) = crate::win32_util::clone_wnd_rc::<LongCaptureSessionInner>(hwnd) {
+        let Ok(mut s) = rc.try_borrow_mut() else {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        };
         match msg {
             WM_PAINT => {
                 let _ = ValidateRect(hwnd, None);
@@ -1498,10 +1559,10 @@ unsafe extern "system" fn long_panel_wnd_proc(
                 return LRESULT(0);
             }
             WM_DWMCOMPOSITIONCHANGED => {
+                drop(s);
                 apply_panel_acrylic(hwnd);
                 return LRESULT(0);
             }
-            WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
             WM_TIMER => {
                 if wparam.0 == CAPTURE_POLL_TIMER {
                     s.on_poll_timer();
@@ -1696,19 +1757,8 @@ fn apply_panel_acrylic(hwnd: HWND) {
             cyBottomHeight: -1,
         };
         let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
-        let mut policy = AccentPolicy {
-            accent_state: 4,
-            accent_flags: 2,
-            gradient_color: 0xD218_1C24,
-            animation_id: 0,
-        };
-        let mut data = WindowCompositionAttribData {
-            attrib: 19,
-            pv_data: &mut policy as *mut AccentPolicy as *mut c_void,
-            cb_data: std::mem::size_of::<AccentPolicy>(),
-        };
-        let _ = SetWindowCompositionAttribute(hwnd, &mut data);
     }
+    let _ = crate::win32_util::set_window_accent_policy(hwnd, 4, 2, 0xD218_1C24);
 }
 
 #[cfg(test)]
@@ -1970,5 +2020,31 @@ mod tests {
         let (st_top, st_bot) = detect_static_bands(&ps, &pt, &cs, &ct);
         assert_eq!(st_top, 0);
         assert_eq!(st_bot, 0);
+    }
+
+    #[test]
+    fn enforces_byte_budget_sticky_height_cap_and_zero_copy_take() {
+        // 1. Wide 4K canvas must be capped by the 256 MiB byte budget instead of raw 24,000 rows!
+        let wide_w = 3840usize;
+        let first_h = 32usize;
+        let f_wide = vec![0x80u8; wide_w * first_h * 4];
+        let st_wide = LongStitcher::new(wide_w as u32, first_h as u32, f_wide).unwrap();
+        assert!(
+            st_wide.max_height <= DEFAULT_MAX_CANVAS_BYTES / (wide_w * 4),
+            "4K stitcher max_height {} exceeded 256 MiB budget",
+            st_wide.max_height
+        );
+
+        // 2. Tight max_height with sticky footer must stop cleanly at MaxHeightReached and take_final_bgra consumes canvas!
+        let w = 240;
+        let view_h = 260;
+        let doc = make_synthetic_document(w, 1000);
+        let f0 = slice_viewport(&doc, w, 0, view_h, 30, 30, None);
+        let mut st = LongStitcher::with_max_height(w as u32, view_h as u32, f0, 340).unwrap();
+        let f1 = slice_viewport(&doc, w, 120, view_h, 30, 30, None);
+        assert_eq!(st.push_frame(&f1), StitchOutcome::ReachedMaxHeight);
+        let (fw, fh, buf) = st.take_final_bgra();
+        assert_eq!((fw, fh), (w as u32, view_h as u32));
+        assert_eq!(buf.len(), w * view_h * 4);
     }
 }

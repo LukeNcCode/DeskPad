@@ -11,6 +11,28 @@ if (-not (Test-Path $exe)) {
     exit 1
 }
 
+# Refuse reparse-point install directories or executables when registering a Highest-IL task
+$dirItem = Get-Item -LiteralPath $InstallDir -Force
+$exeItem = Get-Item -LiteralPath $exe -Force
+if (($dirItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
+    ($exeItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+    exit 1
+}
+
+# If installed outside Program Files, harden ACL on the DeskPad install folder so non-admin
+# processes cannot overwrite the elevated `deskpad.exe` binary or sideload DLLs.
+$normDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
+$pf = [IO.Path]::GetFullPath($env:ProgramFiles).TrimEnd('\')
+$pfx86 = if (${env:ProgramFiles(x86)}) { [IO.Path]::GetFullPath(${env:ProgramFiles(x86)}).TrimEnd('\') } else { "" }
+$inProgramFiles = $normDir.StartsWith($pf + "\", [StringComparison]::OrdinalIgnoreCase) -or
+                  ($pfx86 -and $normDir.StartsWith($pfx86 + "\", [StringComparison]::OrdinalIgnoreCase))
+if (-not $inProgramFiles) {
+    $icacls = Join-Path $env:SystemRoot "System32\icacls.exe"
+    if (Test-Path $icacls) {
+        & $icacls $normDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" | Out-Null
+    }
+}
+
 if ([string]::IsNullOrWhiteSpace($UserName)) {
     try {
         $csUser = (Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction SilentlyContinue).UserName

@@ -1,8 +1,9 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{ERROR_INVALID_WINDOW_HANDLE, GetLastError, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmFlush, DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
@@ -13,7 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 ///   165/2 = 82.5 Hz, 120/2 = 60 Hz) — zero beat judder and ~50% lower laptop battery GPU draw!
 pub const WM_VSYNC_TICK: u32 = WM_APP + 64;
 
-static HIGH_RES_TIMER_REFCOUNT: AtomicUsize = AtomicUsize::new(0);
+static HIGH_RES_TIMER_MUTEX: OnceLock<Mutex<usize>> = OnceLock::new();
 static NEXT_VSYNC_ID: AtomicU64 = AtomicU64::new(1);
 static BATTERY_POWER_SAVER: AtomicBool = AtomicBool::new(false);
 
@@ -65,6 +66,8 @@ struct VsyncTarget {
 struct VsyncHub {
     targets: Mutex<Vec<VsyncTarget>>,
     wake: Condvar,
+    shutdown: AtomicBool,
+    worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 static VSYNC_HUB: OnceLock<Arc<VsyncHub>> = OnceLock::new();
@@ -74,13 +77,40 @@ fn vsync_hub() -> &'static Arc<VsyncHub> {
         let hub = Arc::new(VsyncHub {
             targets: Mutex::new(Vec::new()),
             wake: Condvar::new(),
+            shutdown: AtomicBool::new(false),
+            worker: Mutex::new(None),
         });
         let worker_hub = Arc::clone(&hub);
-        let _ = std::thread::Builder::new()
+        if let Ok(handle) = std::thread::Builder::new()
             .name("deskpad-vsync".to_string())
-            .spawn(move || vsync_worker_loop(worker_hub));
+            .spawn(move || vsync_worker_loop(worker_hub))
+        {
+            if let Ok(mut slot) = hub.worker.lock() {
+                *slot = Some(handle);
+            }
+        }
         hub
     })
+}
+
+/// Cleanly stops and joins the background VSync worker thread on process exit.
+pub fn shutdown_vsync_hub() {
+    if let Some(hub) = VSYNC_HUB.get() {
+        hub.shutdown.store(true, Ordering::SeqCst);
+        {
+            let mut list = hub.targets.lock().unwrap_or_else(|p| p.into_inner());
+            list.clear();
+        }
+        hub.wake.notify_all();
+        let handle = hub
+            .worker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+    }
 }
 
 fn vsync_worker_loop(hub: Arc<VsyncHub>) {
@@ -90,21 +120,25 @@ fn vsync_worker_loop(hub: Arc<VsyncHub>) {
     let mut vblank_idx: u32 = 0;
 
     loop {
-        // Sleep with 0% CPU whenever no UI window is actively animating!
+        if hub.shutdown.load(Ordering::Acquire) {
+            break;
+        }
         let mut woke_from_idle = false;
         {
-            let guard = match hub.targets.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
+            let guard = hub.targets.lock().unwrap_or_else(|p| p.into_inner());
             if guard.is_empty() {
                 consecutive_fast = 0;
                 woke_from_idle = true;
             }
-            let _active = match hub.wake.wait_while(guard, |list| list.is_empty()) {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
+            let _active = hub
+                .wake
+                .wait_while(guard, |list| {
+                    list.is_empty() && !hub.shutdown.load(Ordering::Acquire)
+                })
+                .unwrap_or_else(|p| p.into_inner());
+        }
+        if hub.shutdown.load(Ordering::Acquire) {
+            break;
         }
 
         let eco = BATTERY_POWER_SAVER.load(Ordering::Relaxed);
@@ -118,16 +152,14 @@ fn vsync_worker_loop(hub: Arc<VsyncHub>) {
             1
         };
         if woke_from_idle {
-            // Fire the very first VBlank immediately with 0ms extra wake latency!
             vblank_idx = stride.saturating_sub(1);
         }
 
-        // Block on exact hardware VBlank (`DwmFlush`).
-        // CRITICAL for 240Hz/360Hz panels (4.16ms/2.77ms period): a single short wait on wake
-        // is 100% normal phase alignment and MUST NEVER sleep(16ms)! Only fall back to 16ms sleep
-        // if `DwmFlush` fails OR returns instantaneously (<250µs) 4 times in a row (Win+L / RDP).
         let t0 = Instant::now();
         let dwm_ok = unsafe { DwmFlush() }.is_ok();
+        if hub.shutdown.load(Ordering::Acquire) {
+            break;
+        }
         if !dwm_ok {
             consecutive_fast = 0;
             vblank_idx = 0;
@@ -146,20 +178,19 @@ fn vsync_worker_loop(hub: Arc<VsyncHub>) {
             }
         }
 
-        // Snapshot targets without holding the lock across `PostMessageW`
-        let batch: Vec<(u64, isize, Arc<AtomicBool>)> = match hub.targets.lock() {
-            Ok(list) => list
-                .iter()
+        let batch: Vec<(u64, isize, Arc<AtomicBool>)> = {
+            let list = hub.targets.lock().unwrap_or_else(|p| p.into_inner());
+            list.iter()
                 .map(|t| (t.id, t.hwnd_raw, Arc::clone(&t.pending)))
-                .collect(),
-            Err(_) => continue,
+                .collect()
         };
 
+        let mut dead_ids: Vec<u64> = Vec::new();
         for (id, hwnd_raw, pending) in batch {
             if hwnd_raw == 0 {
+                dead_ids.push(id);
                 continue;
             }
-            // Coalesce: never queue a second tick while the UI thread is still processing the last one!
             if pending
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
@@ -174,17 +205,21 @@ fn vsync_worker_loop(hub: Arc<VsyncHub>) {
                     .is_err()
                     {
                         pending.store(false, Ordering::Release);
+                        if GetLastError() == ERROR_INVALID_WINDOW_HANDLE {
+                            dead_ids.push(id);
+                        }
                     }
                 }
             }
+        }
+        if !dead_ids.is_empty() {
+            let mut list = hub.targets.lock().unwrap_or_else(|p| p.into_inner());
+            list.retain(|t| !dead_ids.contains(&t.id));
         }
     }
 }
 
 /// Scoped RAII subscription to the process-wide `DwmFlush()` hardware VSync ticker.
-///
-/// Hold an `Option<VsyncSubscription>` while an animation is running, call `ack()` inside
-/// `WM_VSYNC_TICK`, and drop it (`None`) the instant the animation settles -> 0% idle CPU!
 #[derive(Debug)]
 pub struct VsyncSubscription {
     id: u64,
@@ -196,7 +231,8 @@ impl VsyncSubscription {
         let id = NEXT_VSYNC_ID.fetch_add(1, Ordering::Relaxed);
         let pending = Arc::new(AtomicBool::new(false));
         let hub = vsync_hub();
-        if let Ok(mut list) = hub.targets.lock() {
+        if !hub.shutdown.load(Ordering::Acquire) {
+            let mut list = hub.targets.lock().unwrap_or_else(|p| p.into_inner());
             let was_empty = list.is_empty();
             list.push(VsyncTarget {
                 id,
@@ -210,25 +246,35 @@ impl VsyncSubscription {
         Self { id, pending }
     }
 
-    /// Must be called on the UI thread when `WM_VSYNC_TICK` arrives so the next VBlank can fire.
+    #[cfg(test)]
     #[inline]
     pub fn ack(&self) {
         self.pending.store(false, Ordering::Release);
+    }
+
+    /// Validates that `wparam` matches this active subscription's ID before acknowledging,
+    /// ignoring stale in-flight ticks from previously dropped subscriptions.
+    #[inline]
+    pub fn ack_msg(&self, wparam: WPARAM) -> bool {
+        if wparam.0 == self.id as usize {
+            self.pending.store(false, Ordering::Release);
+            true
+        } else {
+            false
+        }
     }
 }
 
 impl Drop for VsyncSubscription {
     fn drop(&mut self) {
         if let Some(hub) = VSYNC_HUB.get() {
-            if let Ok(mut list) = hub.targets.lock() {
-                list.retain(|t| t.id != self.id);
-            }
+            let mut list = hub.targets.lock().unwrap_or_else(|p| p.into_inner());
+            list.retain(|t| t.id != self.id);
         }
     }
 }
 
 /// Scoped RAII guard for Windows 1ms multimedia timer resolution (`timeBeginPeriod(1)`).
-/// Retained for non-VSync timers or legacy fallback paths.
 #[derive(Debug)]
 pub struct HighResTimerToken {
     active: bool,
@@ -237,13 +283,19 @@ pub struct HighResTimerToken {
 impl HighResTimerToken {
     #[allow(dead_code)]
     pub fn acquire() -> Self {
-        let prev = HIGH_RES_TIMER_REFCOUNT.fetch_add(1, Ordering::AcqRel);
-        if prev == 0 {
-            unsafe {
-                let _ = timeBeginPeriod(1);
+        let mu = HIGH_RES_TIMER_MUTEX.get_or_init(|| Mutex::new(0));
+        let mut count = mu.lock().unwrap_or_else(|p| p.into_inner());
+        let active = if *count == 0 {
+            let ok = unsafe { timeBeginPeriod(1) == 0 };
+            if ok {
+                *count = 1;
             }
-        }
-        Self { active: true }
+            ok
+        } else {
+            *count += 1;
+            true
+        };
+        Self { active }
     }
 }
 
@@ -251,10 +303,14 @@ impl Drop for HighResTimerToken {
     fn drop(&mut self) {
         if self.active {
             self.active = false;
-            let prev = HIGH_RES_TIMER_REFCOUNT.fetch_sub(1, Ordering::AcqRel);
-            if prev == 1 {
-                unsafe {
-                    let _ = timeEndPeriod(1);
+            let mu = HIGH_RES_TIMER_MUTEX.get_or_init(|| Mutex::new(0));
+            let mut count = mu.lock().unwrap_or_else(|p| p.into_inner());
+            if *count > 0 {
+                *count -= 1;
+                if *count == 0 {
+                    unsafe {
+                        let _ = timeEndPeriod(1);
+                    }
                 }
             }
         }
@@ -361,13 +417,19 @@ mod tests {
 
     #[test]
     fn high_res_timer_token_refcounts_safely() {
+        let count = || {
+            HIGH_RES_TIMER_MUTEX
+                .get()
+                .map(|m| *m.lock().unwrap_or_else(|p| p.into_inner()))
+                .unwrap_or(0)
+        };
         let t1 = HighResTimerToken::acquire();
         let t2 = HighResTimerToken::acquire();
-        assert!(HIGH_RES_TIMER_REFCOUNT.load(Ordering::Acquire) >= 2);
+        assert!(count() >= 2);
         drop(t1);
-        assert!(HIGH_RES_TIMER_REFCOUNT.load(Ordering::Acquire) >= 1);
+        assert!(count() >= 1);
         drop(t2);
-        assert_eq!(HIGH_RES_TIMER_REFCOUNT.load(Ordering::Acquire), 0);
+        assert_eq!(count(), 0);
     }
 
     #[test]

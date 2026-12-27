@@ -13,14 +13,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON, VK_RETURN, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW,
-    GetWindowRect, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, IDC_HAND, KillTimer, LoadCursorW,
-    MA_NOACTIVATE, PostMessageW, RegisterClassW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
-    SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE,
-    WM_APP, WM_CLOSE, WM_DESTROY, WM_DWMCOMPOSITIONCHANGED, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER,
-    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowRect, HWND_TOPMOST,
+    IDC_ARROW, IDC_HAND, KillTimer, LoadCursorW, MA_NOACTIVATE, PostMessageW, RegisterClassW,
+    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SetCursor, SetTimer, SetWindowPos, ShowWindow,
+    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DWMCOMPOSITIONCHANGED, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::anim::{self, VsyncSubscription, WM_VSYNC_TICK};
@@ -122,6 +121,11 @@ impl MenuItem {
 /// Non-modal genuine Windows 11 DWM real-time Acrylic context menu replacing Win32 GDI `TrackPopupMenuEx`.
 pub struct AcrylicContextMenu {
     pub hwnd: HWND,
+    inner: std::rc::Rc<std::cell::RefCell<AcrylicContextMenuInner>>,
+}
+
+struct AcrylicContextMenuInner {
+    hwnd: HWND,
     owner_hwnd: HWND,
     renderer: LiquidGlassRenderer,
 
@@ -159,7 +163,7 @@ impl AcrylicContextMenu {
             };
             let _ = RegisterClassW(&wc);
 
-            let hwnd = CreateWindowExW(
+            let owned_hwnd = crate::win32_util::OwnedHwnd::new(CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
                 MENU_CLASS,
                 w!("DeskPad Acrylic Menu"),
@@ -172,7 +176,8 @@ impl AcrylicContextMenu {
                 None,
                 hinstance,
                 None,
-            )?;
+            )?);
+            let hwnd = owned_hwnd.raw();
 
             let margins = MARGINS {
                 cxLeftWidth: -1,
@@ -185,7 +190,7 @@ impl AcrylicContextMenu {
 
             let renderer =
                 LiquidGlassRenderer::new_with_shared(shared_gpu, hwnd, 260, 220, dpi, false)?;
-            let boxed = Box::new(Self {
+            let inner = std::rc::Rc::new(std::cell::RefCell::new(AcrylicContextMenuInner {
                 hwnd,
                 owner_hwnd,
                 renderer,
@@ -204,18 +209,70 @@ impl AcrylicContextMenu {
                 hovered: None,
                 pressed: None,
                 prev_mouse_down: false,
-            });
-            let ptr = &*boxed as *const Self as isize;
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr);
-            Ok(boxed)
+            }));
+            let hwnd = owned_hwnd.disarm();
+            crate::win32_util::bind_wnd_rc(hwnd, &inner);
+            Ok(Box::new(Self { hwnd, inner }))
         }
     }
 
     pub fn is_open(&self) -> bool {
-        self.open
+        self.inner.try_borrow().map(|m| m.open).unwrap_or(false)
     }
 
     pub fn update_dpi(&mut self, dpi: f32) {
+        if let Ok(mut m) = self.inner.try_borrow_mut() {
+            m.update_dpi(dpi);
+        }
+    }
+
+    pub fn set_light_theme(&mut self, is_light: bool) {
+        if let Ok(mut m) = self.inner.try_borrow_mut() {
+            m.set_light_theme(is_light);
+        }
+    }
+
+    pub fn show(
+        &mut self,
+        items: Vec<MenuItem>,
+        anchor_px: POINT,
+        mon_rect: RECT,
+        dpi: f32,
+        from_top: bool,
+        is_light: bool,
+    ) {
+        if let Ok(mut m) = self.inner.try_borrow_mut() {
+            m.show(items, anchor_px, mon_rect, dpi, from_top, is_light);
+        }
+    }
+
+    pub fn close(&mut self) {
+        if let Ok(mut m) = self.inner.try_borrow_mut() {
+            m.close();
+        }
+    }
+}
+
+impl Drop for AcrylicContextMenu {
+    fn drop(&mut self) {
+        unsafe {
+            crate::win32_util::unbind_wnd_rc::<AcrylicContextMenuInner>(self.hwnd);
+        }
+        if let Ok(mut m) = self.inner.try_borrow_mut() {
+            m.vsync = None;
+        }
+        unsafe {
+            if !self.hwnd.is_invalid() {
+                let _ = KillTimer(self.hwnd, MENU_OUTSIDE_TIMER);
+                let _ = DestroyWindow(self.hwnd);
+                self.hwnd = HWND::default();
+            }
+        }
+    }
+}
+
+impl AcrylicContextMenuInner {
+    fn update_dpi(&mut self, dpi: f32) {
         if (self.dpi - dpi).abs() < 0.5 {
             return;
         }
@@ -599,19 +656,7 @@ impl AcrylicContextMenu {
 
         if self.renderer.end_frame() {
             apply_dwm_menu_glass(self.hwnd, pal);
-        }
-    }
-}
-
-impl Drop for AcrylicContextMenu {
-    fn drop(&mut self) {
-        self.vsync = None;
-        unsafe {
-            let _ = KillTimer(self.hwnd, MENU_OUTSIDE_TIMER);
-            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
-            if !self.hwnd.is_invalid() {
-                let _ = DestroyWindow(self.hwnd);
-            }
+            let _ = unsafe { windows::Win32::Graphics::Gdi::InvalidateRect(self.hwnd, None, false) };
         }
     }
 }
@@ -622,9 +667,35 @@ unsafe extern "system" fn menu_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AcrylicContextMenu;
-    if !ptr.is_null() {
-        let menu = &mut *ptr;
+    match msg {
+        WM_PAINT
+        | WM_VSYNC_TICK
+        | WM_TIMER
+        | WM_MOUSEACTIVATE
+        | WM_ACTIVATE
+        | WM_KEYDOWN
+        | WM_MOUSEMOVE
+        | WM_LBUTTONDOWN
+        | WM_LBUTTONUP
+        | WM_RBUTTONUP
+        | WM_SETCURSOR
+        | WM_DWMCOMPOSITIONCHANGED
+        | WM_CLOSE
+        | WM_DESTROY => {}
+        _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+
+    if msg == WM_MOUSEACTIVATE {
+        return LRESULT(MA_NOACTIVATE as isize);
+    }
+    if msg == WM_CLOSE || msg == WM_DESTROY {
+        return LRESULT(0);
+    }
+
+    if let Some(rc) = crate::win32_util::clone_wnd_rc::<AcrylicContextMenuInner>(hwnd) {
+        let Ok(mut menu) = rc.try_borrow_mut() else {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        };
         match msg {
             WM_PAINT => {
                 let _ = windows::Win32::Graphics::Gdi::ValidateRect(hwnd, None);
@@ -632,10 +703,14 @@ unsafe extern "system" fn menu_wnd_proc(
                 return LRESULT(0);
             }
             WM_VSYNC_TICK => {
-                if let Some(ref sub) = menu.vsync {
-                    sub.ack();
+                let matched = menu
+                    .vsync
+                    .as_ref()
+                    .map(|sub| sub.ack_msg(wparam))
+                    .unwrap_or(false);
+                if matched {
+                    menu.tick_anim();
                 }
-                menu.tick_anim();
                 return LRESULT(0);
             }
             WM_TIMER => {
@@ -643,9 +718,6 @@ unsafe extern "system" fn menu_wnd_proc(
                     menu.tick_outside_watch();
                 }
                 return LRESULT(0);
-            }
-            WM_MOUSEACTIVATE => {
-                return LRESULT(MA_NOACTIVATE as isize);
             }
             WM_ACTIVATE => {
                 let state = (wparam.0 & 0xFFFF) as u32;
@@ -711,10 +783,11 @@ unsafe extern "system" fn menu_wnd_proc(
                 return LRESULT(1);
             }
             WM_DWMCOMPOSITIONCHANGED => {
-                apply_dwm_menu_glass(hwnd, PanelPalette::for_light(menu.is_light));
+                let is_light = menu.is_light;
+                drop(menu);
+                apply_dwm_menu_glass(hwnd, PanelPalette::for_light(is_light));
                 return LRESULT(0);
             }
-            WM_CLOSE | WM_DESTROY => return LRESULT(0),
             _ => {}
         }
     }

@@ -60,7 +60,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, LWA_ALPHA, LoadCursorW, MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassW,
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE,
     SWP_SHOWWINDOW, SW_SHOW, SW_SHOWNOACTIVATE, SetCursor, SetForegroundWindow,
-    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_LEFTALIGN,
+    SetLayeredWindowAttributes, SetWindowPos, ShowWindow, TPM_LEFTALIGN,
     TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY,
     WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
@@ -68,7 +68,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-use crate::icon_loader::IconPixels;
 use crate::image_codec;
 use crate::liquid_glass::{LiquidGlassRenderer, SharedGpuContext};
 use crate::long_screenshot::LongCaptureSession;
@@ -233,6 +232,12 @@ impl ScreenshotManager {
         if self.overlay.is_some() || self.long_session.is_some() {
             return;
         }
+        // Refresh SharedGpuContext automatically if a GPU TDR / driver reset occurred!
+        if self.shared_gpu.is_device_lost() {
+            if let Ok(fresh) = SharedGpuContext::new() {
+                self.shared_gpu = fresh;
+            }
+        }
         if let Ok(ov) = ScreenshotOverlay::create(&self.shared_gpu, self.owner_hwnd) {
             self.overlay = Some(ov);
         }
@@ -240,10 +245,15 @@ impl ScreenshotManager {
 
     pub fn on_overlay_finished(&mut self) {
         if let Some(mut ov) = self.overlay.take() {
-            let pin_req = ov.pending_pin.take();
-            let long_req = ov.pending_long_capture.take();
+            let pin_req = ov.take_pending_pin();
+            let long_req = ov.take_pending_long_capture();
             drop(ov); // Free 100% of full-virtual-screen GPU swapchain + capture buffer immediately!
             if let Some((screen_rect, init_bgra)) = long_req {
+                if self.shared_gpu.is_device_lost() {
+                    if let Ok(fresh) = SharedGpuContext::new() {
+                        self.shared_gpu = fresh;
+                    }
+                }
                 if let Ok(session) = LongCaptureSession::start(
                     &self.shared_gpu,
                     self.owner_hwnd,
@@ -260,7 +270,7 @@ impl ScreenshotManager {
 
     pub fn on_long_capture_finished(&mut self) {
         if let Some(mut ls) = self.long_session.take() {
-            let pin_req = ls.pending_pin.take();
+            let pin_req = ls.take_pending_pin();
             drop(ls);
             if let Some(req) = pin_req {
                 self.pin_image_at(req.width, req.height, req.bgra, req.screen_x, req.screen_y);
@@ -321,6 +331,11 @@ struct SnapWindow {
 /// Full-virtual-screen interactive Screenshot, Color Picker & Annotation overlay.
 struct ScreenshotOverlay {
     hwnd: HWND,
+    inner: std::rc::Rc<std::cell::RefCell<ScreenshotOverlayInner>>,
+}
+
+struct ScreenshotOverlayInner {
+    hwnd: HWND,
     owner_hwnd: HWND,
     shared_gpu: SharedGpuContext,
     renderer: LiquidGlassRenderer,
@@ -361,7 +376,6 @@ impl ScreenshotOverlay {
         owner_hwnd: HWND,
     ) -> windows::core::Result<Box<Self>> {
         unsafe {
-            // 1. Capture entire multi-monitor virtual desktop BEFORE creating the overlay window!
             let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
             let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
             let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(320);
@@ -384,7 +398,7 @@ impl ScreenshotOverlay {
                 ..Default::default()
             });
 
-            let hwnd = CreateWindowExW(
+            let owned_hwnd = crate::win32_util::OwnedHwnd::new(CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
                 SCREENSHOT_CLASS,
                 w!("DeskPad 截图"),
@@ -397,9 +411,9 @@ impl ScreenshotOverlay {
                 None,
                 hinst,
                 None,
-            )?;
+            )?);
+            let hwnd = owned_hwnd.raw();
 
-            // Use dpi = 96.0 so coordinates are exact 1:1 physical pixels across mixed-DPI multi-monitor!
             let mut renderer = LiquidGlassRenderer::new_with_shared(
                 shared_gpu,
                 hwnd,
@@ -408,12 +422,8 @@ impl ScreenshotOverlay {
                 96.0,
                 false,
             )?;
-            let bg_px = IconPixels {
-                width: vw as u32,
-                height: vh as u32,
-                bgra: capture_bgra.clone(),
-            };
-            renderer.set_icon("ss:bg", &bg_px);
+            // Zero-copy upload directly from `capture_bgra` (avoids ~66 MB clone on dual-4K!)
+            let _ = renderer.set_icon_bgra("ss:bg", vw as u32, vh as u32, &capture_bgra);
 
             let mut cur = POINT::default();
             let _ = GetCursorPos(&mut cur);
@@ -424,7 +434,7 @@ impl ScreenshotOverlay {
             let init_sel =
                 find_best_snap_rect(&snap_windows, &monitor_rects, local_cur, vw, vh);
 
-            let mut ov = Box::new(Self {
+            let inner = std::rc::Rc::new(std::cell::RefCell::new(ScreenshotOverlayInner {
                 hwnd,
                 owner_hwnd,
                 shared_gpu: shared_gpu.clone(),
@@ -454,11 +464,13 @@ impl ScreenshotOverlay {
                 pending_pin: None,
                 pending_long_capture: None,
                 finished: false,
-            });
+            }));
 
-            let ptr = &mut *ov as *mut ScreenshotOverlay as isize;
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr);
-            ov.render_frame();
+            let hwnd = owned_hwnd.disarm();
+            crate::win32_util::bind_wnd_rc(hwnd, &inner);
+            if let Ok(mut ov) = inner.try_borrow_mut() {
+                ov.render_frame();
+            }
 
             let _ = SetWindowPos(hwnd, HWND_TOPMOST, vx, vy, vw, vh, SWP_SHOWWINDOW);
             let _ = ShowWindow(hwnd, SW_SHOW);
@@ -479,8 +491,71 @@ impl ScreenshotOverlay {
             if attached {
                 let _ = AttachThreadInput(cur_tid, fg_tid, false);
             }
-            Ok(ov)
+            Ok(Box::new(Self { hwnd, inner }))
         }
+    }
+
+    fn take_pending_pin(&mut self) -> Option<PendingPinRequest> {
+        self.inner
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut ov| ov.pending_pin.take())
+    }
+
+    fn take_pending_long_capture(&mut self) -> Option<(RECT, Vec<u8>)> {
+        self.inner
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut ov| ov.pending_long_capture.take())
+    }
+}
+
+impl Drop for ScreenshotOverlay {
+    fn drop(&mut self) {
+        unsafe {
+            crate::win32_util::unbind_wnd_rc::<ScreenshotOverlayInner>(self.hwnd);
+            if !self.hwnd.is_invalid() {
+                let _ = DestroyWindow(self.hwnd);
+                self.hwnd = HWND::default();
+            }
+        }
+    }
+}
+
+impl ScreenshotOverlayInner {
+    fn monitor_bounds_at(&self, pt: POINT) -> RECT {
+        for &mr in &self.monitor_rects {
+            if pt.x >= mr.left && pt.x < mr.right && pt.y >= mr.top && pt.y < mr.bottom {
+                return mr;
+            }
+        }
+        // Fallback to nearest monitor rectangle (or full virtual screen)
+        self.monitor_rects
+            .iter()
+            .copied()
+            .min_by_key(|mr| {
+                let dx = if pt.x < mr.left {
+                    mr.left - pt.x
+                } else if pt.x >= mr.right {
+                    pt.x - mr.right + 1
+                } else {
+                    0
+                };
+                let dy = if pt.y < mr.top {
+                    mr.top - pt.y
+                } else if pt.y >= mr.bottom {
+                    pt.y - mr.bottom + 1
+                } else {
+                    0
+                };
+                (dx as i64) * (dx as i64) + (dy as i64) * (dy as i64)
+            })
+            .unwrap_or(RECT {
+                left: 0,
+                top: 0,
+                right: self.vw,
+                bottom: self.vh,
+            })
     }
 
     fn current_color(&self) -> D2D1_COLOR_F {
@@ -512,6 +587,10 @@ impl ScreenshotOverlay {
         }
         self.finished = true;
         unsafe {
+            let _ = ShowWindow(
+                self.hwnd,
+                windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
+            );
             let _ = PostMessageW(self.owner_hwnd, WM_SCREENSHOT_FINISHED, WPARAM(0), LPARAM(0));
         }
     }
@@ -678,6 +757,9 @@ impl ScreenshotOverlay {
     }
 
     fn handle_toolbar_click(&mut self, btn: ToolbarBtn) {
+        if self.finished {
+            return;
+        }
         match btn {
             ToolbarBtn::Tool(t) => {
                 self.commit_active_text();
@@ -1191,12 +1273,19 @@ impl ScreenshotOverlay {
             }
         }
 
-        // 5. Dimensions badge (`W × H`) above selection top-left
+        // 5. Dimensions badge (`W × H`) clamped strictly to the active monitor (never into dead zones!)
         let dim_txt = format!("{} × {}", (sel.right - sel.left).max(0), (sel.bottom - sel.top).max(0));
         let badge_w = 96.0 * ui_s;
         let badge_h = 24.0 * ui_s;
-        let bx = sl.clamp(6.0, (vw - badge_w - 6.0).max(6.0));
-        let by = if st - badge_h - 8.0 >= 4.0 {
+        let badge_mon = self.monitor_bounds_at(POINT {
+            x: sel.left.clamp(0, self.vw - 1),
+            y: sel.top.clamp(0, self.vh - 1),
+        });
+        let ml = badge_mon.left as f32;
+        let mt = badge_mon.top as f32;
+        let mr = badge_mon.right as f32;
+        let bx = sl.clamp(ml + 6.0, (mr - badge_w - 6.0).max(ml + 6.0));
+        let by = if st - badge_h - 8.0 >= mt + 4.0 {
             st - badge_h - 8.0
         } else {
             st + 8.0
@@ -1223,7 +1312,12 @@ impl ScreenshotOverlay {
             self.draw_floating_toolbar(sel, ui_s);
         }
 
-        let _ = self.renderer.end_frame();
+        if self.renderer.end_frame() {
+            let _ = self
+                .renderer
+                .set_icon_bgra("ss:bg", self.vw as u32, self.vh as u32, &self.capture_bgra);
+            let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
+        }
     }
 
     fn draw_annotation_live(&self, ann: &Annotation) {
@@ -1326,13 +1420,19 @@ impl ScreenshotOverlay {
         let box_h = loupe_h + info_h;
         let offset = 20.0 * ui_s;
 
+        let mon = self.monitor_bounds_at(self.cursor_px);
+        let ml = mon.left as f32;
+        let mt = mon.top as f32;
+        let mr = mon.right as f32;
+        let mb = mon.bottom as f32;
+
         let mut mx = self.cursor_px.x as f32 + offset;
         let mut my = self.cursor_px.y as f32 + offset;
-        if mx + box_w + 8.0 > self.vw as f32 {
-            mx = (self.cursor_px.x as f32 - box_w - offset).max(6.0);
+        if mx + box_w + 8.0 > mr {
+            mx = (self.cursor_px.x as f32 - box_w - offset).max(ml + 6.0);
         }
-        if my + box_h + 8.0 > self.vh as f32 {
-            my = (self.cursor_px.y as f32 - box_h - offset).max(6.0);
+        if my + box_h + 8.0 > mb {
+            my = (self.cursor_px.y as f32 - box_h - offset).max(mt + 6.0);
         }
 
         let card = rect(mx, my, mx + box_w, my + box_h);
@@ -1437,14 +1537,23 @@ impl ScreenshotOverlay {
         let style_gap = if show_style { 6.0 * ui_s } else { 0.0 };
         let combined_h = bar_h + style_gap + style_h;
 
+        let tb_mon = self.monitor_bounds_at(POINT {
+            x: (sel.right - 1).clamp(0, self.vw - 1),
+            y: (sel.bottom - 1).clamp(0, self.vh - 1),
+        });
+        let ml = tb_mon.left as f32;
+        let mt = tb_mon.top as f32;
+        let mr = tb_mon.right as f32;
+        let mb = tb_mon.bottom as f32;
+
         let bx = (sel.right as f32 - total_w)
-            .clamp(8.0, (self.vw as f32 - total_w - 8.0).max(8.0));
-        let by = if sel.bottom as f32 + combined_h + 12.0 <= self.vh as f32 {
+            .clamp(ml + 8.0, (mr - total_w - 8.0).max(ml + 8.0));
+        let by = if sel.bottom as f32 + combined_h + 12.0 <= mb {
             sel.bottom as f32 + 10.0
-        } else if sel.top as f32 - combined_h - 12.0 >= 4.0 {
+        } else if sel.top as f32 - combined_h - 12.0 >= mt + 4.0 {
             sel.top as f32 - combined_h - 10.0
         } else {
-            (sel.bottom as f32 - combined_h - 10.0).max(8.0)
+            (sel.bottom as f32 - combined_h - 10.0).clamp(mt + 8.0, (mb - combined_h - 8.0).max(mt + 8.0))
         };
 
         let bar_r = rect(bx, by, bx + total_w, by + bar_h);
@@ -1501,7 +1610,7 @@ impl ScreenshotOverlay {
         if show_style {
             let sy = by + bar_h + style_gap;
             let sw_w = 248.0 * ui_s;
-            let sx = bx.clamp(8.0, (self.vw as f32 - sw_w - 8.0).max(8.0));
+            let sx = bx.clamp(ml + 8.0, (mr - sw_w - 8.0).max(ml + 8.0));
             let sr = rect(sx, sy, sx + sw_w, sy + style_h);
             self.renderer
                 .fill_rr(sr, 9.0 * ui_s, rgba(0.10, 0.12, 0.17, 0.92));
@@ -1551,29 +1660,51 @@ impl ScreenshotOverlay {
     }
 }
 
-impl Drop for ScreenshotOverlay {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.hwnd.is_invalid() {
-                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
-                let _ = DestroyWindow(self.hwnd);
-            }
-        }
-    }
-}
-
 unsafe extern "system" fn screenshot_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ScreenshotOverlay;
-    if !ptr.is_null() {
-        let ov = &mut *ptr;
+    const WM_CAPTURECHANGED_U32: u32 = 0x0215;
+    match msg {
+        WM_PAINT
+        | WM_MOUSEMOVE
+        | WM_LBUTTONDOWN
+        | WM_LBUTTONUP
+        | WM_LBUTTONDBLCLK
+        | WM_RBUTTONUP
+        | WM_KEYDOWN
+        | WM_CHAR
+        | WM_IME_STARTCOMPOSITION
+        | WM_IME_COMPOSITION
+        | WM_IME_ENDCOMPOSITION
+        | WM_SETCURSOR
+        | WM_CAPTURECHANGED_U32
+        | WM_CLOSE
+        | WM_DESTROY => {}
+        _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+    if msg == WM_CLOSE || msg == WM_DESTROY {
+        return LRESULT(0);
+    }
+
+    if let Some(rc) = crate::win32_util::clone_wnd_rc::<ScreenshotOverlayInner>(hwnd) {
+        let Ok(mut ov) = rc.try_borrow_mut() else {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        };
         match msg {
             WM_PAINT => {
                 let _ = ValidateRect(hwnd, None);
+                ov.render_frame();
+                return LRESULT(0);
+            }
+            WM_CAPTURECHANGED_U32 => {
+                ov.active_handle = None;
+                ov.in_progress = None;
+                if ov.phase == CapturePhase::DraggingNew {
+                    ov.phase = CapturePhase::HoverSnap;
+                }
                 ov.render_frame();
                 return LRESULT(0);
             }
@@ -1602,7 +1733,7 @@ unsafe extern "system" fn screenshot_wnd_proc(
                 return LRESULT(0);
             }
             WM_LBUTTONDBLCLK => {
-                if ov.phase == CapturePhase::Editing && ov.tool == ToolKind::Select {
+                if !ov.finished && ov.phase == CapturePhase::Editing && ov.tool == ToolKind::Select {
                     let pt = POINT {
                         x: (lparam.0 & 0xFFFF) as i16 as i32,
                         y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
@@ -1645,13 +1776,15 @@ unsafe extern "system" fn screenshot_wnd_proc(
                         if (lparam.0 as u32 & GCS_COMPSTR.0) != 0 {
                             let bytes = ImmGetCompositionStringW(himc, GCS_COMPSTR, None, 0);
                             if bytes >= 0 {
-                                let mut buf = vec![0u16; (bytes as usize) / 2];
-                                if bytes > 0 {
+                                let u16_len = (bytes as usize) / 2;
+                                let byte_cap = (u16_len * 2) as u32;
+                                let mut buf = vec![0u16; u16_len];
+                                if byte_cap > 0 {
                                     ImmGetCompositionStringW(
                                         himc,
                                         GCS_COMPSTR,
                                         Some(buf.as_mut_ptr() as *mut _),
-                                        bytes as u32,
+                                        byte_cap,
                                     );
                                 }
                                 if let Some((_, _, _, ref mut ime)) = ov.editing_text {
@@ -1663,19 +1796,23 @@ unsafe extern "system" fn screenshot_wnd_proc(
                         if (lparam.0 as u32 & GCS_RESULTSTR.0) != 0 {
                             let bytes = ImmGetCompositionStringW(himc, GCS_RESULTSTR, None, 0);
                             if bytes > 0 {
-                                let mut buf = vec![0u16; (bytes as usize) / 2];
-                                ImmGetCompositionStringW(
-                                    himc,
-                                    GCS_RESULTSTR,
-                                    Some(buf.as_mut_ptr() as *mut _),
-                                    bytes as u32,
-                                );
-                                let res = String::from_utf16_lossy(&buf);
-                                if let Some((_, _, ref mut txt, ref mut ime)) = ov.editing_text {
-                                    ime.clear();
-                                    txt.push_str(&res);
+                                let u16_len = (bytes as usize) / 2;
+                                let byte_cap = (u16_len * 2) as u32;
+                                if byte_cap > 0 {
+                                    let mut buf = vec![0u16; u16_len];
+                                    ImmGetCompositionStringW(
+                                        himc,
+                                        GCS_RESULTSTR,
+                                        Some(buf.as_mut_ptr() as *mut _),
+                                        byte_cap,
+                                    );
+                                    let res = String::from_utf16_lossy(&buf);
+                                    if let Some((_, _, ref mut txt, ref mut ime)) = ov.editing_text {
+                                        ime.clear();
+                                        txt.push_str(&res);
+                                    }
+                                    ov.render_frame();
                                 }
-                                ov.render_frame();
                             }
                         }
                         let _ = ImmReleaseContext(hwnd, himc);
@@ -1717,7 +1854,6 @@ unsafe extern "system" fn screenshot_wnd_proc(
                 }
                 return LRESULT(1);
             }
-            WM_CLOSE | WM_DESTROY => return LRESULT(0),
             _ => {}
         }
     }
@@ -1726,7 +1862,14 @@ unsafe extern "system" fn screenshot_wnd_proc(
 
 /// Floating topmost Screen Pin (`贴图`) window: drag, wheel zoom (20%..400%), `Alt+Wheel` opacity,
 /// double-click close, right-click copy/save/reset/close!
+/// Backed by `Rc<RefCell<PinnedWindowInner>>` so modal `TrackPopupMenu` can NEVER cause UAF or UB!
 struct PinnedWindow {
+    id: usize,
+    hwnd: HWND,
+    _inner: std::rc::Rc<std::cell::RefCell<PinnedWindowInner>>,
+}
+
+struct PinnedWindowInner {
     id: usize,
     hwnd: HWND,
     owner_hwnd: HWND,
@@ -1760,8 +1903,12 @@ impl PinnedWindow {
                 ..Default::default()
             });
 
-            // Smart initial fit so pinning a very tall long screenshot stays cleanly visible on screen
-            let mon = cursor_monitor_rect();
+            // Resolve monitor containing the TARGET pin coordinates (NOT live mouse cursor!)
+            let target_center = POINT {
+                x: screen_x.saturating_add((src_w as i32) / 2),
+                y: screen_y.saturating_add((src_h as i32) / 2),
+            };
+            let mon = monitor_rect_at_point(target_center);
             let max_w = ((mon.right - mon.left) * 85 / 100).max(320) as f32;
             let max_h = ((mon.bottom - mon.top) * 85 / 100).max(320) as f32;
             let init_zoom = if (src_w as f32) > max_w || (src_h as f32) > max_h {
@@ -1773,10 +1920,12 @@ impl PinnedWindow {
             };
             let init_w = ((src_w as f32 * init_zoom).round() as i32).max(24);
             let init_h = ((src_h as f32 * init_zoom).round() as i32).max(24);
-            let clamped_x = screen_x.clamp(mon.left + 8, (mon.right - init_w - 8).max(mon.left + 8));
-            let clamped_y = screen_y.clamp(mon.top + 8, (mon.bottom - init_h - 8).max(mon.top + 8));
+            // Only inset by 8px when downscaled to fit; keep 1:1 edge-aligned captures pixel-exact!
+            let pad = if init_zoom < 0.999 { 8 } else { 0 };
+            let clamped_x = screen_x.clamp(mon.left + pad, (mon.right - init_w - pad).max(mon.left + pad));
+            let clamped_y = screen_y.clamp(mon.top + pad, (mon.bottom - init_h - pad).max(mon.top + pad));
 
-            let hwnd = CreateWindowExW(
+            let owned_hwnd = crate::win32_util::OwnedHwnd::new(CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
                 PIN_CLASS,
                 w!("DeskPad 贴图"),
@@ -1789,7 +1938,8 @@ impl PinnedWindow {
                 None,
                 hinst,
                 None,
-            )?;
+            )?);
+            let hwnd = owned_hwnd.raw();
 
             let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
             let corner = DWMWCP_ROUND;
@@ -1807,7 +1957,7 @@ impl PinnedWindow {
                 std::mem::size_of::<u32>() as u32,
             );
 
-            let mut pin = Box::new(Self {
+            let inner = std::rc::Rc::new(std::cell::RefCell::new(PinnedWindowInner {
                 id,
                 hwnd,
                 owner_hwnd,
@@ -1818,17 +1968,35 @@ impl PinnedWindow {
                 opacity: 255,
                 dragging: false,
                 drag_offset: POINT::default(),
-            });
+            }));
 
-            let ptr = &mut *pin as *mut PinnedWindow as isize;
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr);
+            let hwnd = owned_hwnd.disarm();
+            crate::win32_util::bind_wnd_rc(hwnd, &inner);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             let _ = InvalidateRect(hwnd, None, false);
-            Ok(pin)
+            Ok(Box::new(Self {
+                id,
+                hwnd,
+                _inner: inner,
+            }))
         }
     }
+}
 
-    fn apply_zoom(&mut self, next_zoom: f32) {
+impl Drop for PinnedWindow {
+    fn drop(&mut self) {
+        unsafe {
+            crate::win32_util::unbind_wnd_rc::<PinnedWindowInner>(self.hwnd);
+            if !self.hwnd.is_invalid() {
+                let _ = DestroyWindow(self.hwnd);
+                self.hwnd = HWND::default();
+            }
+        }
+    }
+}
+
+impl PinnedWindowInner {
+    fn compute_zoom_rect(&mut self, next_zoom: f32) -> Option<(i32, i32, i32, i32)> {
         self.zoom = next_zoom.clamp(0.10, 4.0);
         unsafe {
             let mut rc = RECT::default();
@@ -1837,18 +2005,10 @@ impl PinnedWindow {
                 let cy = (rc.top + rc.bottom) / 2;
                 let nw = ((self.src_w as f32 * self.zoom).round() as i32).max(28);
                 let nh = ((self.src_h as f32 * self.zoom).round() as i32).max(28);
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    HWND_TOPMOST,
-                    cx - nw / 2,
-                    cy - nh / 2,
-                    nw,
-                    nh,
-                    SWP_NOACTIVATE,
-                );
-                let _ = InvalidateRect(self.hwnd, None, false);
+                return Some((cx - nw / 2, cy - nh / 2, nw, nh));
             }
         }
+        None
     }
 
     fn paint(&self) {
@@ -1892,10 +2052,10 @@ impl PinnedWindow {
         }
     }
 
-    fn show_context_menu(&mut self) {
+    fn show_context_menu_cmd(hwnd: HWND) -> i32 {
         unsafe {
             let Ok(hmenu) = CreatePopupMenu() else {
-                return;
+                return 0;
             };
             let _ = AppendMenuW(hmenu, MF_STRING, 1, w!("复制图片"));
             let _ = AppendMenuW(hmenu, MF_STRING, 2, w!("保存为 PNG..."));
@@ -1905,61 +2065,18 @@ impl PinnedWindow {
             let _ = AppendMenuW(hmenu, MF_STRING, 5, w!("关闭全部贴图"));
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(self.hwnd);
+            let _ = SetForegroundWindow(hwnd);
             let cmd = TrackPopupMenu(
                 hmenu,
                 TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
                 pt.x,
                 pt.y,
                 0,
-                self.hwnd,
+                hwnd,
                 None,
             );
             let _ = DestroyMenu(hmenu);
-            match cmd.0 {
-                1 => {
-                    let _ = image_codec::write_bgra_image_to_clipboard(
-                        self.src_w,
-                        self.src_h,
-                        &self.bgra,
-                    );
-                }
-                2 => {
-                    let ts = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    image_codec::save_bgra_png_dialog_async(
-                        self.src_w,
-                        self.src_h,
-                        self.bgra.clone(),
-                        format!("DeskPad_贴图_{}.png", ts),
-                    );
-                }
-                3 => {
-                    self.opacity = 255;
-                    let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), 255, LWA_ALPHA);
-                    self.apply_zoom(1.0);
-                }
-                4 => {
-                    let _ = PostMessageW(self.owner_hwnd, WM_PIN_CLOSED, WPARAM(self.id), LPARAM(0));
-                }
-                5 => {
-                    let _ = PostMessageW(self.owner_hwnd, WM_PIN_CLOSE_ALL, WPARAM(0), LPARAM(0));
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
-impl Drop for PinnedWindow {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.hwnd.is_invalid() {
-                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
-                let _ = DestroyWindow(self.hwnd);
-            }
+            cmd.0
         }
     }
 }
@@ -1970,80 +2087,197 @@ unsafe extern "system" fn pin_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PinnedWindow;
-    if !ptr.is_null() {
-        let pin = &mut *ptr;
+    const WM_CAPTURECHANGED_U32: u32 = 0x0215;
+    match msg {
+        WM_PAINT
+        | WM_LBUTTONDOWN
+        | WM_MOUSEMOVE
+        | WM_LBUTTONUP
+        | WM_CAPTURECHANGED_U32
+        | WM_LBUTTONDBLCLK
+        | WM_RBUTTONUP
+        | WM_MOUSEWHEEL
+        | WM_KEYDOWN
+        | WM_CLOSE
+        | WM_DESTROY => {}
+        _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+    if msg == WM_CLOSE || msg == WM_DESTROY {
+        return LRESULT(0);
+    }
+
+    if let Some(rc) = crate::win32_util::clone_wnd_rc::<PinnedWindowInner>(hwnd) {
         match msg {
             WM_PAINT => {
-                pin.paint();
+                if let Ok(pin) = rc.try_borrow() {
+                    pin.paint();
+                }
+                return LRESULT(0);
+            }
+            WM_CAPTURECHANGED_U32 => {
+                if let Ok(mut pin) = rc.try_borrow_mut() {
+                    pin.dragging = false;
+                }
                 return LRESULT(0);
             }
             WM_LBUTTONDOWN => {
                 let mut cur = POINT::default();
-                let mut rc = RECT::default();
-                if GetCursorPos(&mut cur).is_ok() && GetWindowRect(hwnd, &mut rc).is_ok() {
-                    pin.dragging = true;
-                    pin.drag_offset = POINT {
-                        x: cur.x - rc.left,
-                        y: cur.y - rc.top,
-                    };
+                let mut wrc = RECT::default();
+                if GetCursorPos(&mut cur).is_ok() && GetWindowRect(hwnd, &mut wrc).is_ok() {
+                    if let Ok(mut pin) = rc.try_borrow_mut() {
+                        pin.dragging = true;
+                        pin.drag_offset = POINT {
+                            x: cur.x - wrc.left,
+                            y: cur.y - wrc.top,
+                        };
+                    }
                     SetCapture(hwnd);
                 }
                 return LRESULT(0);
             }
             WM_MOUSEMOVE => {
-                if pin.dragging {
+                let target_pos = rc.try_borrow().ok().and_then(|pin| {
+                    if !pin.dragging {
+                        return None;
+                    }
                     let mut cur = POINT::default();
-                    let mut rc = RECT::default();
-                    if GetCursorPos(&mut cur).is_ok() && GetWindowRect(hwnd, &mut rc).is_ok() {
-                        let _ = SetWindowPos(
-                            hwnd,
-                            HWND_TOPMOST,
+                    let mut wrc = RECT::default();
+                    if GetCursorPos(&mut cur).is_ok() && GetWindowRect(hwnd, &mut wrc).is_ok() {
+                        Some((
                             cur.x - pin.drag_offset.x,
                             cur.y - pin.drag_offset.y,
-                            rc.right - rc.left,
-                            rc.bottom - rc.top,
-                            SWP_NOACTIVATE,
-                        );
+                            wrc.right - wrc.left,
+                            wrc.bottom - wrc.top,
+                        ))
+                    } else {
+                        None
                     }
+                });
+                // Borrow is released BEFORE synchronous SetWindowPos!
+                if let Some((nx, ny, nw, nh)) = target_pos {
+                    let _ = SetWindowPos(hwnd, HWND_TOPMOST, nx, ny, nw, nh, SWP_NOACTIVATE);
                 }
                 return LRESULT(0);
             }
             WM_LBUTTONUP => {
-                if pin.dragging {
-                    pin.dragging = false;
+                let was_dragging = rc
+                    .try_borrow_mut()
+                    .map(|mut pin| std::mem::replace(&mut pin.dragging, false))
+                    .unwrap_or(false);
+                // Borrow is released BEFORE synchronous ReleaseCapture -> WM_CAPTURECHANGED!
+                if was_dragging {
                     let _ = ReleaseCapture();
                 }
                 return LRESULT(0);
             }
             WM_LBUTTONDBLCLK => {
-                let _ = PostMessageW(pin.owner_hwnd, WM_PIN_CLOSED, WPARAM(pin.id), LPARAM(0));
+                if let Ok(pin) = rc.try_borrow() {
+                    let _ = PostMessageW(pin.owner_hwnd, WM_PIN_CLOSED, WPARAM(pin.id), LPARAM(0));
+                }
                 return LRESULT(0);
             }
             WM_RBUTTONUP => {
-                pin.show_context_menu();
+                // CRITICAL: Zero RefCell borrow held across modal `TrackPopupMenu` nested loop,
+                // while `rc` on our stack guarantees zero UAF even if the pin closes mid-menu!
+                let cmd = PinnedWindowInner::show_context_menu_cmd(hwnd);
+                // Verify the window wasn't closed/unbound while the modal menu was open
+                if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0 {
+                    return LRESULT(0);
+                }
+                let zoom_rect = if let Ok(mut pin) = rc.try_borrow_mut() {
+                    match cmd {
+                        1 => {
+                            let _ = image_codec::write_bgra_image_to_clipboard(
+                                pin.src_w,
+                                pin.src_h,
+                                &pin.bgra,
+                            );
+                            None
+                        }
+                        2 => {
+                            let ts = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            image_codec::save_bgra_png_dialog_async(
+                                pin.src_w,
+                                pin.src_h,
+                                pin.bgra.clone(),
+                                format!("DeskPad_贴图_{}.png", ts),
+                            );
+                            None
+                        }
+                        3 => {
+                            pin.opacity = 255;
+                            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+                            pin.compute_zoom_rect(1.0)
+                        }
+                        4 => {
+                            let _ = PostMessageW(
+                                pin.owner_hwnd,
+                                WM_PIN_CLOSED,
+                                WPARAM(pin.id),
+                                LPARAM(0),
+                            );
+                            None
+                        }
+                        5 => {
+                            let _ = PostMessageW(
+                                pin.owner_hwnd,
+                                WM_PIN_CLOSE_ALL,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                            None
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some((nx, ny, nw, nh)) = zoom_rect {
+                    let _ = SetWindowPos(hwnd, HWND_TOPMOST, nx, ny, nw, nh, SWP_NOACTIVATE);
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
                 return LRESULT(0);
             }
             WM_MOUSEWHEEL => {
                 let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
                 let alt = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
-                if alt {
-                    let step = if delta > 0 { 18i32 } else { -18i32 };
-                    pin.opacity = (pin.opacity as i32 + step).clamp(64, 255) as u8;
-                    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), pin.opacity, LWA_ALPHA);
+                let zoom_rect = if let Ok(mut pin) = rc.try_borrow_mut() {
+                    if alt {
+                        let step = if delta > 0 { 18i32 } else { -18i32 };
+                        pin.opacity = (pin.opacity as i32 + step).clamp(64, 255) as u8;
+                        let _ = SetLayeredWindowAttributes(
+                            hwnd,
+                            COLORREF(0),
+                            pin.opacity,
+                            LWA_ALPHA,
+                        );
+                        None
+                    } else {
+                        let factor = if delta > 0 { 1.12 } else { 1.0 / 1.12 };
+                        let next_z = pin.zoom * factor;
+                        pin.compute_zoom_rect(next_z)
+                    }
                 } else {
-                    let factor = if delta > 0 { 1.12 } else { 1.0 / 1.12 };
-                    pin.apply_zoom(pin.zoom * factor);
+                    None
+                };
+                if let Some((nx, ny, nw, nh)) = zoom_rect {
+                    let _ = SetWindowPos(hwnd, HWND_TOPMOST, nx, ny, nw, nh, SWP_NOACTIVATE);
+                    let _ = InvalidateRect(hwnd, None, false);
                 }
                 return LRESULT(0);
             }
             WM_KEYDOWN => {
                 if VIRTUAL_KEY(wparam.0 as u16) == VK_ESCAPE {
-                    let _ = PostMessageW(pin.owner_hwnd, WM_PIN_CLOSED, WPARAM(pin.id), LPARAM(0));
+                    if let Ok(pin) = rc.try_borrow() {
+                        let _ =
+                            PostMessageW(pin.owner_hwnd, WM_PIN_CLOSED, WPARAM(pin.id), LPARAM(0));
+                    }
                 }
                 return LRESULT(0);
             }
-            WM_CLOSE | WM_DESTROY => return LRESULT(0),
             _ => {}
         }
     }
@@ -2555,7 +2789,10 @@ fn bake_crop_with_annotations(
                 }
                 let _ = dc_rt.EndDraw(None, None);
             }
+            drop(dc_rt);
         }
+        // Per Win32 `CreateDIBSection` spec: flush pending GDI/D2D commands before CPU reads `bits`!
+        let _ = windows::Win32::Graphics::Gdi::GdiFlush();
 
         if !bits.is_null() {
             std::ptr::copy_nonoverlapping(bits as *const u8, pixels.as_mut_ptr(), pixels.len());
@@ -2694,7 +2931,8 @@ unsafe fn draw_annotation_on_dc(
                     &fmt,
                     &rect(*x - ox, *y - oy, cw, ch),
                     &br,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP
+                        | windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
                     DWRITE_MEASURING_MODE_NATURAL,
                 );
             }
@@ -2703,10 +2941,8 @@ unsafe fn draw_annotation_on_dc(
     }
 }
 
-fn cursor_monitor_rect() -> RECT {
+fn monitor_rect_at_point(pt: POINT) -> RECT {
     unsafe {
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
         let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -2723,6 +2959,12 @@ fn cursor_monitor_rect() -> RECT {
             }
         }
     }
+}
+
+fn cursor_monitor_rect() -> RECT {
+    let mut pt = POINT::default();
+    let _ = unsafe { GetCursorPos(&mut pt) };
+    monitor_rect_at_point(pt)
 }
 
 #[cfg(test)]

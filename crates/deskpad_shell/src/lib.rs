@@ -40,6 +40,17 @@ const DLL_PROCESS_ATTACH: u32 = 1;
 
 static MODULE_HANDLE: AtomicIsize = AtomicIsize::new(0);
 static LIVE_OBJECTS: AtomicUsize = AtomicUsize::new(0);
+static SERVER_LOCKS: AtomicUsize = AtomicUsize::new(0);
+
+fn dec_saturating(counter: &AtomicUsize) {
+    let mut cur = counter.load(Ordering::SeqCst);
+    while cur > 0 {
+        match counter.compare_exchange_weak(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return,
+            Err(next) => cur = next,
+        }
+    }
+}
 
 #[no_mangle]
 pub unsafe extern "system" fn DllMain(
@@ -55,7 +66,7 @@ pub unsafe extern "system" fn DllMain(
 
 #[no_mangle]
 pub unsafe extern "system" fn DllCanUnloadNow() -> HRESULT {
-    if LIVE_OBJECTS.load(Ordering::SeqCst) == 0 {
+    if LIVE_OBJECTS.load(Ordering::SeqCst) == 0 && SERVER_LOCKS.load(Ordering::SeqCst) == 0 {
         S_OK
     } else {
         S_FALSE
@@ -82,7 +93,11 @@ pub unsafe extern "system" fn DllGetClassObject(
 
     LIVE_OBJECTS.fetch_add(1, Ordering::SeqCst);
     let factory: IClassFactory = DeskPadClassFactory.into();
-    factory.query(riid, ppv)
+    let hr = factory.query(riid, ppv);
+    if hr.is_err() {
+        return E_NOINTERFACE;
+    }
+    hr
 }
 
 #[implement(IClassFactory)]
@@ -90,7 +105,7 @@ struct DeskPadClassFactory;
 
 impl Drop for DeskPadClassFactory {
     fn drop(&mut self) {
-        LIVE_OBJECTS.fetch_sub(1, Ordering::SeqCst);
+        dec_saturating(&LIVE_OBJECTS);
     }
 }
 
@@ -126,9 +141,9 @@ impl IClassFactory_Impl for DeskPadClassFactory_Impl {
 
     fn LockServer(&self, flock: BOOL) -> windows::core::Result<()> {
         if flock.as_bool() {
-            LIVE_OBJECTS.fetch_add(1, Ordering::SeqCst);
+            SERVER_LOCKS.fetch_add(1, Ordering::SeqCst);
         } else {
-            LIVE_OBJECTS.fetch_sub(1, Ordering::SeqCst);
+            dec_saturating(&SERVER_LOCKS);
         }
         Ok(())
     }
@@ -139,7 +154,7 @@ struct DeskPadExplorerCommand;
 
 impl Drop for DeskPadExplorerCommand {
     fn drop(&mut self) {
-        LIVE_OBJECTS.fetch_sub(1, Ordering::SeqCst);
+        dec_saturating(&LIVE_OBJECTS);
     }
 }
 
@@ -154,7 +169,9 @@ impl IExplorerCommand_Impl for DeskPadExplorerCommand_Impl {
     }
 
     fn GetIcon(&self, _psiitemarray: Option<&IShellItemArray>) -> windows::core::Result<PWSTR> {
-        let exe = deskpad_exe_path();
+        let Some(exe) = deskpad_exe_path() else {
+            return Err(Error::from(E_NOTIMPL));
+        };
         let icon_ref = format!("{},0", exe.display());
         alloc_co_wstr(&icon_ref)
     }
@@ -246,6 +263,23 @@ fn is_vault_collected() -> bool {
     false
 }
 
+fn lnk_points_to_directory(lnk_path: &std::path::Path) -> bool {
+    // Fast binary check of Shell Link Header (`FileAttributes` at offset 0x18) so we don't spin
+    // up heavy COM inside Explorer's context-menu thread: bit 0x10 = FILE_ATTRIBUTE_DIRECTORY!
+    let Ok(bytes) = std::fs::read(lnk_path) else {
+        return false;
+    };
+    if bytes.len() < 76 {
+        return false;
+    }
+    let header_size = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    if header_size != 0x4C {
+        return false;
+    }
+    let file_attrs = u32::from_le_bytes([bytes[0x18], bytes[0x19], bytes[0x1A], bytes[0x1B]]);
+    (file_attrs & 0x10) != 0
+}
+
 fn has_uncollected_desktop_apps() -> bool {
     for folder_id in [&FOLDERID_Desktop, &FOLDERID_PublicDesktop] {
         let Some(dir) = known_folder_string(folder_id) else {
@@ -264,8 +298,14 @@ fn has_uncollected_desktop_apps() -> bool {
                 .and_then(|e| e.to_str())
                 .map(|s| s.to_ascii_lowercase())
                 .unwrap_or_default();
-            if matches!(ext.as_str(), "lnk" | "url" | "appref-ms" | "exe") {
-                return true;
+            match ext.as_str() {
+                "lnk" => {
+                    if !lnk_points_to_directory(&p) {
+                        return true;
+                    }
+                }
+                "url" | "appref-ms" | "exe" => return true,
+                _ => {}
             }
         }
     }
@@ -285,18 +325,24 @@ fn alloc_co_wstr(text: &str) -> windows::core::Result<PWSTR> {
     }
 }
 
-fn deskpad_exe_path() -> PathBuf {
+fn deskpad_exe_path() -> Option<PathBuf> {
     let raw_hmod = MODULE_HANDLE.load(Ordering::SeqCst);
+    if raw_hmod == 0 {
+        return None;
+    }
     let hmod = HMODULE(raw_hmod as *mut _);
     let mut buf = vec![0u16; MAX_PATH as usize * 2];
     let len = unsafe { GetModuleFileNameW(hmod, &mut buf) } as usize;
     if len > 0 {
         let dll_path = PathBuf::from(String::from_utf16_lossy(&buf[..len]));
         if let Some(dir) = dll_path.parent() {
-            return dir.join("deskpad.exe");
+            let candidate = dir.join("deskpad.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
     }
-    PathBuf::from("deskpad.exe")
+    None
 }
 
 fn notify_daemon(msg: u32) -> bool {
@@ -323,7 +369,9 @@ const PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_ENABLE_PROCESS_TREE: u32 = 0x0000_0
 /// (re-parented under unpackaged `explorer.exe`), so DeskPad NEVER gets a blue UWP tile plate
 /// or spawns a duplicate Taskbar icon separate from the user's pinned shortcut.
 fn launch_deskpad(arg: &str) {
-    let exe = deskpad_exe_path();
+    let Some(exe) = deskpad_exe_path() else {
+        return;
+    };
     if launch_deskpad_unpackaged(&exe, arg) {
         return;
     }
@@ -376,7 +424,8 @@ fn launch_deskpad_unpackaged(exe: &std::path::Path, arg: &str) -> bool {
             return false;
         }
 
-        let mut list_buf = vec![0u8; list_size];
+        let word_count = (list_size + std::mem::size_of::<usize>() - 1) / std::mem::size_of::<usize>();
+        let mut list_buf = vec![0usize; word_count.max(1)];
         let attr_list = LPPROC_THREAD_ATTRIBUTE_LIST(list_buf.as_mut_ptr() as *mut c_void);
         if InitializeProcThreadAttributeList(attr_list, attr_count, 0, &mut list_size).is_err() {
             if !explorer_handle.is_invalid() {
@@ -545,10 +594,21 @@ mod tests {
                 "Unexpected menu title: {title}"
             );
 
-            let icon_pwstr = cmd.GetIcon(None).expect("GetIcon failed");
-            let icon = icon_pwstr.to_string().expect("UTF-16 icon");
-            CoTaskMemFree(Some(icon_pwstr.0 as *const _));
-            assert!(icon.ends_with("deskpad.exe,0"), "Unexpected icon ref: {icon}");
+            // In standalone test exe `DllMain` does not run and `deskpad.exe` is not beside the DLL,
+            // so `GetIcon` must fail safely with `E_NOTIMPL` (never falling back to relative `"deskpad.exe"`).
+            match cmd.GetIcon(None) {
+                Ok(icon_pwstr) => {
+                    let icon = icon_pwstr.to_string().expect("UTF-16 icon");
+                    CoTaskMemFree(Some(icon_pwstr.0 as *const _));
+                    assert!(
+                        icon.ends_with("deskpad.exe,0") && std::path::Path::new(icon.trim_end_matches(",0")).is_absolute(),
+                        "Unexpected icon ref: {icon}"
+                    );
+                }
+                Err(e) => {
+                    assert_eq!(e.code(), E_NOTIMPL, "Unexpected GetIcon error: {e:?}");
+                }
+            }
 
             let guid = cmd.GetCanonicalName().expect("GetCanonicalName failed");
             assert_eq!(guid, CLSID_DESKPAD_COMMAND);

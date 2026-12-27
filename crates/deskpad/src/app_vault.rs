@@ -17,7 +17,9 @@ use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
 use crate::desktop_icons;
 use crate::layout_store::{self, DesktopLayout};
+use crate::persistence::{self, LoadOutcome};
 use crate::shortcuts;
+use crate::win32_util;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VaultState {
@@ -96,30 +98,27 @@ pub fn ensure_vault_dirs() {
 impl VaultState {
     pub fn load() -> Self {
         ensure_vault_dirs();
-        fs::read_to_string(state_path())
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+        match persistence::load_json_with_backup::<VaultState>(&state_path()) {
+            LoadOutcome::Loaded(s) => s,
+            LoadOutcome::NotFound | LoadOutcome::Corrupt { .. } | LoadOutcome::IoError => {
+                Self::default()
+            }
+        }
     }
 
     pub fn save(&self) {
         ensure_vault_dirs();
-        let path = state_path();
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let tmp = path.with_extension("json.tmp");
-            if fs::write(&tmp, &json).is_ok() {
-                let _ = fs::rename(&tmp, &path);
-            } else {
-                let _ = fs::write(&path, &json);
-            }
-        }
+        let _ = persistence::atomic_write_json(&state_path(), self, true);
     }
 }
 
 /// Strictly identifies ONLY application shortcuts/launchers (`.lnk` excluding folder shortcuts,
-/// `.url`, `.appref-ms`, `.exe`). Real user documents & folders ALWAYS return `false` and
-/// remain 100% untouched on the native Windows Desktop!
+/// `.url`, `.appref-ms`, `.exe`). Real user documents, folders, and reparse points ALWAYS return
+/// `false` and remain 100% untouched on the native Windows Desktop!
 pub fn is_collectable_app_shortcut(path: &Path) -> bool {
+    if win32_util::is_reparse_point(path) {
+        return false;
+    }
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
@@ -140,6 +139,48 @@ pub fn is_collectable_app_shortcut(path: &Path) -> bool {
         "url" | "appref-ms" | "exe" => true,
         _ => false,
     }
+}
+
+/// Strict allowlist for files permitted to be restored into Admin-protected `Public\Desktop`:
+/// ONLY non-reparse-point shortcut files (`.lnk`, `.url`, `.appref-ms`), NEVER arbitrary executables
+/// or scripts dropped into user-writable `%LOCALAPPDATA%\DeskPad\Vault\public`.
+fn is_safe_public_restore_entry(path: &Path) -> bool {
+    if win32_util::is_reparse_point(path) {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.is_dir() {
+        return false;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(ext.as_str(), "lnk" | "url" | "appref-ms")
+}
+
+fn is_managed_vault_or_desktop_dir(dir: &Path) -> bool {
+    if win32_util::is_reparse_point(dir) {
+        return false;
+    }
+    let target = norm_dir_key(dir);
+    let mut allowed = vec![norm_dir_key(&vault_user_dir()), norm_dir_key(&vault_public_dir())];
+    if let Some(u) = desktop_icons::get_user_desktop_path() {
+        allowed.push(norm_dir_key(&u));
+    }
+    if let Some(p) = shortcuts::get_public_desktop_path() {
+        allowed.push(norm_dir_key(&p));
+    }
+    allowed.iter().any(|a| a == &target)
+}
+
+fn is_public_desktop_dir(dir: &Path) -> bool {
+    shortcuts::get_public_desktop_path()
+        .map(|p| norm_dir_key(&p) == norm_dir_key(dir))
+        .unwrap_or(false)
 }
 
 /// Switches to Clean/Organized Desktop:
@@ -341,16 +382,34 @@ pub fn prepare_uninstall_restore() {
 }
 
 pub fn run_move_shortcuts_command(src: &Path, dst: &Path) {
+    if !is_managed_vault_or_desktop_dir(src) || !is_managed_vault_or_desktop_dir(dst) {
+        return;
+    }
     let _ = fs::create_dir_all(dst);
     let _ = move_matching_entries(src, dst, true, false);
 }
 
 pub fn run_move_dir_command(src: &Path, dst: &Path) {
+    if !is_managed_vault_or_desktop_dir(src) || !is_managed_vault_or_desktop_dir(dst) {
+        return;
+    }
     let _ = fs::create_dir_all(dst);
     let _ = move_matching_entries(src, dst, false, false);
 }
 
 pub fn run_move_file_command(src_file: &Path, dst_dir: &Path) {
+    let Some(src_parent) = src_file.parent() else {
+        return;
+    };
+    if !is_managed_vault_or_desktop_dir(src_parent)
+        || !is_managed_vault_or_desktop_dir(dst_dir)
+        || win32_util::is_reparse_point(src_file)
+    {
+        return;
+    }
+    if is_public_desktop_dir(dst_dir) && !is_safe_public_restore_entry(src_file) {
+        return;
+    }
     let _ = fs::create_dir_all(dst_dir);
     let _ = move_single_file(src_file, dst_dir);
 }
@@ -379,16 +438,30 @@ fn move_matching_entries(
     stop_on_access_denied: bool,
 ) -> Vec<String> {
     let mut moved = Vec::new();
+    if win32_util::is_reparse_point(src_dir) || win32_util::is_reparse_point(dst_dir) {
+        return moved;
+    }
     if fs::create_dir_all(dst_dir).is_err() {
         return moved;
     }
+    if win32_util::is_reparse_point(dst_dir) {
+        return moved;
+    }
+    let dst_is_public = is_public_desktop_dir(dst_dir);
     let Ok(rd) = fs::read_dir(src_dir) else {
         return moved;
     };
     for entry in rd.flatten() {
         let path = entry.path();
+        if win32_util::is_reparse_point(&path) {
+            continue;
+        }
         if only_app_shortcuts {
             if !is_collectable_app_shortcut(&path) {
+                continue;
+            }
+        } else if dst_is_public {
+            if !is_safe_public_restore_entry(&path) {
                 continue;
             }
         } else {
@@ -478,8 +551,14 @@ fn run_elevated_self_args(params: &str) -> bool {
 }
 
 fn move_single_file(src: &Path, dst_dir: &Path) -> Result<String, u32> {
+    if win32_util::is_reparse_point(src) || win32_util::is_reparse_point(dst_dir) {
+        return Err(ERROR_ACCESS_DENIED.0);
+    }
     let fname = src.file_name().ok_or(1u32)?;
     let dst = unique_dest_path(dst_dir, fname);
+    if win32_util::is_reparse_point(&dst) {
+        return Err(ERROR_ACCESS_DENIED.0);
+    }
     let final_name = dst
         .file_name()
         .and_then(|n| n.to_str())

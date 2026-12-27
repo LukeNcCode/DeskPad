@@ -23,10 +23,7 @@ use windows::Win32::Media::Audio::{
     DEVICE_STATE_ACTIVE, IMMDeviceEnumerator, MMDeviceEnumerator, eCommunications, eConsole,
     eMultimedia, eRender,
 };
-use windows::Win32::System::Com::{
-    CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-    CoTaskMemFree, CoUninitialize, STGM_READ,
-};
+use windows::Win32::System::Com::{CLSCTX_ALL, CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, STGM_READ};
 use windows::Win32::System::Power::{
     ACCESS_SCHEME, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, GetSystemPowerStatus,
     POWER_DATA_ACCESSOR, PowerEnumerate, PowerGetActiveScheme, PowerReadFriendlyName,
@@ -438,72 +435,67 @@ pub fn shutdown_pc() {
 
 static FORCE_MINIMIZED_FOR_DESKTOP: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 
-/// Reliable "Show Desktop" toggle that WORKS EVEN OVER FULLSCREEN / BORDERLESS / NO-MINBOX APPS
-/// (such as Quark video player, Chrome F11, Bilibili fullscreen, PotPlayer):
-/// - 1st click: calls Explorer `ToggleDesktop()` AND force-minimizes any stubborn fullscreen windows
-///   that ignored `ToggleDesktop()`, remembering their HWNDs.
-/// - 2nd click (when Desktop is showing): restores both the remembered stubborn windows and Explorer's state!
+/// Reliable non-blocking "Show Desktop" toggle that runs Explorer's out-of-proc COM
+/// `ToggleDesktop()` + stubborn fullscreen sweep on a worker STA thread so the UI thread and
+/// `WH_KEYBOARD_LL` never stall!
 pub fn toggle_show_desktop(exclude_hwnds: &[HWND]) {
-    let own_pid = std::process::id();
+    let exclude_raw: Vec<isize> = exclude_hwnds.iter().map(|h| h.0 as isize).collect();
+    std::thread::spawn(move || {
+        let _com = crate::win32_util::ComGuard::init_sta();
+        let own_pid = std::process::id();
+        let exclude: Vec<HWND> = exclude_raw.into_iter().map(|r| HWND(r as *mut _)).collect();
 
-    // Check if we have stubborn fullscreen windows we previously force-minimized AND desktop is currently clear
-    let currently_visible = list_visible_app_windows(own_pid, exclude_hwnds);
-    if currently_visible.is_empty() {
-        let saved = {
-            let mut g = FORCE_MINIMIZED_FOR_DESKTOP
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut *g)
-        };
-        if !saved.is_empty() {
-            // Restore Explorer desktop first, then restore our remembered fullscreen windows
-            call_shell_toggle_desktop();
-            unsafe {
-                for raw in saved.into_iter().rev() {
-                    let h = HWND(raw as *mut _);
-                    if IsWindow(h).as_bool() && IsIconic(h).as_bool() {
-                        let _ = ShowWindowAsync(h, SW_RESTORE);
+        let currently_visible = list_visible_app_windows(own_pid, &exclude);
+        if currently_visible.is_empty() {
+            let saved = {
+                let mut g = FORCE_MINIMIZED_FOR_DESKTOP
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut *g)
+            };
+            if !saved.is_empty() {
+                call_shell_toggle_desktop();
+                unsafe {
+                    for raw in saved.into_iter().rev() {
+                        let h = HWND(raw as *mut _);
+                        if IsWindow(h).as_bool() && IsIconic(h).as_bool() {
+                            let _ = ShowWindowAsync(h, SW_RESTORE);
+                        }
                     }
                 }
+                return;
             }
+            call_shell_toggle_desktop();
             return;
         }
-        // Standard restore via Explorer
+
         call_shell_toggle_desktop();
-        return;
-    }
+        std::thread::sleep(std::time::Duration::from_millis(35));
 
-    // Showing Desktop:
-    // 1. Invoke Explorer's native ToggleDesktop first so Windows keeps standard toggle state
-    call_shell_toggle_desktop();
-    std::thread::sleep(std::time::Duration::from_millis(35));
+        let stubborn = list_visible_app_windows(own_pid, &exclude);
+        if !stubborn.is_empty() {
+            let mut saved_raws = Vec::with_capacity(stubborn.len());
+            unsafe {
+                for h in stubborn {
+                    let _ = ShowWindowAsync(h, SW_MINIMIZE);
+                    saved_raws.push(h.0 as isize);
+                }
+            }
+            if let Ok(mut g) = FORCE_MINIMIZED_FOR_DESKTOP.lock() {
+                *g = saved_raws;
+            }
+        } else if let Ok(mut g) = FORCE_MINIMIZED_FOR_DESKTOP.lock() {
+            g.clear();
+        }
 
-    // 2. Catch any stubborn fullscreen/borderless/no-minBox windows (e.g. Quark 29.mkv, Chrome F11)
-    // that ignored Explorer's ToggleDesktop, and force-minimize them cleanly!
-    let stubborn = list_visible_app_windows(own_pid, exclude_hwnds);
-    if !stubborn.is_empty() {
-        let mut saved_raws = Vec::with_capacity(stubborn.len());
         unsafe {
-            for h in stubborn {
-                let _ = ShowWindowAsync(h, SW_MINIMIZE);
-                saved_raws.push(h.0 as isize);
+            if let Ok(progman) = FindWindowW(w!("Progman"), PCWSTR::null()) {
+                if !progman.is_invalid() {
+                    let _ = SetForegroundWindow(progman);
+                }
             }
         }
-        if let Ok(mut g) = FORCE_MINIMIZED_FOR_DESKTOP.lock() {
-            *g = saved_raws;
-        }
-    } else if let Ok(mut g) = FORCE_MINIMIZED_FOR_DESKTOP.lock() {
-        g.clear();
-    }
-
-    // 3. Focus native Desktop (Progman) so desktop clicks/keys respond immediately
-    unsafe {
-        if let Ok(progman) = FindWindowW(w!("Progman"), PCWSTR::null()) {
-            if !progman.is_invalid() {
-                let _ = SetForegroundWindow(progman);
-            }
-        }
-    }
+    });
 }
 
 fn call_shell_toggle_desktop() {
@@ -1035,12 +1027,9 @@ pub fn classify_foreground_window_with_monitor(
             None
         };
 
-        // 1. OS-reported exclusive Direct3D/Vulkan fullscreen game -> strictly silent on its monitor!
-        if let Ok(state) = SHQueryUserNotificationState() {
-            if state == QUNS_RUNNING_D3D_FULL_SCREEN {
-                return (WindowFullscreenTier::GameFullscreen, fg_mon_rect);
-            }
-        }
+        let os_d3d_fullscreen = SHQueryUserNotificationState()
+            .map(|state| state == QUNS_RUNNING_D3D_FULL_SCREEN)
+            .unwrap_or(false);
 
         if fg.is_invalid() || exclude_hwnds.contains(&fg) || IsIconic(fg).as_bool() {
             return (WindowFullscreenTier::Normal, None);
@@ -1073,37 +1062,45 @@ pub fn classify_foreground_window_with_monitor(
         let style = GetWindowLongW(fg, GWL_STYLE) as u32;
         let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
         let is_zoomed = IsZoomed(fg).as_bool();
+        let is_normal_maximized = has_caption && is_zoomed;
 
         let mut win_rc = RECT::default();
-        if GetWindowRect(fg, &mut win_rc).is_err() {
-            return (WindowFullscreenTier::Normal, None);
-        }
-        let Some(m) = fg_mon_rect else {
-            return (WindowFullscreenTier::Normal, None);
+        let covers_monitor = if GetWindowRect(fg, &mut win_rc).is_ok() {
+            if let Some(m) = fg_mon_rect {
+                win_rc.left <= m.left
+                    && win_rc.top <= m.top
+                    && win_rc.right >= m.right
+                    && win_rc.bottom >= m.bottom
+            } else {
+                false
+            }
+        } else {
+            false
         };
-        let covers_monitor = win_rc.left <= m.left
-            && win_rc.top <= m.top
-            && win_rc.right >= m.right
-            && win_rc.bottom >= m.bottom;
 
-        if !covers_monitor {
+        // Fast path: non-fullscreen window when OS is also not reporting Direct3D fullscreen
+        if !os_d3d_fullscreen && (!covers_monitor || is_normal_maximized) {
             return (WindowFullscreenTier::Normal, None);
         }
 
-        // Standard maximized window (has WS_CAPTION + WS_MAXIMIZE): normal window!
-        if has_caption && is_zoomed {
-            return (WindowFullscreenTier::Normal, None);
+        // 3. Classify true fullscreen windows (including Windows 11 DWM DirectFlip / Hardware
+        // Independent Flip videos in Quark / Chrome / Edge / Bilibili / PotPlayer, which cause
+        // `SHQueryUserNotificationState()` to report `QUNS_RUNNING_D3D_FULL_SCREEN` even though
+        // they are browsers/media players rather than 3D games!).
+        let exe_lower = get_window_exe_path_lower(fg);
+        let tier = classify_fullscreen_window_rules(
+            exe_lower.as_deref(),
+            &cls,
+            custom_game_exes,
+            os_d3d_fullscreen,
+            covers_monitor,
+            is_normal_maximized,
+        );
+        if tier == WindowFullscreenTier::Normal {
+            (WindowFullscreenTier::Normal, None)
+        } else {
+            (tier, fg_mon_rect)
         }
-
-        // 3. True fullscreen window (video / browser F11 / borderless game).
-        // Distinguish Games (hide TopBar & silence Dock) from Videos/Browsers/Apps (keep TopBar above!).
-        // NOTE: Intentionally does NOT treat hidden cursor (CURSOR_SHOWING==0) as a game, because
-        // fullscreen video players auto-hide the mouse after 3s which would cause TopBar to flicker!
-        if is_likely_game_window(fg, &cls, custom_game_exes) {
-            return (WindowFullscreenTier::GameFullscreen, Some(m));
-        }
-
-        (WindowFullscreenTier::BorderlessFullscreen, Some(m))
     }
 }
 
@@ -1134,19 +1131,33 @@ pub fn is_auto_fullscreen_quiet_context(exclude_hwnds: &[HWND]) -> bool {
     classify_foreground_window(exclude_hwnds, &[]) != WindowFullscreenTier::Normal
 }
 
-fn is_likely_game_window(hwnd: HWND, cls: &str, custom_game_exes: &[String]) -> bool {
-    let exe_lower = get_window_exe_path_lower(hwnd);
+/// Pure, testable fullscreen classifier separating true 3D games (`GameFullscreen`) from
+/// browsers / media players / IDEs (`BorderlessFullscreen`) even when Windows 11 DWM DirectFlip
+/// reports `QUNS_RUNNING_D3D_FULL_SCREEN` during fullscreen video playback.
+fn classify_fullscreen_window_rules(
+    exe_lower: Option<&str>,
+    cls: &str,
+    custom_game_exes: &[String],
+    os_d3d_fullscreen: bool,
+    covers_monitor: bool,
+    is_normal_maximized: bool,
+) -> WindowFullscreenTier {
     let exe_file = exe_lower
-        .as_deref()
         .and_then(|p| std::path::Path::new(p).file_name().and_then(|s| s.to_str()))
         .unwrap_or("");
+    let is_fullscreen_geom = covers_monitor && !is_normal_maximized;
 
     // Signal A: User explicitly added this executable to the Game Do-Not-Disturb list
     if !exe_file.is_empty() && custom_game_exes.iter().any(|g| g == exe_file) {
-        return true;
+        return if os_d3d_fullscreen || is_fullscreen_geom {
+            WindowFullscreenTier::GameFullscreen
+        } else {
+            WindowFullscreenTier::Normal
+        };
     }
 
-    // Known browsers, IDEs, and media players are NEVER games (even if borderless fullscreen!)
+    // Known browsers, IDEs, chat apps, and media players are NEVER games — even when Windows 11
+    // promotes their fullscreen video swapchain to DirectFlip (`QUNS_RUNNING_D3D_FULL_SCREEN`)!
     const NON_GAME_EXES: &[&str] = &[
         "chrome.exe",
         "msedge.exe",
@@ -1155,13 +1166,20 @@ fn is_likely_game_window(hwnd: HWND, cls: &str, custom_game_exes: &[String]) -> 
         "opera.exe",
         "vivaldi.exe",
         "arc.exe",
+        "360chrome.exe",
+        "360se.exe",
+        "centbrowser.exe",
         "potplayermini64.exe",
         "potplayermini.exe",
         "vlc.exe",
         "mpv.exe",
+        "mpvnet.exe",
         "bilibili.exe",
+        "douyin.exe",
+        "douyin_launcher.exe",
         "quark.exe",
         "quarkcloud.exe",
+        "media_container.exe",
         "qqplayer.exe",
         "qqlive.exe",
         "iqiyiclient.exe",
@@ -1173,14 +1191,43 @@ fn is_likely_game_window(hwnd: HWND, cls: &str, custom_game_exes: &[String]) -> 
         "cursor.exe",
         "antigravity.exe",
         "powerpnt.exe",
+        "winword.exe",
+        "excel.exe",
         "wps.exe",
+        "et.exe",
+        "wpp.exe",
         "obs64.exe",
+        "feishu.exe",
+        "dingtalk.exe",
+        "wechat.exe",
+        "weixin.exe",
+        "qq.exe",
+        "telegram.exe",
+        "discord.exe",
+        "obsidian.exe",
+        "notion.exe",
+        "figma.exe",
     ];
-    if !exe_file.is_empty() && NON_GAME_EXES.contains(&exe_file) {
-        return false;
+    let is_known_non_game = (!exe_file.is_empty() && NON_GAME_EXES.contains(&exe_file))
+        || exe_lower.map(|p| p.contains("\\quark\\")).unwrap_or(false);
+    if is_known_non_game {
+        return if is_fullscreen_geom || os_d3d_fullscreen {
+            WindowFullscreenTier::BorderlessFullscreen
+        } else {
+            WindowFullscreenTier::Normal
+        };
     }
 
-    // Signal B: Well-known game engine top-level window classes (Source/Unreal/Unity/SDL/CryEngine/GLFW/Riot)
+    // Signal B: OS-reported exclusive Direct3D/Vulkan fullscreen on a genuinely fullscreen non-browser app
+    if os_d3d_fullscreen && is_fullscreen_geom {
+        return WindowFullscreenTier::GameFullscreen;
+    }
+
+    if !is_fullscreen_geom {
+        return WindowFullscreenTier::Normal;
+    }
+
+    // Signal C: Well-known game engine top-level window classes (Source/Unreal/Unity/SDL/CryEngine/GLFW/Riot)
     const GAME_WINDOW_CLASSES: &[&str] = &[
         "Valve001",
         "UnrealWindow",
@@ -1198,11 +1245,11 @@ fn is_likely_game_window(hwnd: HWND, cls: &str, custom_game_exes: &[String]) -> 
         "REDengine",
     ];
     if GAME_WINDOW_CLASSES.iter().any(|c| cls.eq_ignore_ascii_case(c)) {
-        return true;
+        return WindowFullscreenTier::GameFullscreen;
     }
 
-    // Signal C: Executable lives inside well-known game library directories.
-    if let Some(ref full) = exe_lower {
+    // Signal D: Executable lives inside well-known game library directories.
+    if let Some(full) = exe_lower {
         const GAME_PATH_MARKERS: &[&str] = &[
             "\\steamapps\\",
             "\\epic games\\",
@@ -1226,10 +1273,36 @@ fn is_likely_game_window(hwnd: HWND, cls: &str, custom_game_exes: &[String]) -> 
             "\\minecraft\\",
         ];
         if GAME_PATH_MARKERS.iter().any(|m| full.contains(m)) {
-            return true;
+            return WindowFullscreenTier::GameFullscreen;
         }
     }
-    false
+
+    WindowFullscreenTier::BorderlessFullscreen
+}
+
+/// Dismisses an already-open Windows 11 Start Menu or Search popup (`SearchHost.exe` /
+/// `StartMenuExperienceHost.exe`) if it currently holds foreground focus, so DeskPad Launchpad
+/// is never trapped behind Windows' `ZBID_IMMERSIVE_START` band.
+pub fn dismiss_native_start_menu_if_foreground() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_KEYDOWN, WM_KEYUP};
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() {
+            return;
+        }
+        let Some(exe_lower) = get_window_exe_path_lower(fg) else {
+            return;
+        };
+        let exe_file = std::path::Path::new(&exe_lower)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if exe_file == "searchhost.exe" || exe_file == "startmenuexperiencehost.exe" {
+            let _ = PostMessageW(fg, WM_KEYDOWN, WPARAM(VK_ESCAPE.0 as usize), LPARAM(0x0001_0001));
+            let _ = PostMessageW(fg, WM_KEYUP, WPARAM(VK_ESCAPE.0 as usize), LPARAM(0xC001_0001));
+        }
+    }
 }
 
 fn get_window_exe_path_lower(hwnd: HWND) -> Option<String> {
@@ -1413,10 +1486,9 @@ pub fn open_recycle_bin() {
 pub fn empty_recycle_bin_async(notify_hwnd: HWND, done_msg: u32) {
     let raw_hwnd = notify_hwnd.0 as isize;
     std::thread::spawn(move || {
+        let _com = crate::win32_util::ComGuard::init_sta();
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let _ = SHEmptyRecycleBinW(None, None, 0);
-            CoUninitialize();
             if raw_hwnd != 0 {
                 let _ = PostMessageW(HWND(raw_hwnd as *mut _), done_msg, WPARAM(0), LPARAM(0));
             }
@@ -1441,9 +1513,9 @@ pub fn recycle_files_async(paths: Vec<PathBuf>, notify_hwnd: HWND, done_msg: u32
     }
     let raw_hwnd = notify_hwnd.0 as isize;
     std::thread::spawn(move || {
+        let _com = crate::win32_util::ComGuard::init_sta();
         let from_buf = build_double_null_path_list(&paths);
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let mut op = SHFILEOPSTRUCTW {
                 hwnd: HWND::default(),
                 wFunc: FO_DELETE,
@@ -1455,7 +1527,6 @@ pub fn recycle_files_async(paths: Vec<PathBuf>, notify_hwnd: HWND, done_msg: u32
                 lpszProgressTitle: PCWSTR::null(),
             };
             let _ = SHFileOperationW(&mut op);
-            CoUninitialize();
             if raw_hwnd != 0 {
                 let _ = PostMessageW(HWND(raw_hwnd as *mut _), done_msg, WPARAM(0), LPARAM(0));
             }
@@ -1495,8 +1566,8 @@ pub fn move_or_copy_files_to_folder_async(
         };
         let from_buf = build_double_null_path_list(&valid);
         let to_buf = build_double_null_path_list(&[dest_folder]);
+        let _com = crate::win32_util::ComGuard::init_sta();
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let mut op = SHFILEOPSTRUCTW {
                 hwnd: HWND::default(),
                 wFunc: func,
@@ -1508,7 +1579,6 @@ pub fn move_or_copy_files_to_folder_async(
                 lpszProgressTitle: PCWSTR::null(),
             };
             let _ = SHFileOperationW(&mut op);
-            CoUninitialize();
         }
     });
 }
@@ -1812,5 +1882,96 @@ mod tests {
 
         // Launchpad overlay open -> NEVER considered on desktop
         assert!(!decide_on_desktop(true, false, false, false));
+    }
+
+    #[test]
+    fn directflip_fullscreen_browsers_and_players_stay_borderless_never_game() {
+        // Quark main browser & Quark CloudDrive video player under Windows 11 DirectFlip
+        // (`QUNS_RUNNING_D3D_FULL_SCREEN == true`) MUST classify as BorderlessFullscreen so
+        // Win-key keeps invoking Launchpad instead of leaking to Windows Start Menu!
+        assert_eq!(
+            classify_fullscreen_window_rules(
+                Some(r"d:\users\h1586\appdata\local\programs\quark\7.7.0.1113\quark.exe"),
+                "Chrome_WidgetWin_1",
+                &[],
+                true,
+                true,
+                false,
+            ),
+            WindowFullscreenTier::BorderlessFullscreen
+        );
+        assert_eq!(
+            classify_fullscreen_window_rules(
+                Some(r"d:\users\h1586\appdata\local\programs\quark\components\media_container\media_container.exe"),
+                "Direct3DWindowClass",
+                &[],
+                true,
+                true,
+                false,
+            ),
+            WindowFullscreenTier::BorderlessFullscreen
+        );
+        assert_eq!(
+            classify_fullscreen_window_rules(
+                Some(r"c:\program files\google\chrome\application\chrome.exe"),
+                "Chrome_WidgetWin_1",
+                &[],
+                true,
+                true,
+                false,
+            ),
+            WindowFullscreenTier::BorderlessFullscreen
+        );
+
+        // Actual Direct3D games & unknown exclusive D3D apps STILL classify as GameFullscreen!
+        assert_eq!(
+            classify_fullscreen_window_rules(
+                Some(r"d:\games\myindiegame\game.exe"),
+                "SomeWindow",
+                &[],
+                true,
+                true,
+                false,
+            ),
+            WindowFullscreenTier::GameFullscreen
+        );
+
+        // Non-fullscreen or normal maximized window NEVER becomes GameFullscreen even if Windows
+        // transiently reports QUNS_RUNNING_D3D_FULL_SCREEN!
+        assert_eq!(
+            classify_fullscreen_window_rules(
+                Some(r"d:\apps\other\customapp.exe"),
+                "CustomWindow",
+                &[],
+                true,
+                false,
+                false,
+            ),
+            WindowFullscreenTier::Normal
+        );
+        assert_eq!(
+            classify_fullscreen_window_rules(
+                Some(r"d:\apps\other\customapp.exe"),
+                "CustomWindow",
+                &[],
+                true,
+                true,
+                true,
+            ),
+            WindowFullscreenTier::Normal
+        );
+
+        // User-blacklisted exe explicitly overrides non-game allowlist
+        assert_eq!(
+            classify_fullscreen_window_rules(
+                Some(r"d:\users\h1586\appdata\local\programs\quark\7.7.0.1113\quark.exe"),
+                "Chrome_WidgetWin_1",
+                &["quark.exe".to_string()],
+                true,
+                true,
+                false,
+            ),
+            WindowFullscreenTier::GameFullscreen
+        );
     }
 }

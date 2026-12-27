@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -25,12 +25,7 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITORINFO, MONITOR_DEFAULTTONEAREST, MonitorFromPoint, ValidateRect,
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
-use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
-};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
-use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
@@ -46,16 +41,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW,
-    GetWindowRect, GetWindowThreadProcessId, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
-    IDC_IBEAM, IsHungAppWindow, KillTimer, LoadCursorW, PostMessageW, RegisterClassW, SC_KEYMENU,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
-    SW_SHOW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DWMCOMPOSITIONCHANGED,
-    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SYSCOMMAND, WM_TIMER,
-    WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-    WindowFromPoint,
+    DestroyWindow, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowRect,
+    GetWindowThreadProcessId, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, IsHungAppWindow,
+    KillTimer, LoadCursorW, PostMessageW, RegisterClassW, SC_KEYMENU, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY,
+    WM_DWMCOMPOSITIONCHANGED, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR,
+    WM_SYSCOMMAND, WM_TIMER, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP, WindowFromPoint,
 };
 
 use crate::hotkey_hook;
@@ -88,26 +82,6 @@ const ROW_H_DIP: f32 = 48.0;
 const FOOTER_H_DIP: f32 = 28.0;
 const MAX_VISIBLE_ROWS: usize = 8;
 
-#[repr(C)]
-struct AccentPolicy {
-    accent_state: u32,
-    accent_flags: u32,
-    gradient_color: u32,
-    animation_id: u32,
-}
-
-#[repr(C)]
-struct WindowCompositionAttribData {
-    attrib: u32,
-    pv_data: *mut std::ffi::c_void,
-    cb_data: usize,
-}
-
-#[link(name = "user32")]
-extern "system" {
-    fn SetWindowCompositionAttribute(hwnd: HWND, data: *mut WindowCompositionAttribData) -> i32;
-}
-
 #[derive(Debug, Clone)]
 enum SpotlightEntry {
     Calc(CalcResult),
@@ -138,6 +112,11 @@ struct PendingFileBatch {
 
 pub struct SpotlightBar {
     pub hwnd: HWND,
+    inner: std::rc::Rc<std::cell::RefCell<SpotlightBarInner>>,
+}
+
+struct SpotlightBarInner {
+    hwnd: HWND,
     owner_hwnd: HWND,
     renderer: LiquidGlassRenderer,
 
@@ -198,7 +177,7 @@ impl SpotlightBar {
             let left_px = mon_rect.left + ((mon_rect.right - mon_rect.left) - w_px) / 2;
             let top_px = mon_rect.top + ((mon_rect.bottom - mon_rect.top) as f32 * 0.21) as i32;
 
-            let hwnd = CreateWindowExW(
+            let owned_hwnd = crate::win32_util::OwnedHwnd::new(CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
                 SPOTLIGHT_CLASS,
                 w!("DeskPad Spotlight"),
@@ -211,7 +190,8 @@ impl SpotlightBar {
                 None,
                 hinst,
                 None,
-            )?;
+            )?);
+            let hwnd = owned_hwnd.raw();
 
             let corner = DWMWCP_ROUND;
             let _ = DwmSetWindowAttribute(
@@ -238,7 +218,7 @@ impl SpotlightBar {
                 false,
             )?;
 
-            let mut bar = Box::new(Self {
+            let inner = std::rc::Rc::new(std::cell::RefCell::new(SpotlightBarInner {
                 hwnd,
                 owner_hwnd,
                 renderer,
@@ -271,25 +251,60 @@ impl SpotlightBar {
                 pending_app_icons: Arc::new(Mutex::new(Vec::new())),
                 pending_commands: Arc::new(Mutex::new(Vec::new())),
                 index_mgr: FileIndexManager::new(),
-            });
+            }));
 
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut *bar as *mut SpotlightBar as isize);
-            Ok(bar)
+            let hwnd = owned_hwnd.disarm();
+            crate::win32_util::bind_wnd_rc(hwnd, &inner);
+            Ok(Box::new(Self { hwnd, inner }))
         }
     }
 
     pub fn is_open(&self) -> bool {
-        self.open
+        self.inner.try_borrow().map(|b| b.open).unwrap_or(false)
     }
 
     pub fn take_commands(&self) -> Vec<SpotlightCommandId> {
-        self.pending_commands
-            .lock()
-            .map(|mut q| std::mem::take(&mut *q))
+        self.inner
+            .try_borrow()
+            .ok()
+            .and_then(|b| b.pending_commands.lock().ok().map(|mut q| std::mem::take(&mut *q)))
             .unwrap_or_default()
     }
 
     pub fn open_with_catalog(&mut self, catalog: Vec<AppShortcut>, is_light: bool) {
+        if let Ok(mut b) = self.inner.try_borrow_mut() {
+            b.open_with_catalog(catalog, is_light);
+        }
+    }
+
+    pub fn close(&mut self) {
+        if let Ok(mut b) = self.inner.try_borrow_mut() {
+            b.close();
+        }
+    }
+}
+
+impl Drop for SpotlightBar {
+    fn drop(&mut self) {
+        unsafe {
+            crate::win32_util::unbind_wnd_rc::<SpotlightBarInner>(self.hwnd);
+        }
+        if let Ok(mut b) = self.inner.try_borrow_mut() {
+            b.close();
+            b.index_mgr.unload_immediately();
+        }
+        unsafe {
+            if !self.hwnd.is_invalid() {
+                let _ = KillTimer(self.hwnd, SPOTLIGHT_UNLOAD_TIMER);
+                let _ = DestroyWindow(self.hwnd);
+                self.hwnd = HWND::default();
+            }
+        }
+    }
+}
+
+impl SpotlightBarInner {
+    fn open_with_catalog(&mut self, catalog: Vec<AppShortcut>, is_light: bool) {
         self.catalog = catalog;
         self.is_light = is_light;
         self.query.clear();
@@ -1373,29 +1388,39 @@ impl SpotlightBar {
             if (lparam.0 as u32 & GCS_RESULTSTR.0) != 0 {
                 let bytes = ImmGetCompositionStringW(himc, GCS_RESULTSTR, None, 0);
                 if bytes > 0 {
-                    let mut buf = vec![0u16; (bytes as usize) / 2];
-                    ImmGetCompositionStringW(
-                        himc,
-                        GCS_RESULTSTR,
-                        Some(buf.as_mut_ptr() as *mut _),
-                        bytes as u32,
-                    );
-                    let res = String::from_utf16_lossy(&buf);
-                    self.ime_comp.clear();
-                    self.insert_text_at_caret(&res);
+                    let u16_len = (bytes as usize) / 2;
+                    let byte_cap = (u16_len * 2) as u32;
+                    if byte_cap > 0 {
+                        let mut buf = vec![0u16; u16_len];
+                        ImmGetCompositionStringW(
+                            himc,
+                            GCS_RESULTSTR,
+                            Some(buf.as_mut_ptr() as *mut _),
+                            byte_cap,
+                        );
+                        let res = String::from_utf16_lossy(&buf);
+                        self.ime_comp.clear();
+                        self.insert_text_at_caret(&res);
+                    }
                 }
             }
             if (lparam.0 as u32 & GCS_COMPSTR.0) != 0 {
                 let bytes = ImmGetCompositionStringW(himc, GCS_COMPSTR, None, 0);
                 if bytes > 0 {
-                    let mut buf = vec![0u16; (bytes as usize) / 2];
-                    ImmGetCompositionStringW(
-                        himc,
-                        GCS_COMPSTR,
-                        Some(buf.as_mut_ptr() as *mut _),
-                        bytes as u32,
-                    );
-                    self.ime_comp = String::from_utf16_lossy(&buf);
+                    let u16_len = (bytes as usize) / 2;
+                    let byte_cap = (u16_len * 2) as u32;
+                    if byte_cap > 0 {
+                        let mut buf = vec![0u16; u16_len];
+                        ImmGetCompositionStringW(
+                            himc,
+                            GCS_COMPSTR,
+                            Some(buf.as_mut_ptr() as *mut _),
+                            byte_cap,
+                        );
+                        self.ime_comp = String::from_utf16_lossy(&buf);
+                    } else {
+                        self.ime_comp.clear();
+                    }
                 } else {
                     self.ime_comp.clear();
                 }
@@ -1407,44 +1432,14 @@ impl SpotlightBar {
     }
 
     fn paste_clipboard(&mut self) {
-        unsafe {
-            if OpenClipboard(self.hwnd).is_err() {
-                return;
-            }
-            if let Ok(h) = GetClipboardData(CF_UNICODETEXT.0 as u32) {
-                let ptr = GlobalLock(windows::Win32::Foundation::HGLOBAL(h.0));
-                if !ptr.is_null() {
-                    let mut len = 0usize;
-                    let u16p = ptr as *const u16;
-                    while *u16p.add(len) != 0 && len < 256 {
-                        len += 1;
-                    }
-                    let text = String::from_utf16_lossy(std::slice::from_raw_parts(u16p, len));
-                    let clean: String = text
-                        .chars()
-                        .filter(|&c| !c.is_control())
-                        .take(120)
-                        .collect();
-                    if !clean.is_empty() {
-                        self.insert_text_at_caret(&clean);
-                    }
-                    let _ = GlobalUnlock(windows::Win32::Foundation::HGLOBAL(h.0));
-                }
-            }
-            let _ = CloseClipboard();
-        }
-    }
-}
-
-impl Drop for SpotlightBar {
-    fn drop(&mut self) {
-        self.close();
-        self.index_mgr.unload_immediately();
-        unsafe {
-            if !self.hwnd.is_invalid() {
-                let _ = KillTimer(self.hwnd, SPOTLIGHT_UNLOAD_TIMER);
-                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
-                let _ = DestroyWindow(self.hwnd);
+        if let Some(text) = crate::win32_util::read_clipboard_text_safe(256) {
+            let clean: String = text
+                .chars()
+                .filter(|&c| !c.is_control())
+                .take(120)
+                .collect();
+            if !clean.is_empty() {
+                self.insert_text_at_caret(&clean);
             }
         }
     }
@@ -1456,9 +1451,34 @@ unsafe extern "system" fn spotlight_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SpotlightBar;
-    if !ptr.is_null() {
-        let bar = &mut *ptr;
+    match msg {
+        WM_PAINT
+        | WM_DWMCOMPOSITIONCHANGED
+        | WM_ACTIVATE
+        | WM_SYSCOMMAND
+        | WM_TIMER
+        | WM_SPOTLIGHT_FILES_READY
+        | WM_SPOTLIGHT_INDEX_READY
+        | WM_SPOTLIGHT_ICON_READY
+        | WM_IME_STARTCOMPOSITION
+        | WM_IME_COMPOSITION
+        | WM_IME_ENDCOMPOSITION
+        | WM_KEYDOWN
+        | WM_CHAR
+        | WM_MOUSEMOVE
+        | WM_LBUTTONDOWN
+        | WM_LBUTTONUP
+        | WM_MOUSEWHEEL
+        | WM_SETCURSOR
+        | WM_CLOSE
+        | WM_DESTROY => {}
+        _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+
+    if let Some(rc) = crate::win32_util::clone_wnd_rc::<SpotlightBarInner>(hwnd) {
+        let Ok(mut bar) = rc.try_borrow_mut() else {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        };
         match msg {
             WM_PAINT => {
                 let _ = ValidateRect(hwnd, None);
@@ -1599,7 +1619,8 @@ unsafe extern "system" fn spotlight_wnd_proc(
                     }
                     VK_RETURN => {
                         if !bar.entries.is_empty() {
-                            bar.activate_entry(bar.selected, ctrl);
+                            let sel = bar.selected;
+                            bar.activate_entry(sel, ctrl);
                         }
                         return LRESULT(0);
                     }
@@ -1751,19 +1772,13 @@ fn apply_spotlight_acrylic(hwnd: HWND, is_light: bool) {
             &border_color as *const u32 as *const _,
             std::mem::size_of::<u32>() as u32,
         );
-        let mut policy = AccentPolicy {
-            accent_state: 4,
-            accent_flags: 2,
-            gradient_color: if is_light { 0xD4FA_F8F5 } else { 0xC816_1A26 },
-            animation_id: 0,
-        };
-        let mut data = WindowCompositionAttribData {
-            attrib: 19,
-            pv_data: &mut policy as *mut AccentPolicy as *mut std::ffi::c_void,
-            cb_data: std::mem::size_of::<AccentPolicy>(),
-        };
-        let _ = SetWindowCompositionAttribute(hwnd, &mut data);
     }
+    let _ = crate::win32_util::set_window_accent_policy(
+        hwnd,
+        4,
+        2,
+        if is_light { 0xD4FA_F8F5 } else { 0xC816_1A26 },
+    );
 }
 
 fn monitor_under_cursor() -> (RECT, f32) {
@@ -1793,23 +1808,7 @@ fn monitor_under_cursor() -> (RECT, f32) {
 }
 
 fn copy_text_to_clipboard(text: &str) {
-    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    let bytes = wide.len() * std::mem::size_of::<u16>();
-    unsafe {
-        if OpenClipboard(None).is_err() {
-            return;
-        }
-        let _ = EmptyClipboard();
-        if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
-            let dst = GlobalLock(hmem) as *mut u16;
-            if !dst.is_null() {
-                std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
-                let _ = GlobalUnlock(hmem);
-                let _ = SetClipboardData(CF_UNICODETEXT.0 as u32, HANDLE(hmem.0));
-            }
-        }
-        let _ = CloseClipboard();
-    }
+    let _ = crate::image_codec::write_text_to_clipboard(text);
 }
 
 fn url_encode(s: &str) -> String {

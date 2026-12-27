@@ -1,6 +1,6 @@
 ﻿#define MyAppName "DeskPad 启动台"
 #define MyAppShortName "DeskPad"
-#define MyAppVersion "4.9.3"
+#define MyAppVersion "4.9.4"
 #define MyAppPublisher "DeskPad"
 #define MyAppExeName "deskpad.exe"
 
@@ -99,32 +99,37 @@ Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock"; 
 
 [Run]
 ; 0. Register zero-delay Task Scheduler logon autostart (elevated, skips Windows 11 ~10s HKCU\Run startup delay!)
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\register_autostart.ps1"" -InstallDir ""{app}"""; Flags: runhidden waituntilterminated; Tasks: autostart
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\register_autostart.ps1"" -InstallDir ""{app}"""; Flags: runhidden waituntilterminated; Tasks: autostart
 
 ; 1. Register Win11 modern top-level context menu (and clean up legacy HKCU\Run if fast task exists) as logged-in user
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\register_shell.ps1"" -InstallDir ""{app}"" -EnableAutoStart"; Flags: runasoriginaluser runhidden waituntilterminated; Tasks: contextmenu and autostart
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\register_shell.ps1"" -InstallDir ""{app}"""; Flags: runasoriginaluser runhidden waituntilterminated; Tasks: contextmenu and not autostart
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\register_shell.ps1"" -InstallDir ""{app}"" -EnableAutoStart -SkipContextMenu"; Flags: runasoriginaluser runhidden waituntilterminated; Tasks: not contextmenu and autostart
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\register_shell.ps1"" -InstallDir ""{app}"" -EnableAutoStart"; Flags: runasoriginaluser runhidden waituntilterminated; Tasks: contextmenu and autostart
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\register_shell.ps1"" -InstallDir ""{app}"""; Flags: runasoriginaluser runhidden waituntilterminated; Tasks: contextmenu and not autostart
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\register_shell.ps1"" -InstallDir ""{app}"" -EnableAutoStart -SkipContextMenu"; Flags: runasoriginaluser runhidden waituntilterminated; Tasks: not contextmenu and autostart
 
 ; 2. Start silent background resident daemon (via zero-UAC elevated Task Scheduler when autostart is selected so Admin tray apps like EcoPaste are immediately captured & clickable!)
-Filename: "schtasks.exe"; Parameters: "/Run /TN ""DeskPadAutoStart"""; Flags: runhidden nowait; Tasks: autostart
+Filename: "{sys}\schtasks.exe"; Parameters: "/Run /TN ""DeskPadAutoStart"""; Flags: runhidden nowait; Tasks: autostart
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--silent"; Flags: runasoriginaluser nowait; Tasks: not autostart
 
 ; 3. Optional checkbox on Finish page to immediately open Launchpad
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--show"; Description: "立即打开 DeskPad 启动台"; Flags: runasoriginaluser nowait postinstall skipifsilent
 
 [UninstallRun]
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\unregister_shell.ps1"" -InstallDir ""{app}"""; Flags: runhidden waituntilterminated; RunOnceId: "UnregisterDeskPadShell"
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\unregister_shell.ps1"" -InstallDir ""{app}"""; Flags: runhidden waituntilterminated; RunOnceId: "UnregisterDeskPadShell"
 
 [Code]
 const
   GWL_EXSTYLE = -20;
   WS_EX_COMPOSITED = $02000000;
+  WM_DESKPAD_QUIT = $8006;
 
 function GetWindowLongW(hWnd: HWND; nIndex: Integer): Longint;
   external 'GetWindowLongW@user32.dll stdcall';
 function SetWindowLongW(hWnd: HWND; nIndex: Integer; dwNewLong: Longint): Longint;
   external 'SetWindowLongW@user32.dll stdcall';
+function FindWindowW(lpClassName, lpWindowName: String): HWND;
+  external 'FindWindowW@user32.dll stdcall';
+function PostMessageW(hWnd: HWND; Msg: Cardinal; wParam, lParam: Longint): BOOL;
+  external 'PostMessageW@user32.dll stdcall';
 
 procedure EnableComposited(Handle: HWND);
 var
@@ -149,9 +154,26 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
+  IpcHwnd: HWND;
+  DevVal: Cardinal;
 begin
   Result := '';
-  // Gracefully ask ANY running DeskPad instance (even from a different previous custom install path) to quit first
-  Exec('powershell.exe', '-NoProfile -ExecutionPolicy Bypass -Command "Get-Process -Name deskpad -ErrorAction SilentlyContinue | ForEach-Object { if ($_.Path -and (Test-Path $_.Path)) { Start-Process -FilePath $_.Path -ArgumentList ''--quit'' -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue } }; Start-Sleep -Milliseconds 250; Get-Process -Name deskpad -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  // Record whether Developer Mode was disabled prior to DeskPad install so uninstall can restore it cleanly
+  if WizardIsTaskSelected('contextmenu') then
+  begin
+    if (not RegQueryDWordValue(HKLM, 'SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock', 'AllowDevelopmentWithoutDevLicense', DevVal)) or (DevVal = 0) then
+    begin
+      RegWriteDWordValue(HKLM, 'SOFTWARE\DeskPad', 'EnabledDevMode', 1);
+    end;
+  end;
+  // Gracefully ask any running DeskPad instance to exit via IPC window message ONLY — NEVER
+  // execute arbitrary processes named `deskpad.exe` as Administrator!
+  IpcHwnd := FindWindowW('DeskPad_IPC_Window_v1', 'DeskPad_IPC_Host');
+  if IpcHwnd <> 0 then
+  begin
+    PostMessageW(IpcHwnd, WM_DESKPAD_QUIT, 0, 0);
+    Sleep(400);
+  end;
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM deskpad.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(150);
 end;

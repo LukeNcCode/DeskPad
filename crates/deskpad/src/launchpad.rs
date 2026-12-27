@@ -1,5 +1,7 @@
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -14,14 +16,10 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITORINFO, MONITOR_DEFAULTTONEAREST, MonitorFromPoint, ValidateRect,
 };
 use windows::Win32::System::DataExchange::{
-    AddClipboardFormatListener, CloseClipboard, GetClipboardData, OpenClipboard,
-    RemoveClipboardFormatListener,
+    AddClipboardFormatListener, GetClipboardOwner, RemoveClipboardFormatListener,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
-use windows::Win32::System::Threading::{
-    AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, SetProcessWorkingSetSize,
-};
+use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::Ime::{
     CFS_POINT, COMPOSITIONFORM, GCS_COMPSTR, GCS_RESULTSTR, ImmGetCompositionStringW,
@@ -33,19 +31,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId,
-    GWLP_USERDATA, HICON, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IDC_IBEAM,
-    IMAGE_ICON, IsHungAppWindow, KillTimer, LR_DEFAULTCOLOR, LoadCursorW, LoadImageW, PostMessageW,
-    PostQuitMessage,
-    RegisterClassW, SC_MINIMIZE, SPI_SETDESKWALLPAPER, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
-    SW_SHOW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_ENDSESSION, WM_ERASEBKGND, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
-    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SETICON, WM_SETTINGCHANGE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, GetCursorPos, HICON, HWND_TOPMOST, ICON_BIG, ICON_SMALL,
+    IDC_ARROW, IDC_HAND, IDC_IBEAM, IMAGE_ICON, KillTimer, LR_DEFAULTCOLOR, LoadCursorW,
+    LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW, SC_MINIMIZE, SPI_SETDESKWALLPAPER,
+    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SendMessageW, SetCursor, SetTimer,
+    SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR,
+    WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_ERASEBKGND, WM_IME_COMPOSITION,
+    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SETICON, WM_SETTINGCHANGE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW,
+    WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::anim::{self, Spring1D, VsyncSubscription, WM_VSYNC_TICK};
@@ -76,16 +71,19 @@ use crate::spotlight::{SpotlightBar, WM_SPOTLIGHT_COMMAND};
 use crate::spotlight_eval::SpotlightCommandId;
 use crate::system_status;
 use crate::wallpaper::{self, WallpaperPreview};
+use crate::win32_util::{self, ComGuard, OwnedHwnd, bind_wnd_rc, clone_wnd_rc, unbind_wnd_rc};
+use crate::window_tracker;
 
 const OVERLAY_CLASS: PCWSTR = w!("DeskPad_Launchpad_Overlay_v1");
 const WM_LAUNCHPAD_WALLPAPER_READY: u32 = WM_APP + 63;
+const WM_LP_ICON_READY: u32 = WM_APP + 90;
+const WM_LP_VAULT_DONE: u32 = WM_APP + 91;
 const WM_CLIPBOARDUPDATE: u32 = 0x031D;
 const CARET_TIMER_ID: usize = 2;
 const STARTUP_WARMUP_TIMER_ID: usize = 3;
 const LAUNCHPAD_PHASE_TIMER_ID: usize = 4;
 const LAUNCHPAD_OPEN_SECS: f32 = 0.22;
 const LAUNCHPAD_CLOSE_SECS: f32 = 0.16;
-const CF_UNICODETEXT: u32 = 13;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VisibilityState {
@@ -192,17 +190,26 @@ struct GridLayout {
 pub struct LaunchpadApp {
     pub ipc_hwnd: HWND,
     pub overlay_hwnd: HWND,
-    pub dock: Option<Box<LiquidGlassDock>>,
-    shared_gpu: SharedGpuContext,
+    inner: Rc<RefCell<LaunchpadAppInner>>,
+}
+
+struct LaunchpadAppInner {
+    ipc_hwnd: HWND,
+    overlay_hwnd: HWND,
+    vsync: Option<VsyncSubscription>,
+    dock: Option<Box<LiquidGlassDock>>,
     spotlight: Option<Box<SpotlightBar>>,
-    clipboard_store: Arc<Mutex<ClipboardStore>>,
     clipboard_panel: Option<Box<ClipboardPanel>>,
-    clipboard_listener_registered: bool,
-    pending_pin_image: Arc<Mutex<Option<PendingPinImage>>>,
     screenshot: ScreenshotManager,
     renderer: Renderer,
+    shared_gpu: SharedGpuContext,
+    clipboard_store: Arc<Mutex<ClipboardStore>>,
+    clipboard_listener_registered: bool,
+    pending_pin_image: Arc<Mutex<Option<PendingPinImage>>>,
     config: AppConfig,
     vault_state: VaultState,
+    vault_op_in_flight: Arc<AtomicBool>,
+    pending_vault_state: Arc<Mutex<Option<VaultState>>>,
     items: Vec<AppShortcut>,
     /// Number of leading items in `self.items` that belong to the Launchpad main grid (`in_main_grid == true`).
     /// Trailing items `main_grid_count..` are indexed `shell:AppsFolder` / hidden items shown on search.
@@ -212,6 +219,9 @@ pub struct LaunchpadApp {
     apps_folder_in_flight: Arc<AtomicBool>,
     last_catalog_scan: Instant,
     icon_cache: HashMap<String, IconPixels>,
+    search_only_icon_ids: HashSet<String>,
+    loading_search_icon_ids: HashSet<String>,
+    pending_search_icons: Arc<Mutex<Vec<(String, Option<IconPixels>)>>>,
     visuals: HashMap<String, VisualSlot>,
 
     state: VisibilityState,
@@ -221,7 +231,6 @@ pub struct LaunchpadApp {
     wallpaper_pending: Arc<Mutex<Option<WallpaperPreview>>>,
     wallpaper_in_flight: Arc<AtomicBool>,
     anim_timer_running: bool,
-    vsync: Option<VsyncSubscription>,
     needs_render: bool,
     last_render: Instant,
     last_frame: Instant,
@@ -261,6 +270,10 @@ pub struct LaunchpadApp {
 
     // Deferred reload flag when shortcuts change while hidden
     dirty_shortcuts: bool,
+
+    // Declared LAST so `vsync`, `dock`, `renderer`, and child windows drop strictly before `DestroyWindow`.
+    _owned_overlay_hwnd: OwnedHwnd,
+    _owned_ipc_hwnd: OwnedHwnd,
 }
 
 impl LaunchpadApp {
@@ -274,6 +287,30 @@ impl LaunchpadApp {
         defer_launchpad_load: bool,
     ) -> windows::core::Result<Box<Self>> {
         Self::create_internal(Some(dock_cfg), defer_launchpad_load)
+    }
+
+    #[cfg(test)]
+    pub fn with_dock<R>(&self, f: impl FnOnce(Option<&LiquidGlassDock>) -> R) -> R {
+        let g = self.inner.borrow();
+        f(g.dock.as_deref())
+    }
+
+    pub fn open(&mut self) {
+        if let Ok(mut app) = self.inner.try_borrow_mut() {
+            app.open();
+        }
+    }
+
+    pub fn handle_collect_apps(&mut self) {
+        if let Ok(mut app) = self.inner.try_borrow_mut() {
+            app.handle_collect_apps();
+        }
+    }
+
+    pub fn handle_restore_apps(&mut self) {
+        if let Ok(mut app) = self.inner.try_borrow_mut() {
+            app.handle_restore_apps();
+        }
     }
 
     fn create_internal(
@@ -328,7 +365,7 @@ impl LaunchpadApp {
             };
             RegisterClassW(&ov_wc);
 
-            let ipc_hwnd = CreateWindowExW(
+            let owned_ipc_hwnd = OwnedHwnd::new(CreateWindowExW(
                 Default::default(),
                 IPC_WINDOW_CLASS,
                 IPC_WINDOW_TITLE,
@@ -341,10 +378,11 @@ impl LaunchpadApp {
                 None,
                 hinst,
                 None,
-            )?;
+            )?);
+            let ipc_hwnd = owned_ipc_hwnd.raw();
             ipc::allow_uipi_messages(ipc_hwnd);
 
-            let overlay_hwnd = CreateWindowExW(
+            let owned_overlay_hwnd = OwnedHwnd::new(CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_APPWINDOW | WS_EX_NOREDIRECTIONBITMAP,
                 OVERLAY_CLASS,
                 w!("DeskPad 启动台"),
@@ -357,7 +395,8 @@ impl LaunchpadApp {
                 None,
                 hinst,
                 None,
-            )?;
+            )?);
+            let overlay_hwnd = owned_overlay_hwnd.raw();
             let corner = DWMWCP_DONOTROUND;
             let _ = DwmSetWindowAttribute(
                 overlay_hwnd,
@@ -425,7 +464,7 @@ impl LaunchpadApp {
             let vault_state = VaultState::load();
             let init_clip_days = dock
                 .as_ref()
-                .map(|d| d.config.clipboard_retention_days)
+                .map(|d| d.config_snapshot().clipboard_retention_days)
                 .unwrap_or(7);
             let clipboard_store = Arc::new(Mutex::new(ClipboardStore::load_default(init_clip_days)));
             let pending_pin_image = Arc::new(Mutex::new(None));
@@ -436,20 +475,23 @@ impl LaunchpadApp {
                 false
             };
 
-            let mut app = Box::new(Self {
+            let inner = Rc::new(RefCell::new(LaunchpadAppInner {
                 ipc_hwnd,
                 overlay_hwnd,
+                vsync: None,
                 dock,
-                shared_gpu,
                 spotlight: None,
-                clipboard_store,
                 clipboard_panel: None,
-                clipboard_listener_registered,
-                pending_pin_image,
                 screenshot,
                 renderer,
+                shared_gpu,
+                clipboard_store,
+                clipboard_listener_registered,
+                pending_pin_image,
                 config,
                 vault_state,
+                vault_op_in_flight: Arc::new(AtomicBool::new(false)),
+                pending_vault_state: Arc::new(Mutex::new(None)),
                 items: Vec::new(),
                 main_grid_count: 0,
                 apps_folder_cache: Vec::new(),
@@ -457,6 +499,9 @@ impl LaunchpadApp {
                 apps_folder_in_flight: Arc::new(AtomicBool::new(false)),
                 last_catalog_scan: Instant::now() - Duration::from_secs(600),
                 icon_cache: HashMap::new(),
+                search_only_icon_ids: HashSet::new(),
+                loading_search_icon_ids: HashSet::new(),
+                pending_search_icons: Arc::new(Mutex::new(Vec::new())),
                 visuals: HashMap::new(),
                 state: VisibilityState::Hidden,
                 phase_started_at: Instant::now(),
@@ -465,7 +510,6 @@ impl LaunchpadApp {
                 wallpaper_pending: Arc::new(Mutex::new(None)),
                 wallpaper_in_flight: Arc::new(AtomicBool::new(false)),
                 anim_timer_running: false,
-                vsync: None,
                 needs_render: false,
                 last_render: Instant::now() - Duration::from_secs(1),
                 last_frame: Instant::now(),
@@ -496,25 +540,60 @@ impl LaunchpadApp {
                 drag: None,
                 menu: None,
                 dirty_shortcuts: false,
-            });
+                _owned_overlay_hwnd: owned_overlay_hwnd,
+                _owned_ipc_hwnd: owned_ipc_hwnd,
+            }));
 
-            let ptr = &mut *app as *mut LaunchpadApp as isize;
-            SetWindowLongPtrW(ipc_hwnd, GWLP_USERDATA, ptr);
-            SetWindowLongPtrW(overlay_hwnd, GWLP_USERDATA, ptr);
+            bind_wnd_rc(ipc_hwnd, &inner);
+            bind_wnd_rc(overlay_hwnd, &inner);
 
             if defer_launchpad_load {
                 // Silent logon startup: DO NOT block TopBar/Dock first paint with cold-disk icon
                 // or wallpaper loads! Defer Launchpad warmup until TopBar & Dock are already live.
-                app.dirty_shortcuts = true;
+                inner.borrow_mut().dirty_shortcuts = true;
                 let _ = SetTimer(ipc_hwnd, STARTUP_WARMUP_TIMER_ID, 800, None);
             } else {
+                let mut app = inner.borrow_mut();
                 app.reload_shortcuts();
                 app.trigger_apps_folder_refresh();
                 app.spawn_wallpaper_refresh(false);
             }
-            Ok(app)
+            Ok(Box::new(Self {
+                ipc_hwnd,
+                overlay_hwnd,
+                inner,
+            }))
         }
     }
+}
+
+impl Drop for LaunchpadApp {
+    fn drop(&mut self) {
+        if let Ok(mut app) = self.inner.try_borrow_mut() {
+            app.stop_timers();
+            unsafe {
+                let _ = KillTimer(app.ipc_hwnd, STARTUP_WARMUP_TIMER_ID);
+            }
+            app.spotlight = None;
+            app.clipboard_panel = None;
+            app.screenshot.close_all_pins();
+            app.restore_dock_on_exit();
+            app.dock = None;
+            unsafe {
+                if app.clipboard_listener_registered && !app.ipc_hwnd.is_invalid() {
+                    let _ = RemoveClipboardFormatListener(app.ipc_hwnd);
+                    app.clipboard_listener_registered = false;
+                }
+            }
+        }
+        unsafe {
+            unbind_wnd_rc::<LaunchpadAppInner>(self.overlay_hwnd);
+            unbind_wnd_rc::<LaunchpadAppInner>(self.ipc_hwnd);
+        }
+    }
+}
+
+impl LaunchpadAppInner {
 
     pub fn trigger_apps_folder_refresh(&self) {
         app_catalog::spawn_apps_folder_refresh(
@@ -633,22 +712,139 @@ impl LaunchpadApp {
     }
 
     /// Lazily decodes & uploads icons for currently visible search results (such as `shell:AppsFolder`
-    /// system/store apps) on demand so typing a query shows crisp high-res icons immediately.
+    /// system/store apps) asynchronously on a background STA worker so typing NEVER blocks the UI thread.
     fn ensure_visible_icons_loaded(&mut self) {
         let layout = self.compute_layout();
-        let start = self.current_page * layout.per_page;
-        let end = (start + layout.per_page).min(self.filtered_indices.len());
+        let per_page = layout.per_page.max(1);
+        let start = self
+            .current_page
+            .saturating_mul(per_page)
+            .min(self.filtered_indices.len());
+        let end = start
+            .saturating_add(per_page)
+            .min(self.filtered_indices.len());
         let indices: Vec<usize> = self.filtered_indices[start..end].to_vec();
+        let mut jobs: Vec<(String, LaunchTarget, shortcuts::IconSource)> = Vec::new();
         for item_idx in indices {
             let Some(item) = self.items.get(item_idx) else {
                 continue;
             };
-            if !self.icon_cache.contains_key(&item.id) {
-                let px = icon_loader::load_app_icon(&item.target, &item.icon_source);
-                let _ = self.renderer.ensure_icon(&item.id, &px);
-                self.icon_cache.insert(item.id.clone(), px);
+            if !self.icon_cache.contains_key(&item.id)
+                && self.loading_search_icon_ids.insert(item.id.clone())
+            {
+                let fallback = icon_loader::make_fallback_icon(64);
+                let _ = self.renderer.ensure_icon(&item.id, &fallback);
+                self.icon_cache.insert(item.id.clone(), fallback);
+                if !item.in_main_grid {
+                    self.search_only_icon_ids.insert(item.id.clone());
+                }
+                jobs.push((
+                    item.id.clone(),
+                    item.target.clone(),
+                    item.icon_source.clone(),
+                ));
             }
         }
+        if jobs.is_empty() {
+            return;
+        }
+        let slot = Arc::clone(&self.pending_search_icons);
+        let overlay_raw = self.overlay_hwnd.0 as isize;
+        let _ = std::thread::Builder::new()
+            .name("deskpad-lp-search-icons".to_string())
+            .spawn(move || {
+                struct SearchIconsDropGuard {
+                    remaining: Vec<String>,
+                    slot: Arc<Mutex<Vec<(String, Option<IconPixels>)>>>,
+                    overlay_raw: isize,
+                }
+                impl Drop for SearchIconsDropGuard {
+                    fn drop(&mut self) {
+                        if !self.remaining.is_empty() {
+                            if let Ok(mut q) = self.slot.lock() {
+                                for id in self.remaining.drain(..) {
+                                    q.push((id, None));
+                                }
+                            }
+                            unsafe {
+                                let h = HWND(self.overlay_raw as *mut _);
+                                if !h.is_invalid() {
+                                    let _ = PostMessageW(h, WM_LP_ICON_READY, WPARAM(0), LPARAM(0));
+                                }
+                            }
+                        }
+                    }
+                }
+                let _com = ComGuard::init_sta();
+                let mut guard = SearchIconsDropGuard {
+                    remaining: jobs.iter().map(|(id, _, _)| id.clone()).collect(),
+                    slot: Arc::clone(&slot),
+                    overlay_raw,
+                };
+                for (id, target, icon_source) in jobs {
+                    let px = icon_loader::load_app_icon(&target, &icon_source);
+                    guard.remaining.retain(|x| x != &id);
+                    if let Ok(mut q) = slot.lock() {
+                        q.push((id, Some(px)));
+                    }
+                    unsafe {
+                        let h = HWND(overlay_raw as *mut _);
+                        if !h.is_invalid() {
+                            let _ = PostMessageW(h, WM_LP_ICON_READY, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                }
+            });
+    }
+
+    fn consume_async_search_icons(&mut self) {
+        let ready: Vec<(String, Option<IconPixels>)> = self
+            .pending_search_icons
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        if ready.is_empty() {
+            return;
+        }
+        let mut updated = false;
+        for (id, px_opt) in ready {
+            self.loading_search_icon_ids.remove(&id);
+            let exists = self.items.iter().any(|it| it.id == id);
+            if let Some(px) = px_opt {
+                if exists && (self.state != VisibilityState::Hidden || !self.search_only_icon_ids.contains(&id)) {
+                    let _ = self.renderer.set_icon(&id, &px);
+                    self.icon_cache.insert(id, px);
+                    updated = true;
+                } else if self.search_only_icon_ids.remove(&id) {
+                    self.icon_cache.remove(&id);
+                }
+            } else if self.search_only_icon_ids.remove(&id) {
+                self.icon_cache.remove(&id);
+            }
+        }
+        if updated && self.state != VisibilityState::Hidden {
+            self.mark_full_redraw();
+            self.request_render();
+        }
+    }
+
+    fn evict_search_only_icons(&mut self) {
+        if self.search_only_icon_ids.is_empty() {
+            return;
+        }
+        let main_ids: HashSet<String> = self
+            .items
+            .iter()
+            .take(self.main_grid_count.min(self.items.len()))
+            .map(|it| it.id.clone())
+            .collect();
+        for id in self.search_only_icon_ids.drain() {
+            if !main_ids.contains(&id) {
+                self.icon_cache.remove(&id);
+            }
+        }
+        self.renderer
+            .retain_icons(|id| self.icon_cache.contains_key(id));
     }
 
     fn rebuild_filter(&mut self) {
@@ -748,26 +944,66 @@ impl LaunchpadApp {
         if self.state != VisibilityState::Hidden {
             self.finish_close();
         }
-        self.vault_state = app_vault::collect_desktop_apps();
-        self.dirty_shortcuts = true;
-        self.reload_shortcuts();
-        if let Some(ref mut dock) = self.dock {
-            dock.on_vault_changed();
-        }
-        self.trim_idle_memory();
+        self.spawn_vault_operation(true);
     }
 
     pub fn handle_restore_apps(&mut self) {
         if self.state != VisibilityState::Hidden {
             self.finish_close();
         }
-        self.vault_state = app_vault::restore_desktop_apps();
-        self.dirty_shortcuts = true;
-        self.reload_shortcuts();
-        if let Some(ref mut dock) = self.dock {
-            dock.on_vault_changed();
+        self.spawn_vault_operation(false);
+    }
+
+    fn spawn_vault_operation(&mut self, do_collect: bool) {
+        if self.vault_op_in_flight.swap(true, Ordering::AcqRel) {
+            return;
         }
-        self.trim_idle_memory();
+        let flag = Arc::clone(&self.vault_op_in_flight);
+        let slot = Arc::clone(&self.pending_vault_state);
+        let ipc_raw = self.ipc_hwnd.0 as isize;
+        let _ = std::thread::Builder::new()
+            .name("deskpad-vault-op".to_string())
+            .spawn(move || {
+                struct ResetFlag(Arc<AtomicBool>);
+                impl Drop for ResetFlag {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _reset = ResetFlag(flag);
+                let _com = ComGuard::init_sta();
+                let next_state = if do_collect {
+                    app_vault::collect_desktop_apps()
+                } else {
+                    app_vault::restore_desktop_apps()
+                };
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(next_state);
+                }
+                unsafe {
+                    let h = HWND(ipc_raw as *mut _);
+                    if !h.is_invalid() {
+                        let _ = PostMessageW(h, WM_LP_VAULT_DONE, WPARAM(0), LPARAM(0));
+                    }
+                }
+            });
+    }
+
+    fn consume_vault_operation(&mut self) {
+        let next_state = self
+            .pending_vault_state
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some(st) = next_state {
+            self.vault_state = st;
+            self.dirty_shortcuts = true;
+            self.reload_shortcuts();
+            if let Some(ref mut dock) = self.dock {
+                dock.on_vault_changed();
+            }
+            self.trim_idle_memory();
+        }
     }
 
     pub fn open(&mut self) {
@@ -850,6 +1086,10 @@ impl LaunchpadApp {
         self.pause_anim_timer();
         self.render_frame();
         self.renderer.set_presentation_state(0.0, 0.0, 1.055);
+
+        // If Windows Start Menu / Search is currently open (`ZBID_IMMERSIVE_START` sits above
+        // `HWND_TOPMOST`), dismiss it cleanly before showing & activating DeskPad Launchpad!
+        system_status::dismiss_native_start_menu_if_foreground();
 
         unsafe {
             let _ = SetWindowPos(
@@ -1046,6 +1286,7 @@ impl LaunchpadApp {
         }
         // Resume TopBar/Dock immediately; keep the tiny ~1 MB pre-baked blurred wallpaper surface
         // warm in VRAM so every subsequent Launchpad open fades in instantaneously at 0ms cost!
+        self.evict_search_only_icons();
         if let Some(ref mut dock) = self.dock {
             dock.on_launchpad_closed();
         }
@@ -1212,7 +1453,7 @@ impl LaunchpadApp {
         let enabled = self
             .dock
             .as_ref()
-            .map(|d| d.config.clipboard_enabled)
+            .map(|d| d.config_snapshot().clipboard_enabled)
             .unwrap_or(true);
         if !enabled {
             return;
@@ -1224,6 +1465,24 @@ impl LaunchpadApp {
             .unwrap_or(false);
         if ignore {
             return;
+        }
+        // Check actual clipboard owner first (protects background auto-copy from KeePass / 1Password / Bitwarden)
+        let owner_exe_lower: Option<String> = unsafe {
+            GetClipboardOwner().ok().and_then(|owner| {
+                if owner.is_invalid() {
+                    return None;
+                }
+                window_tracker::get_window_exe_path(owner).and_then(|p| {
+                    p.file_name()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.to_ascii_lowercase())
+                })
+            })
+        };
+        if let Some(ref owner_exe) = owner_exe_lower {
+            if image_codec::is_password_manager_exe(owner_exe) {
+                return;
+            }
         }
         let mut own = vec![self.ipc_hwnd, self.overlay_hwnd];
         own.extend(self.screenshot.own_hwnds());
@@ -1246,6 +1505,20 @@ impl LaunchpadApp {
                 }
             }
         }
+    }
+
+    fn shutdown_for_quit(&mut self) {
+        self.pending_launch = None;
+        self.pending_web_url = None;
+        self.pending_open_folder = false;
+        self.pending_vault_action = None;
+        self.state = VisibilityState::Hidden;
+        self.stop_timers();
+        unsafe {
+            let _ = KillTimer(self.ipc_hwnd, STARTUP_WARMUP_TIMER_ID);
+            let _ = ShowWindow(self.overlay_hwnd, SW_HIDE);
+        }
+        self.restore_dock_on_exit();
     }
 
     fn handle_pin_image_from_clipboard(&mut self) {
@@ -2408,13 +2681,14 @@ impl LaunchpadApp {
             .dock
             .as_ref()
             .map(|d| {
+                let c = d.config_snapshot();
                 (
-                    d.config.enabled,
-                    d.config.top_bar_enabled,
-                    d.config.auto_hide,
-                    d.config.dock_always_on_desktop,
-                    d.config.win_key_launchpad,
-                    d.config.hide_native_taskbar,
+                    c.enabled,
+                    c.top_bar_enabled,
+                    c.auto_hide,
+                    c.dock_always_on_desktop,
+                    c.win_key_launchpad,
+                    c.hide_native_taskbar,
                 )
             })
             .unwrap_or((false, true, true, true, true, false));
@@ -2661,37 +2935,37 @@ impl LaunchpadApp {
             }
             MenuAction::ToggleDockEnabled => {
                 if let Some(ref mut dock) = self.dock {
-                    let next = !dock.config.enabled;
+                    let next = !dock.config_snapshot().enabled;
                     dock.set_enabled(next);
                 }
             }
             MenuAction::ToggleTopBarEnabled => {
                 if let Some(ref mut dock) = self.dock {
-                    let next = !dock.config.top_bar_enabled;
+                    let next = !dock.config_snapshot().top_bar_enabled;
                     dock.set_top_bar_enabled(next);
                 }
             }
             MenuAction::ToggleDockAutoHide => {
                 if let Some(ref mut dock) = self.dock {
-                    let next = !dock.config.auto_hide;
+                    let next = !dock.config_snapshot().auto_hide;
                     dock.set_auto_hide(next);
                 }
             }
             MenuAction::ToggleDockOnDesktop => {
                 if let Some(ref mut dock) = self.dock {
-                    let next = !dock.config.dock_always_on_desktop;
+                    let next = !dock.config_snapshot().dock_always_on_desktop;
                     dock.set_always_on_desktop(next);
                 }
             }
             MenuAction::ToggleWinKeyLaunchpad => {
                 if let Some(ref mut dock) = self.dock {
-                    let next = !dock.config.win_key_launchpad;
+                    let next = !dock.config_snapshot().win_key_launchpad;
                     dock.set_win_key_launchpad(next);
                 }
             }
             MenuAction::ToggleHideNativeTaskbar => {
                 if let Some(ref mut dock) = self.dock {
-                    let next = !dock.config.hide_native_taskbar;
+                    let next = !dock.config_snapshot().hide_native_taskbar;
                     dock.set_hide_native_taskbar(next);
                 }
             }
@@ -2731,8 +3005,7 @@ impl LaunchpadApp {
                 self.trigger_apps_folder_refresh();
             }
             MenuAction::QuitApp => {
-                self.restore_dock_on_exit();
-                self.finish_close();
+                self.shutdown_for_quit();
                 unsafe {
                     PostQuitMessage(0);
                 }
@@ -3145,7 +3418,7 @@ impl LaunchpadApp {
             match vk.0 {
                 0x56 => {
                     // Ctrl+V paste into search bar
-                    if let Some(pasted) = read_clipboard_text(self.overlay_hwnd) {
+                    if let Some(pasted) = win32_util::read_clipboard_text_safe(256) {
                         if self.query_selected_all {
                             self.query.clear();
                             self.query_selected_all = false;
@@ -3355,16 +3628,23 @@ impl LaunchpadApp {
             // frequently set BOTH `GCS_RESULTSTR | GCS_COMPSTR` in the same WM_IME_COMPOSITION message!
             if (flags & GCS_RESULTSTR.0) != 0 {
                 let bytes = ImmGetCompositionStringW(himc, GCS_RESULTSTR, None, 0);
-                if bytes > 0 {
-                    let mut buf = vec![0u16; (bytes as usize) / 2];
-                    ImmGetCompositionStringW(
+                if bytes > 0 && bytes <= 65536 {
+                    let u16_cap = (bytes as usize + 1) / 2;
+                    let mut buf = vec![0u16; u16_cap];
+                    let written = ImmGetCompositionStringW(
                         himc,
                         GCS_RESULTSTR,
                         Some(buf.as_mut_ptr() as *mut _),
-                        bytes as u32,
+                        (u16_cap * 2) as u32,
                     );
+                    let valid_u16 = if written > 0 {
+                        ((written as usize) / 2).min(buf.len())
+                    } else {
+                        0
+                    };
                     // Strip trailing NULs & control chars that some IMEs (Sogou/WeType) append!
-                    let committed = search::sanitize_input_text(&String::from_utf16_lossy(&buf));
+                    let committed =
+                        search::sanitize_input_text(&String::from_utf16_lossy(&buf[..valid_u16]));
                     if self.menu.is_some() {
                         self.menu = None;
                     }
@@ -3385,17 +3665,26 @@ impl LaunchpadApp {
 
             if (flags & GCS_COMPSTR.0) != 0 {
                 let bytes = ImmGetCompositionStringW(himc, GCS_COMPSTR, None, 0);
-                if bytes >= 0 {
-                    let mut buf = vec![0u16; (bytes as usize) / 2];
-                    if bytes > 0 {
-                        ImmGetCompositionStringW(
+                if bytes >= 0 && bytes <= 65536 {
+                    let u16_cap = (bytes as usize + 1) / 2;
+                    let mut buf = vec![0u16; u16_cap];
+                    let valid_u16 = if bytes > 0 {
+                        let written = ImmGetCompositionStringW(
                             himc,
                             GCS_COMPSTR,
                             Some(buf.as_mut_ptr() as *mut _),
-                            bytes as u32,
+                            (u16_cap * 2) as u32,
                         );
-                    }
-                    let comp = search::sanitize_input_text(&String::from_utf16_lossy(&buf));
+                        if written > 0 {
+                            ((written as usize) / 2).min(buf.len())
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                    let comp =
+                        search::sanitize_input_text(&String::from_utf16_lossy(&buf[..valid_u16]));
                     if !comp.is_empty() && self.query_selected_all {
                         self.query.clear();
                         self.query_selected_all = false;
@@ -3438,156 +3727,135 @@ impl LaunchpadApp {
     }
 }
 
-impl Drop for LaunchpadApp {
-    fn drop(&mut self) {
-        self.spotlight = None;
-        self.clipboard_panel = None;
-        self.screenshot.close_all_pins();
-        self.restore_dock_on_exit();
-        self.dock = None;
-        unsafe {
-            if self.clipboard_listener_registered && !self.ipc_hwnd.is_invalid() {
-                let _ = RemoveClipboardFormatListener(self.ipc_hwnd);
-                self.clipboard_listener_registered = false;
-            }
-            if !self.overlay_hwnd.is_invalid() {
-                SetWindowLongPtrW(self.overlay_hwnd, GWLP_USERDATA, 0);
-                let _ = DestroyWindow(self.overlay_hwnd);
-            }
-            if !self.ipc_hwnd.is_invalid() {
-                SetWindowLongPtrW(self.ipc_hwnd, GWLP_USERDATA, 0);
-                let _ = DestroyWindow(self.ipc_hwnd);
-            }
-        }
-    }
-}
-
 unsafe extern "system" fn ipc_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut LaunchpadApp;
-    if !ptr.is_null() {
-        let app = &mut *ptr;
-        match msg {
-            WM_DESKPAD_TOGGLE => {
-                app.handle_toggle();
-                return LRESULT(0);
-            }
-            WM_DESKPAD_TOGGLE_SPOTLIGHT => {
-                app.handle_toggle_spotlight();
-                return LRESULT(0);
-            }
-            WM_DESKPAD_START_SCREENSHOT => {
-                app.handle_start_screenshot();
-                return LRESULT(0);
-            }
-            WM_DESKPAD_TOGGLE_CLIPBOARD => {
-                app.handle_toggle_clipboard();
-                return LRESULT(0);
-            }
-            WM_DESKPAD_SYNC_CLIPBOARD_CFG => {
-                let days = wparam.0 as u32;
-                if let Ok(mut st) = app.clipboard_store.lock() {
-                    st.set_retention_days(days);
+    if let Some(rc) = clone_wnd_rc::<LaunchpadAppInner>(hwnd) {
+        if let Ok(mut app) = rc.try_borrow_mut() {
+            match msg {
+                WM_DESKPAD_TOGGLE => {
+                    app.handle_toggle();
+                    return LRESULT(0);
                 }
-                if let Some(ref mut panel) = app.clipboard_panel {
-                    panel.notify_store_changed();
+                WM_DESKPAD_TOGGLE_SPOTLIGHT => {
+                    app.handle_toggle_spotlight();
+                    return LRESULT(0);
                 }
-                return LRESULT(0);
-            }
-            WM_DESKPAD_PIN_IMAGE => {
-                app.handle_pin_image_from_clipboard();
-                return LRESULT(0);
-            }
-            WM_SCREENSHOT_FINISHED => {
-                app.screenshot.on_overlay_finished();
-                return LRESULT(0);
-            }
-            WM_LONG_CAPTURE_FINISHED => {
-                app.screenshot.on_long_capture_finished();
-                return LRESULT(0);
-            }
-            WM_PIN_CLOSED => {
-                app.screenshot.close_pin(wparam.0);
-                return LRESULT(0);
-            }
-            WM_PIN_CLOSE_ALL => {
-                app.screenshot.close_all_pins();
-                return LRESULT(0);
-            }
-            WM_CLIPBOARDUPDATE => {
-                app.handle_clipboard_update();
-                return LRESULT(0);
-            }
-            WM_SPOTLIGHT_COMMAND => {
-                app.handle_spotlight_commands();
-                return LRESULT(0);
-            }
-            WM_DESKPAD_SHOW => {
-                app.open();
-                return LRESULT(0);
-            }
-            WM_DESKPAD_COLLECT => {
-                app.handle_collect_apps();
-                return LRESULT(0);
-            }
-            WM_DESKPAD_RESTORE => {
-                app.handle_restore_apps();
-                return LRESULT(0);
-            }
-            WM_DESKPAD_REFRESH => {
-                let moved = app_vault::auto_collect_new_user_shortcuts();
-                if moved {
-                    if let Some(ref mut dock) = app.dock {
-                        dock.on_vault_changed();
+                WM_DESKPAD_START_SCREENSHOT => {
+                    app.handle_start_screenshot();
+                    return LRESULT(0);
+                }
+                WM_DESKPAD_TOGGLE_CLIPBOARD => {
+                    app.handle_toggle_clipboard();
+                    return LRESULT(0);
+                }
+                WM_DESKPAD_SYNC_CLIPBOARD_CFG => {
+                    let days = wparam.0 as u32;
+                    if let Ok(mut st) = app.clipboard_store.lock() {
+                        st.set_retention_days(days);
                     }
+                    if let Some(ref mut panel) = app.clipboard_panel {
+                        panel.notify_store_changed();
+                    }
+                    return LRESULT(0);
                 }
-                if app.state == VisibilityState::Hidden {
-                    app.dirty_shortcuts = true;
-                } else {
-                    app.reload_shortcuts();
-                    app.render_frame();
+                WM_DESKPAD_PIN_IMAGE => {
+                    app.handle_pin_image_from_clipboard();
+                    return LRESULT(0);
                 }
-                app.trigger_apps_folder_refresh();
-                return LRESULT(0);
-            }
-            WM_DESKPAD_APPS_INDEXED => {
-                app.consume_apps_folder_refresh();
-                return LRESULT(0);
-            }
-            WM_TIMER => {
-                if wparam.0 == STARTUP_WARMUP_TIMER_ID {
-                    let _ = KillTimer(hwnd, STARTUP_WARMUP_TIMER_ID);
-                    if app.dirty_shortcuts {
+                WM_SCREENSHOT_FINISHED => {
+                    app.screenshot.on_overlay_finished();
+                    return LRESULT(0);
+                }
+                WM_LONG_CAPTURE_FINISHED => {
+                    app.screenshot.on_long_capture_finished();
+                    return LRESULT(0);
+                }
+                WM_PIN_CLOSED => {
+                    app.screenshot.close_pin(wparam.0);
+                    return LRESULT(0);
+                }
+                WM_PIN_CLOSE_ALL => {
+                    app.screenshot.close_all_pins();
+                    return LRESULT(0);
+                }
+                WM_CLIPBOARDUPDATE => {
+                    app.handle_clipboard_update();
+                    return LRESULT(0);
+                }
+                WM_SPOTLIGHT_COMMAND => {
+                    app.handle_spotlight_commands();
+                    return LRESULT(0);
+                }
+                WM_DESKPAD_SHOW => {
+                    app.open();
+                    return LRESULT(0);
+                }
+                WM_DESKPAD_COLLECT => {
+                    app.handle_collect_apps();
+                    return LRESULT(0);
+                }
+                WM_DESKPAD_RESTORE => {
+                    app.handle_restore_apps();
+                    return LRESULT(0);
+                }
+                WM_LP_VAULT_DONE => {
+                    app.consume_vault_operation();
+                    return LRESULT(0);
+                }
+                WM_DESKPAD_REFRESH => {
+                    let moved = app_vault::auto_collect_new_user_shortcuts();
+                    if moved {
+                        if let Some(ref mut dock) = app.dock {
+                            dock.on_vault_changed();
+                        }
+                    }
+                    if app.state == VisibilityState::Hidden {
+                        app.dirty_shortcuts = true;
+                    } else {
                         app.reload_shortcuts();
+                        app.render_frame();
                     }
-                    if app.apps_folder_cache.is_empty() {
-                        app.trigger_apps_folder_refresh();
+                    app.trigger_apps_folder_refresh();
+                    return LRESULT(0);
+                }
+                WM_DESKPAD_APPS_INDEXED => {
+                    app.consume_apps_folder_refresh();
+                    return LRESULT(0);
+                }
+                WM_TIMER => {
+                    if wparam.0 == STARTUP_WARMUP_TIMER_ID {
+                        let _ = KillTimer(hwnd, STARTUP_WARMUP_TIMER_ID);
+                        if app.dirty_shortcuts {
+                            app.reload_shortcuts();
+                        }
+                        if app.apps_folder_cache.is_empty() {
+                            app.trigger_apps_folder_refresh();
+                        }
+                        // Pre-bake blurred wallpaper silently in background while user settles into desktop
+                        app.spawn_wallpaper_refresh(false);
                     }
-                    // Pre-bake blurred wallpaper silently in background while user settles into desktop
-                    app.spawn_wallpaper_refresh(false);
+                    return LRESULT(0);
                 }
-                return LRESULT(0);
-            }
-            WM_DESKPAD_QUIT => {
-                app.restore_dock_on_exit();
-                app.finish_close();
-                PostQuitMessage(0);
-                return LRESULT(0);
-            }
-            WM_QUERYENDSESSION => {
-                return LRESULT(1);
-            }
-            WM_ENDSESSION => {
-                if wparam.0 != 0 {
-                    app.restore_dock_on_exit();
+                WM_DESKPAD_QUIT => {
+                    app.shutdown_for_quit();
+                    PostQuitMessage(0);
+                    return LRESULT(0);
                 }
-                return LRESULT(0);
+                WM_QUERYENDSESSION => {
+                    return LRESULT(1);
+                }
+                WM_ENDSESSION => {
+                    if wparam.0 != 0 {
+                        app.restore_dock_on_exit();
+                    }
+                    return LRESULT(0);
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -3599,173 +3867,187 @@ unsafe extern "system" fn overlay_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut LaunchpadApp;
-    if !ptr.is_null() {
-        let app = &mut *ptr;
-        match msg {
-            WM_ERASEBKGND => {
-                return LRESULT(1);
-            }
-            WM_LAUNCHPAD_WALLPAPER_READY => {
-                app.on_wallpaper_ready();
-                return LRESULT(0);
-            }
-            WM_SETTINGCHANGE => {
-                if wparam.0 == SPI_SETDESKWALLPAPER.0 as usize || wparam.0 == 0 {
-                    app.spawn_wallpaper_refresh(false);
+    if let Some(rc) = clone_wnd_rc::<LaunchpadAppInner>(hwnd) {
+        if let Ok(mut app) = rc.try_borrow_mut() {
+            match msg {
+                WM_ERASEBKGND => {
+                    return LRESULT(1);
                 }
-                return LRESULT(0);
-            }
-            WM_PAINT => {
-                let _ = ValidateRect(hwnd, None);
-                if !app.anim_timer_running {
-                    app.mark_full_redraw();
-                    app.render_frame();
-                }
-                return LRESULT(0);
-            }
-            WM_VSYNC_TICK => {
-                if let Some(ref sub) = app.vsync {
-                    sub.ack();
-                }
-                let (animating, ui_changed) = app.tick_animation();
-                if ui_changed || app.needs_render {
-                    app.render_frame();
-                }
-                if !animating {
-                    app.pause_anim_timer();
-                    if app.state == VisibilityState::Open && app.dirty_shortcuts {
-                        app.reload_shortcuts();
-                        app.render_frame();
-                    }
-                }
-                return LRESULT(0);
-            }
-            WM_TIMER => {
-                if wparam.0 == LAUNCHPAD_PHASE_TIMER_ID {
-                    app.on_phase_timer();
-                } else if wparam.0 == CARET_TIMER_ID && app.is_searching() {
-                    app.caret_visible = !app.caret_visible;
-                    app.request_render();
-                }
-                return LRESULT(0);
-            }
-            WM_DISPLAYCHANGE | 0x02E0 /* WM_DPICHANGED */ => {
-                app.spawn_wallpaper_refresh(true);
-                if app.state != VisibilityState::Hidden {
-                    let cover_top = app
-                        .dock
-                        .as_ref()
-                        .map(|d| d.is_top_bar_active())
-                        .unwrap_or(false);
-                    let (work_rect, dpi) = target_monitor_launch_rect(cover_top);
-                    let w_px = (work_rect.right - work_rect.left).max(320) as u32;
-                    let h_px = (work_rect.bottom - work_rect.top).max(240) as u32;
-                    let _ = app.renderer.resize(w_px, h_px, dpi);
-                    let _ = SetWindowPos(
-                        hwnd,
-                        HWND_TOPMOST,
-                        work_rect.left,
-                        work_rect.top,
-                        w_px as i32,
-                        h_px as i32,
-                        SWP_NOACTIVATE,
-                    );
-                    app.snap_visual_slots();
-                    app.mark_full_redraw();
-                    app.request_render();
-                }
-                return LRESULT(0);
-            }
-            WM_SYSCOMMAND => {
-                let cmd = (wparam.0 & 0xFFF0) as u32;
-                if cmd == SC_MINIMIZE {
-                    app.start_close(true);
+                WM_LAUNCHPAD_WALLPAPER_READY => {
+                    app.on_wallpaper_ready();
                     return LRESULT(0);
                 }
-            }
-            WM_CLOSE => {
-                app.start_close(false);
-                return LRESULT(0);
-            }
-            WM_ACTIVATE => {
-                let active_state = (wparam.0 & 0xFFFF) as u32;
-                if active_state == WA_INACTIVE {
-                    // Guard against transient focus bounce in the first 120ms right after Win-key / Dock open
-                    let just_opened = app
-                        .opened_at
-                        .map(|t| t.elapsed() < Duration::from_millis(120))
-                        .unwrap_or(false);
-                    if just_opened && app.state == VisibilityState::Opening {
-                        force_activate_window(hwnd);
-                    } else {
+                WM_LP_ICON_READY => {
+                    app.consume_async_search_icons();
+                    return LRESULT(0);
+                }
+                WM_CAPTURECHANGED => {
+                    if app.drag.take().is_some() {
+                        app.mark_full_redraw();
+                        app.request_render();
+                    }
+                    return LRESULT(0);
+                }
+                WM_SETTINGCHANGE => {
+                    if wparam.0 == SPI_SETDESKWALLPAPER.0 as usize || wparam.0 == 0 {
+                        app.spawn_wallpaper_refresh(false);
+                    }
+                    return LRESULT(0);
+                }
+                WM_PAINT => {
+                    let _ = ValidateRect(hwnd, None);
+                    if !app.anim_timer_running {
+                        app.mark_full_redraw();
+                        app.render_frame();
+                    }
+                    return LRESULT(0);
+                }
+                WM_VSYNC_TICK => {
+                    if let Some(ref sub) = app.vsync {
+                        sub.ack_msg(wparam);
+                    }
+                    let (animating, ui_changed) = app.tick_animation();
+                    if ui_changed || app.needs_render {
+                        app.render_frame();
+                    }
+                    if !animating {
+                        app.pause_anim_timer();
+                        if app.state == VisibilityState::Open && app.dirty_shortcuts {
+                            app.reload_shortcuts();
+                            app.render_frame();
+                        }
+                    }
+                    return LRESULT(0);
+                }
+                WM_TIMER => {
+                    if wparam.0 == LAUNCHPAD_PHASE_TIMER_ID {
+                        app.on_phase_timer();
+                    } else if wparam.0 == CARET_TIMER_ID && app.is_searching() {
+                        app.caret_visible = !app.caret_visible;
+                        app.request_render();
+                    }
+                    return LRESULT(0);
+                }
+                WM_DISPLAYCHANGE | 0x02E0 /* WM_DPICHANGED */ => {
+                    app.spawn_wallpaper_refresh(true);
+                    if app.state != VisibilityState::Hidden {
+                        let cover_top = app
+                            .dock
+                            .as_ref()
+                            .map(|d| d.is_top_bar_active())
+                            .unwrap_or(false);
+                        let (work_rect, dpi) = target_monitor_launch_rect(cover_top);
+                        let w_px = (work_rect.right - work_rect.left).max(320) as u32;
+                        let h_px = (work_rect.bottom - work_rect.top).max(240) as u32;
+                        let _ = app.renderer.resize(w_px, h_px, dpi);
+                        let _ = SetWindowPos(
+                            hwnd,
+                            HWND_TOPMOST,
+                            work_rect.left,
+                            work_rect.top,
+                            w_px as i32,
+                            h_px as i32,
+                            SWP_NOACTIVATE,
+                        );
+                        app.clamp_page();
+                        let page_f = app.current_page as f32;
+                        app.page_offset.snap(page_f);
+                        app.snap_visual_slots();
+                        app.mark_full_redraw();
+                        app.request_render();
+                    }
+                    return LRESULT(0);
+                }
+                WM_SYSCOMMAND => {
+                    let cmd = (wparam.0 & 0xFFF0) as u32;
+                    if cmd == SC_MINIMIZE {
                         app.start_close(true);
+                        return LRESULT(0);
                     }
                 }
-                return LRESULT(0);
-            }
-            WM_MOUSEMOVE => {
-                let (x, y) = app.dip_from_lparam(lparam);
-                app.on_mouse_move(x, y);
-                return LRESULT(0);
-            }
-            WM_SETCURSOR => {
-                app.update_cursor();
-                return LRESULT(1);
-            }
-            WM_LBUTTONDOWN => {
-                let (x, y) = app.dip_from_lparam(lparam);
-                app.on_lbutton_down(x, y);
-                return LRESULT(0);
-            }
-            WM_LBUTTONUP => {
-                let (x, y) = app.dip_from_lparam(lparam);
-                app.on_lbutton_up(x, y);
-                return LRESULT(0);
-            }
-            WM_RBUTTONUP => {
-                let (x, y) = app.dip_from_lparam(lparam);
-                app.on_rbutton_up(x, y);
-                return LRESULT(0);
-            }
-            WM_MOUSEWHEEL => {
-                let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
-                app.on_mouse_wheel(delta, false);
-                return LRESULT(0);
-            }
-            WM_MOUSEHWHEEL => {
-                let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
-                app.on_mouse_wheel(delta, true);
-                return LRESULT(0);
-            }
-            WM_KEYDOWN => {
-                app.on_key_down(VIRTUAL_KEY(wparam.0 as u16));
-                return LRESULT(0);
-            }
-            WM_CHAR => {
-                app.on_char(wparam.0 as u32);
-                return LRESULT(0);
-            }
-            WM_IME_STARTCOMPOSITION => {
-                app.update_ime_candidate_pos();
-                return LRESULT(0);
-            }
-            WM_IME_COMPOSITION => {
-                app.on_ime_composition(lparam);
-                return LRESULT(0);
-            }
-            WM_IME_ENDCOMPOSITION => {
-                if !app.ime_comp.is_empty() {
-                    app.ime_comp.clear();
-                    app.rebuild_filter();
-                    app.request_render();
+                WM_CLOSE => {
+                    app.start_close(false);
+                    return LRESULT(0);
                 }
-                return LRESULT(0);
+                WM_ACTIVATE => {
+                    let active_state = (wparam.0 & 0xFFFF) as u32;
+                    if active_state == WA_INACTIVE {
+                        // Guard against transient focus bounce in the first 120ms right after Win-key / Dock open
+                        let just_opened = app
+                            .opened_at
+                            .map(|t| t.elapsed() < Duration::from_millis(120))
+                            .unwrap_or(false);
+                        if just_opened && app.state == VisibilityState::Opening {
+                            force_activate_window(hwnd);
+                        } else {
+                            app.start_close(true);
+                        }
+                    }
+                    return LRESULT(0);
+                }
+                WM_MOUSEMOVE => {
+                    let (x, y) = app.dip_from_lparam(lparam);
+                    app.on_mouse_move(x, y);
+                    return LRESULT(0);
+                }
+                WM_SETCURSOR => {
+                    app.update_cursor();
+                    return LRESULT(1);
+                }
+                WM_LBUTTONDOWN => {
+                    let (x, y) = app.dip_from_lparam(lparam);
+                    app.on_lbutton_down(x, y);
+                    return LRESULT(0);
+                }
+                WM_LBUTTONUP => {
+                    let (x, y) = app.dip_from_lparam(lparam);
+                    app.on_lbutton_up(x, y);
+                    return LRESULT(0);
+                }
+                WM_RBUTTONUP => {
+                    let (x, y) = app.dip_from_lparam(lparam);
+                    app.on_rbutton_up(x, y);
+                    return LRESULT(0);
+                }
+                WM_MOUSEWHEEL => {
+                    let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+                    app.on_mouse_wheel(delta, false);
+                    return LRESULT(0);
+                }
+                WM_MOUSEHWHEEL => {
+                    let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+                    app.on_mouse_wheel(delta, true);
+                    return LRESULT(0);
+                }
+                WM_KEYDOWN => {
+                    app.on_key_down(VIRTUAL_KEY(wparam.0 as u16));
+                    return LRESULT(0);
+                }
+                WM_CHAR => {
+                    app.on_char(wparam.0 as u32);
+                    return LRESULT(0);
+                }
+                WM_IME_STARTCOMPOSITION => {
+                    app.update_ime_candidate_pos();
+                    return LRESULT(0);
+                }
+                WM_IME_COMPOSITION => {
+                    app.on_ime_composition(lparam);
+                    return LRESULT(0);
+                }
+                WM_IME_ENDCOMPOSITION => {
+                    if !app.ime_comp.is_empty() {
+                        app.ime_comp.clear();
+                        app.rebuild_filter();
+                        app.request_render();
+                    }
+                    return LRESULT(0);
+                }
+                WM_DESTROY => {
+                    return LRESULT(0);
+                }
+                _ => {}
             }
-            WM_DESTROY => {
-                return LRESULT(0);
-            }
-            _ => {}
         }
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -3774,24 +4056,9 @@ unsafe extern "system" fn overlay_wnd_proc(
 /// Reliably grants foreground + keyboard focus to Launchpad even when opened from a
 /// `WS_EX_NOACTIVATE` Dock click or `WH_KEYBOARD_LL` Win-key trigger.
 fn force_activate_window(hwnd: HWND) {
+    win32_util::force_activate_window(hwnd);
     unsafe {
-        let _ = AllowSetForegroundWindow(ASFW_ANY);
-        let cur_tid = GetCurrentThreadId();
-        let fg = GetForegroundWindow();
-        let fg_tid = if !fg.is_invalid() && !IsHungAppWindow(fg).as_bool() {
-            GetWindowThreadProcessId(fg, None)
-        } else {
-            0
-        };
-        let attached = fg_tid != 0
-            && fg_tid != cur_tid
-            && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
-        let _ = BringWindowToTop(hwnd);
-        let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(hwnd);
-        if attached {
-            let _ = AttachThreadInput(cur_tid, fg_tid, false);
-        }
     }
 }
 
@@ -3889,30 +4156,6 @@ fn target_monitor_launch_rect(cover_top: bool) -> (RECT, f32) {
         let mut dpi_y: u32 = 96;
         let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
         (rect, dpi_x.max(96) as f32)
-    }
-}
-
-fn read_clipboard_text(hwnd: HWND) -> Option<String> {
-    unsafe {
-        if OpenClipboard(hwnd).is_err() {
-            return None;
-        }
-        let mut result = None;
-        if let Ok(handle) = GetClipboardData(CF_UNICODETEXT) {
-            let hglobal = windows::Win32::Foundation::HGLOBAL(handle.0);
-            let ptr = GlobalLock(hglobal) as *const u16;
-            if !ptr.is_null() {
-                let mut len = 0usize;
-                while *ptr.add(len) != 0 && len < 256 {
-                    len += 1;
-                }
-                let slice = std::slice::from_raw_parts(ptr, len);
-                result = Some(String::from_utf16_lossy(slice));
-                let _ = GlobalUnlock(hglobal);
-            }
-        }
-        let _ = CloseClipboard();
-        result
     }
 }
 

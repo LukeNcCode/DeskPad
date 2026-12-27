@@ -62,25 +62,34 @@ impl SearchIndex {
     pub fn match_score(&self, query_raw: &str) -> Option<i32> {
         let query = normalize_text(query_raw);
         let compact = strip_separators(&query);
-        if compact.is_empty() {
+        if query.is_empty() {
             return Some(0);
         }
+        if compact.is_empty() {
+            return if self.name_lower.contains(&query) {
+                Some(800)
+            } else {
+                None
+            };
+        }
 
-        // 1. Direct match on display name (raw or separator-normalized)
+        // 1. Direct match on display name (raw or separator-normalized, char-based clamped penalties)
         if self.name_lower == query || self.name_compact == compact {
             return Some(1000);
         }
         if self.name_lower.starts_with(&query) {
-            return Some(920 - self.name_lower.chars().count() as i32);
+            return Some(920 - self.name_lower.chars().count().min(40) as i32);
         }
         if self.name_compact.starts_with(&compact) {
-            return Some(900 - self.name_compact.chars().count() as i32);
+            return Some(900 - self.name_compact.chars().count().min(40) as i32);
         }
         if let Some(pos) = self.name_lower.find(&query) {
-            return Some(830 - pos as i32);
+            let char_pos = self.name_lower[..pos].chars().count().min(40) as i32;
+            return Some(830 - char_pos);
         }
         if let Some(pos) = self.name_compact.find(&compact) {
-            return Some(810 - pos as i32);
+            let char_pos = self.name_compact[..pos].chars().count().min(40) as i32;
+            return Some(810 - char_pos);
         }
 
         // 2. Match against polyphonic pinyin initials & full pinyin (using compact query so IME `wei'xin` / `w'x` works!)
@@ -88,13 +97,15 @@ impl SearchIndex {
         for (vi, v) in self.variants.iter().enumerate() {
             let poly_penalty = if vi == 0 { 0 } else { 4 };
             let candidate = if v.initials.starts_with(&compact) {
-                Some(760 - v.initials.len() as i32 - poly_penalty)
+                Some(760 - v.initials.chars().count().min(30) as i32 - poly_penalty)
             } else if let Some(pos) = v.initials.find(&compact) {
-                Some(710 - pos as i32 - poly_penalty)
+                let char_pos = v.initials[..pos].chars().count().min(30) as i32;
+                Some(710 - char_pos - poly_penalty)
             } else if v.full.starts_with(&compact) {
-                Some(660 - v.full.len() as i32 - poly_penalty)
+                Some(660 - v.full.chars().count().min(30) as i32 - poly_penalty)
             } else if let Some(pos) = v.full.find(&compact) {
-                Some(610 - pos as i32 - poly_penalty)
+                let char_pos = v.full[..pos].chars().count().min(30) as i32;
+                Some(610 - char_pos - poly_penalty)
             } else {
                 None
             };
@@ -108,9 +119,10 @@ impl SearchIndex {
             let candidate = if al == &query || ac == &compact {
                 Some(780)
             } else if ac.starts_with(&compact) {
-                Some(680 - ac.len() as i32)
+                Some(680 - ac.chars().count().min(30) as i32)
             } else if let Some(pos) = ac.find(&compact) {
-                Some(590 - pos as i32)
+                let char_pos = ac[..pos].chars().count().min(30) as i32;
+                Some(590 - char_pos)
             } else {
                 None
             };
@@ -383,5 +395,20 @@ mod tests {
         let five_e = SearchIndex::build("5E对战平台");
         assert!(five_e.match_score("5edz").is_some());
         assert!(five_e.match_score("5e'dui'zhan").is_some());
+    }
+
+    #[test]
+    fn punctuation_only_queries_do_not_match_every_app() {
+        let wx = SearchIndex::build("微信");
+        assert_eq!(wx.match_score(""), Some(0));
+        assert_eq!(wx.match_score("   "), Some(0));
+        assert!(wx.match_score(".").is_none());
+        assert!(wx.match_score("-").is_none());
+        assert!(wx.match_score("---").is_none());
+        assert!(wx.match_score("'").is_none());
+
+        // Literal punctuation present in display name still matches
+        let dot_app = SearchIndex::build("Paint.NET");
+        assert!(dot_app.match_score(".").is_some());
     }
 }

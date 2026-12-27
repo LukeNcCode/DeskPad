@@ -1,17 +1,30 @@
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::{mpsc, OnceLock};
+use std::thread::JoinHandle;
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount64;
+use windows::Win32::System::Threading::{
+    GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
-    VIRTUAL_KEY, VK_CONTROL, VK_LMENU, VK_LWIN, VK_MENU, VK_RMENU, VK_RWIN, VK_SHIFT, VK_SPACE,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+    KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LMENU, VK_LWIN, VK_MENU, VK_RMENU,
+    VK_RWIN, VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, HHOOK, KBDLLHOOKSTRUCT, PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
-    WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, DispatchMessageW, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, MSG, PeekMessageW,
+    PM_NOREMOVE, PostMessageW, PostThreadMessageW, SetWindowsHookExW, TranslateMessage,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN,
+    WM_SYSKEYUP,
 };
 
 use crate::ipc::{WM_DESKPAD_TOGGLE, WM_DESKPAD_TOGGLE_SPOTLIGHT};
+
+const WM_HOOK_SYNC: u32 = WM_APP + 1;
+const WM_HOOK_REINSTALL: u32 = WM_APP + 2;
+const WM_HOOK_PROMOTE: u32 = WM_APP + 3;
 
 /// Magic tag on our injected unassigned mask key (0xE8) / synthetic unlock key so the hook ignores its own events.
 pub(crate) const DESKPAD_MASK_TAG: usize = 0x4450_574B; // "DPWK"
@@ -95,6 +108,14 @@ fn transition_spotlight_alt_space(
     }
 }
 
+/// Returns `true` if a `WH_KEYBOARD_LL` event should be ignored by our state machines:
+/// - our own synthetic mask/release keys (`DESKPAD_MASK_TAG` or `VK_MENU_MASK`)
+/// - non-key sentinel codes (`0x00` / `0xFF`) emitted by some laptop Fn drivers or IMEs
+#[inline]
+fn should_ignore_ll_event(vk: VIRTUAL_KEY, extra_info: usize) -> bool {
+    extra_info == DESKPAD_MASK_TAG || vk == VK_MENU_MASK || vk.0 == 0 || vk.0 == 0xFF
+}
+
 /// Pure testable Win-key state transition shared by `low_level_keyboard_proc`.
 /// Returns `true` when a standalone Win-key release should open DeskPad Launchpad and suppress
 /// the Windows Start Menu.
@@ -136,89 +157,174 @@ fn transition_key_event(
     }
 }
 
-/// Ultra-lightweight `WH_KEYBOARD_LL` hook that:
-/// 1. Binds standalone `Win` key release to DeskPad Launchpad while preserving 100% of `Win + Key` combos.
-/// 2. Intercepts pure `Alt + Space` for DeskPad Spotlight BEFORE foreground apps (Chrome/VS Code/Electron/
-///    Qt/IME/System Menu) or conflicting `RegisterHotKey` owners can swallow it, cancelling the foreground
-///    app's Alt menu cleanly with `VK_MENU_MASK (0xE8)`!
-/// Stays 100% silent inside fullscreen 3D games.
+/// Dedicated-thread `WH_KEYBOARD_LL` hook host:
+/// - Runs on its own ultra-lightweight message loop thread (`deskpad-hotkey-hook`) completely
+///   isolated from D2D/DXGI/COM/disk work on the main UI thread so `low_level_keyboard_proc`
+///   ALWAYS finishes in microseconds and NEVER triggers Windows' ~300ms `LowLevelHooksTimeout`!
+/// - Binds standalone `Win` key release to DeskPad Launchpad while preserving 100% of `Win + Key` combos.
+/// - Intercepts pure `Alt + Space` for DeskPad Spotlight BEFORE foreground apps can swallow it.
+/// - Stays 100% silent inside fullscreen 3D games.
 pub struct WinKeyHook {
-    hook: HHOOK,
+    thread_id: AtomicU32,
+    join_handle: Option<JoinHandle<()>>,
 }
 
 impl WinKeyHook {
     pub fn new(ipc_hwnd: HWND, win_enabled: bool, spotlight_enabled: bool) -> Self {
         IPC_TARGET_HWND.store(ipc_hwnd.0 as isize, Ordering::SeqCst);
-        let mut h = Self {
-            hook: HHOOK::default(),
-        };
         WIN_KEY_ENABLED.store(win_enabled, Ordering::SeqCst);
         SPOTLIGHT_HOTKEY_ENABLED.store(spotlight_enabled, Ordering::SeqCst);
         reset_state();
-        h.sync_hook_installed();
-        h
+        // Pre-warm the high-priority mask/release worker thread so even the very first Win press
+        // after startup has zero thread-spawn latency.
+        let _ = mask_sender();
+
+        let (ready_tx, ready_rx) = mpsc::channel::<u32>();
+        let handle = std::thread::Builder::new()
+            .name("deskpad-hotkey-hook".to_string())
+            .spawn(move || {
+                unsafe {
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+                    // Force Win32 message queue creation BEFORE publishing our thread ID
+                    let mut dummy = MSG::default();
+                    let _ = PeekMessageW(&mut dummy, None, 0, 0, PM_NOREMOVE);
+                    let tid = GetCurrentThreadId();
+                    let _ = ready_tx.send(tid);
+
+                    let mut hook = HHOOK::default();
+                    sync_hook_on_thread(&mut hook);
+
+                    let mut msg = MSG::default();
+                    while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                        match msg.message {
+                            WM_HOOK_SYNC => sync_hook_on_thread(&mut hook),
+                            WM_HOOK_REINSTALL => reinstall_hook_on_thread(&mut hook),
+                            WM_HOOK_PROMOTE => promote_hook_on_thread(&mut hook),
+                            _ => {
+                                let _ = TranslateMessage(&msg);
+                                DispatchMessageW(&msg);
+                            }
+                        }
+                    }
+
+                    if !hook.is_invalid() {
+                        let _ = UnhookWindowsHookEx(hook);
+                    }
+                }
+            })
+            .ok();
+
+        let tid = ready_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap_or(0);
+
+        Self {
+            thread_id: AtomicU32::new(tid),
+            join_handle: handle,
+        }
+    }
+
+    fn post_control(&self, msg: u32) {
+        let tid = self.thread_id.load(Ordering::Acquire);
+        if tid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(tid, msg, WPARAM(0), LPARAM(0));
+            }
+        }
     }
 
     pub fn set_enabled(&mut self, enabled: bool) {
         WIN_KEY_ENABLED.store(enabled, Ordering::SeqCst);
         WIN_DOWN.store(false, Ordering::SeqCst);
         WIN_COMBO_USED.store(false, Ordering::SeqCst);
-        self.sync_hook_installed();
+        self.post_control(WM_HOOK_SYNC);
     }
 
     pub fn set_spotlight_enabled(&mut self, enabled: bool) {
         SPOTLIGHT_HOTKEY_ENABLED.store(enabled, Ordering::SeqCst);
         SPOTLIGHT_SPACE_HELD.store(false, Ordering::SeqCst);
-        self.sync_hook_installed();
+        self.post_control(WM_HOOK_SYNC);
     }
 
     fn needs_hook() -> bool {
         WIN_KEY_ENABLED.load(Ordering::SeqCst) || SPOTLIGHT_HOTKEY_ENABLED.load(Ordering::SeqCst)
     }
 
-    fn sync_hook_installed(&mut self) {
-        let want = Self::needs_hook();
-        if want && self.hook.is_invalid() {
-            unsafe {
-                if let Ok(hh) = SetWindowsHookExW(
-                    WH_KEYBOARD_LL,
-                    Some(low_level_keyboard_proc),
-                    None,
-                    0,
-                ) {
-                    self.hook = hh;
-                }
-            }
-        } else if !want && !self.hook.is_invalid() {
-            unsafe {
-                let _ = UnhookWindowsHookEx(self.hook);
-            }
-            self.hook = HHOOK::default();
-        }
-    }
-
     /// Resets transient key state and cleanly reinstalls `WH_KEYBOARD_LL` if currently enabled
     /// (protects against Windows sleep / lock-screen / Secure Desktop hook detachment).
     pub fn reinstall_if_enabled(&mut self) {
         reset_state();
-        if Self::needs_hook() {
-            if !self.hook.is_invalid() {
-                unsafe {
-                    let _ = UnhookWindowsHookEx(self.hook);
-                }
-                self.hook = HHOOK::default();
-            }
-            unsafe {
-                if let Ok(hh) = SetWindowsHookExW(
-                    WH_KEYBOARD_LL,
-                    Some(low_level_keyboard_proc),
-                    None,
-                    0,
-                ) {
-                    self.hook = hh;
-                }
-            }
+        self.post_control(WM_HOOK_REINSTALL);
+    }
+
+    /// Seamlessly promotes DeskPad's `WH_KEYBOARD_LL` hook back to the head (Position #1) of
+    /// Windows' LIFO hook chain whenever no `Win` or `Alt+Space` chord is currently held.
+    /// Prevents newly launched apps that install their own `WH_KEYBOARD_LL` hook on a busy UI
+    /// thread (e.g. Quark / Chromium / screenshot tools) from stalling `LowLevelHooksTimeout`
+    /// ahead of DeskPad and leaking standalone `Win` presses to the native Start Menu!
+    pub fn promote_if_idle(&self) {
+        if !Self::needs_hook() {
+            return;
         }
+        if WIN_DOWN.load(Ordering::Relaxed) || SPOTLIGHT_SPACE_HELD.load(Ordering::Relaxed) {
+            return;
+        }
+        self.post_control(WM_HOOK_PROMOTE);
+    }
+}
+
+unsafe fn install_ll_keyboard_hook() -> windows::core::Result<HHOOK> {
+    let hmod = GetModuleHandleW(None)
+        .map(HINSTANCE::from)
+        .unwrap_or_default();
+    SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), hmod, 0)
+        .or_else(|_| SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), None, 0))
+}
+
+unsafe fn sync_hook_on_thread(hook: &mut HHOOK) {
+    let want = WinKeyHook::needs_hook();
+    if want && hook.is_invalid() {
+        if let Ok(hh) = install_ll_keyboard_hook() {
+            *hook = hh;
+        }
+    } else if !want && !hook.is_invalid() {
+        let _ = UnhookWindowsHookEx(*hook);
+        *hook = HHOOK::default();
+    }
+}
+
+unsafe fn reinstall_hook_on_thread(hook: &mut HHOOK) {
+    if !hook.is_invalid() {
+        let _ = UnhookWindowsHookEx(*hook);
+        *hook = HHOOK::default();
+    }
+    if WinKeyHook::needs_hook() {
+        if let Ok(hh) = install_ll_keyboard_hook() {
+            *hook = hh;
+        }
+    }
+}
+
+/// Zero-gap head promotion on the hook-owning thread: installs the new `WH_KEYBOARD_LL` at
+/// Position #1 BEFORE unhooking the previous handle. Because `WH_KEYBOARD_LL` callbacks are only
+/// dispatched while this thread is inside `GetMessageW`, this guarantees zero coverage gap, zero
+/// duplicate callbacks, and retains the old hook if `SetWindowsHookExW` ever fails.
+unsafe fn promote_hook_on_thread(hook: &mut HHOOK) {
+    if !WinKeyHook::needs_hook() {
+        return;
+    }
+    if WIN_DOWN.load(Ordering::SeqCst)
+        || SPOTLIGHT_SPACE_HELD.load(Ordering::SeqCst)
+        || (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0
+        || (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0
+    {
+        return;
+    }
+    if let Ok(new_hh) = install_ll_keyboard_hook() {
+        if !hook.is_invalid() {
+            let _ = UnhookWindowsHookEx(*hook);
+        }
+        *hook = new_hh;
     }
 }
 
@@ -226,8 +332,65 @@ impl Drop for WinKeyHook {
     fn drop(&mut self) {
         WIN_KEY_ENABLED.store(false, Ordering::SeqCst);
         SPOTLIGHT_HOTKEY_ENABLED.store(false, Ordering::SeqCst);
-        self.sync_hook_installed();
+        let tid = self.thread_id.swap(0, Ordering::AcqRel);
+        if tid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+        if let Some(h) = self.join_handle.take() {
+            let _ = h.join();
+        }
     }
+}
+
+enum MaskAction {
+    /// Cancels foreground app's Alt menu bar cleanly without sticking Alt (`Alt+Space` Spotlight).
+    CancelAltMenu,
+    /// Atomically cancels Windows Start Menu (`0xE8` down+up) and releases the swallowed hardware
+    /// `Win` key (`VK_LWIN` / `VK_RWIN`) in ONE `SendInput` batch, then toggles DeskPad Launchpad.
+    CancelStartMenuAndToggle {
+        win_vk: VIRTUAL_KEY,
+        scan_code: u16,
+        ipc_hwnd_raw: isize,
+    },
+}
+
+fn mask_sender() -> &'static mpsc::Sender<MaskAction> {
+    static SENDER: OnceLock<mpsc::Sender<MaskAction>> = OnceLock::new();
+    SENDER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<MaskAction>();
+        let _ = std::thread::Builder::new()
+            .name("deskpad-mask-key".to_string())
+            .spawn(move || {
+                unsafe {
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+                }
+                while let Ok(action) = rx.recv() {
+                    match action {
+                        MaskAction::CancelAltMenu => inject_start_menu_mask_key(),
+                        MaskAction::CancelStartMenuAndToggle {
+                            win_vk,
+                            scan_code,
+                            ipc_hwnd_raw,
+                        } => {
+                            inject_start_menu_mask_and_release_win(win_vk, scan_code);
+                            if ipc_hwnd_raw != 0 {
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        HWND(ipc_hwnd_raw as *mut _),
+                                        WM_DESKPAD_TOGGLE,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        tx
+    })
 }
 
 fn inject_start_menu_mask_key() {
@@ -259,6 +422,51 @@ fn inject_start_menu_mask_key() {
     }
 }
 
+fn inject_start_menu_mask_and_release_win(win_vk: VIRTUAL_KEY, scan_code: u16) {
+    let inputs = [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_MENU_MASK,
+                    dwExtraInfo: DESKPAD_MASK_TAG,
+                    ..Default::default()
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_MENU_MASK,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    dwExtraInfo: DESKPAD_MASK_TAG,
+                    ..Default::default()
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: win_vk,
+                    wScan: scan_code,
+                    dwFlags: KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
+                    dwExtraInfo: DESKPAD_MASK_TAG,
+                    ..Default::default()
+                },
+            },
+        },
+    ];
+    unsafe {
+        let sent = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        if sent == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+}
+
 unsafe extern "system" fn low_level_keyboard_proc(
     code: i32,
     wparam: WPARAM,
@@ -269,10 +477,11 @@ unsafe extern "system" fn low_level_keyboard_proc(
         let spotlight_enabled = SPOTLIGHT_HOTKEY_ENABLED.load(Ordering::Relaxed);
         if win_enabled || spotlight_enabled {
             let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-            // Never react to our own injected mask / unlock keys
-            if kb.dwExtraInfo != DESKPAD_MASK_TAG {
+            let vk = VIRTUAL_KEY(kb.vkCode as u16);
+            // Ignore our own injected mask/release keys (by both `dwExtraInfo` AND `VK_MENU_MASK`)
+            // plus non-key sentinel codes (`0x00`/`0xFF`) emitted by laptop Fn/IME drivers.
+            if !should_ignore_ll_event(vk, kb.dwExtraInfo) {
                 let msg = wparam.0 as u32;
-                let vk = VIRTUAL_KEY(kb.vkCode as u16);
                 let game_fs = GAME_FULLSCREEN_ACTIVE.load(Ordering::Relaxed);
 
                 if spotlight_enabled {
@@ -303,9 +512,9 @@ unsafe extern "system" fn low_level_keyboard_proc(
 
                     if trigger_sp {
                         LAST_SPOTLIGHT_LL_TRIGGER_MS.store(GetTickCount64(), Ordering::SeqCst);
-                        // Cancel foreground app's Alt menu bar before opening Spotlight so releasing
-                        // Alt never focuses the previous app's menu bar and bounces focus back!
-                        inject_start_menu_mask_key();
+                        // Dispatch mask key off the hook callback so `SendInput` never blocks
+                        // `WH_KEYBOARD_LL` against slow third-party keyboard hooks!
+                        let _ = mask_sender().send(MaskAction::CancelAltMenu);
                         let ipc = IPC_TARGET_HWND.load(Ordering::Relaxed);
                         if ipc != 0 {
                             let _ = PostMessageW(
@@ -336,13 +545,27 @@ unsafe extern "system" fn low_level_keyboard_proc(
                     WIN_COMBO_USED.store(combo_used, Ordering::SeqCst);
 
                     if trigger {
-                        // Inject harmless unassigned mask key 0xE8 before passing Win UP through:
-                        // cleanly suppresses Windows Start Menu with ZERO stuck Win modifier!
+                        // Swallow the hardware `Win UP` (`return LRESULT(1)`) and atomically send
+                        // `[0xE8 DOWN, 0xE8 UP, Win UP]` + `WM_DESKPAD_TOGGLE` off the hook thread:
+                        // 1. Hardware `Win UP` can NEVER race ahead of `0xE8` or reach a slow
+                        //    downstream hook to pop up Windows Start Menu.
+                        // 2. Zero synchronous `SendInput` re-entrancy inside `WH_KEYBOARD_LL` (< 1µs!).
+                        let ipc_hwnd_raw = IPC_TARGET_HWND.load(Ordering::Relaxed);
+                        if mask_sender()
+                            .send(MaskAction::CancelStartMenuAndToggle {
+                                win_vk: vk,
+                                scan_code: kb.scanCode as u16,
+                                ipc_hwnd_raw,
+                            })
+                            .is_ok()
+                        {
+                            return LRESULT(1);
+                        }
+                        // Unreachable fallback if worker channel ever closed: preserve behavior cleanly
                         inject_start_menu_mask_key();
-                        let ipc = IPC_TARGET_HWND.load(Ordering::Relaxed);
-                        if ipc != 0 {
+                        if ipc_hwnd_raw != 0 {
                             let _ = PostMessageW(
-                                HWND(ipc as *mut _),
+                                HWND(ipc_hwnd_raw as *mut _),
                                 WM_DESKPAD_TOGGLE,
                                 WPARAM(0),
                                 LPARAM(0),
@@ -454,5 +677,23 @@ mod tests {
             transition_spotlight_alt_space(&mut held, WM_SYSKEYDOWN, true, false, true, false, false),
             (true, true)
         );
+    }
+
+    #[test]
+    fn ignores_own_mask_release_and_non_key_sentinel_codes() {
+        assert!(should_ignore_ll_event(VK_LWIN, DESKPAD_MASK_TAG));
+        assert!(should_ignore_ll_event(VK_RWIN, DESKPAD_MASK_TAG));
+        assert!(should_ignore_ll_event(VK_MENU_MASK, 0));
+        assert!(should_ignore_ll_event(VIRTUAL_KEY(0x00), 0));
+        assert!(should_ignore_ll_event(VIRTUAL_KEY(0xFF), 0));
+        assert!(!should_ignore_ll_event(VK_LWIN, 0));
+        assert!(!should_ignore_ll_event(VK_SPACE, 0));
+
+        // Even if a downstream hook strips `DESKPAD_MASK_TAG` from our synthetic `Win UP`,
+        // `win_down` is already `false`, so it passes straight through without re-triggering.
+        let mut down = false;
+        let mut combo = false;
+        assert!(!transition_key_event(&mut down, &mut combo, WM_KEYUP, true, false));
+        assert!(!down && !combo);
     }
 }

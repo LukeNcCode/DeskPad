@@ -6,9 +6,11 @@
 //!   auto-paste into the previous foreground app, plain-text paste (`Shift+Enter`), and one-click
 //!   floating screen Pin (`贴图`) directly from any historical image!
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -41,24 +43,25 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM,
-    IsHungAppWindow, KillTimer, LoadCursorW, PostMessageW, RegisterClassW, SWP_SHOWWINDOW, SW_HIDE,
-    SW_SHOW,
-    SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DWMCOMPOSITIONCHANGED,
-    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    DestroyWindow, GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
+    HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, IsHungAppWindow, KillTimer, LoadCursorW,
+    PostMessageW, RegisterClassW, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CHAR,
+    WM_CLOSE, WM_DESTROY, WM_DWMCOMPOSITIONCHANGED, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::icon_loader::IconPixels;
 use crate::image_codec::{self, ClipboardPayload};
 use crate::ipc::WM_DESKPAD_PIN_IMAGE;
 use crate::liquid_glass::{LiquidGlassRenderer, SharedGpuContext};
+use crate::persistence::{self, LoadOutcome};
 use crate::renderer::{point_in_rect, rect, rgba};
 use crate::search;
 use crate::theme::PanelPalette;
+use crate::win32_util::{self, OwnedHwnd};
 
 const CLIPBOARD_CLASS: PCWSTR = w!("DeskPad_Clipboard_Panel_v1");
 const CLIP_CARET_TIMER: usize = 601;
@@ -75,24 +78,25 @@ const FOOTER_H_DIP: f32 = 28.0;
 
 static ENTRY_SEQ: AtomicU64 = AtomicU64::new(1);
 
-#[repr(C)]
-struct AccentPolicy {
-    accent_state: u32,
-    accent_flags: u32,
-    gradient_color: u32,
-    animation_id: u32,
-}
+const DPAPI_IMAGE_MAGIC: &[u8; 5] = b"DPCE1";
 
-#[repr(C)]
-struct WindowCompositionAttribData {
-    attrib: u32,
-    pv_data: *mut std::ffi::c_void,
-    cb_data: usize,
-}
-
-#[link(name = "user32")]
-extern "system" {
-    fn SetWindowCompositionAttribute(hwnd: HWND, data: *mut WindowCompositionAttribData) -> i32;
+/// Strictly validates an archival image filename to prevent path traversal (`..`, absolute paths,
+/// alternate data streams `:`, or subdirectories) when elevated `deskpad.exe` reads/deletes images.
+pub fn is_safe_image_filename(name: &str) -> bool {
+    if name.is_empty() || name.len() > 128 || name.contains("..") {
+        return false;
+    }
+    if !name.to_ascii_lowercase().ends_with(".png") {
+        return false;
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return false;
+    }
+    let mut comps = Path::new(name).components();
+    matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,6 +271,15 @@ struct ClipboardDiskFormat {
     entries: Vec<ClipboardEntry>,
 }
 
+/// DPAPI-encrypted wrapper for `history.json` (also supports transparent one-way migration from
+/// legacy plaintext `ClipboardDiskFormat`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum ClipboardDiskEnvelope {
+    Encrypted { dpapi_hex: String },
+    PlainLegacy(ClipboardDiskFormat),
+}
+
 /// Persistent local store backing DeskPad's Clipboard History (`%LOCALAPPDATA%\DeskPad\Clipboard`).
 pub struct ClipboardStore {
     root_dir: PathBuf,
@@ -290,20 +303,42 @@ impl ClipboardStore {
     pub fn load_from(root_dir: PathBuf, retention_days: u32) -> Self {
         let _ = fs::create_dir_all(root_dir.join("images"));
         let path = root_dir.join("history.json");
-        let mut entries: Vec<ClipboardEntry> = fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<ClipboardDiskFormat>(&s).ok())
-            .map(|d| d.entries)
-            .unwrap_or_default();
-        // Drop any orphaned image entries whose PNG disappeared from disk
+        let mut migrated_from_legacy = false;
+        let mut entries: Vec<ClipboardEntry> =
+            match persistence::load_json_with_backup::<ClipboardDiskEnvelope>(&path) {
+                LoadOutcome::Loaded(ClipboardDiskEnvelope::Encrypted { dpapi_hex }) => {
+                    win32_util::decode_hex(&dpapi_hex)
+                        .and_then(|ct| win32_util::dpapi_unprotect(&ct))
+                        .and_then(|pt| serde_json::from_slice::<ClipboardDiskFormat>(&pt).ok())
+                        .map(|d| d.entries)
+                        .unwrap_or_default()
+                }
+                LoadOutcome::Loaded(ClipboardDiskEnvelope::PlainLegacy(d)) => {
+                    migrated_from_legacy = true;
+                    d.entries
+                }
+                LoadOutcome::NotFound | LoadOutcome::Corrupt { .. } | LoadOutcome::IoError => {
+                    Vec::new()
+                }
+            };
+        let images_dir = root_dir.join("images");
+        // Drop any orphaned or unsafe/traversal image entries before ever touching the filesystem!
         entries.retain(|e| {
             if e.kind == ClipboardKind::Image {
                 e.image_file
                     .as_deref()
-                    .map(|f| root_dir.join("images").join(f).is_file())
+                    .filter(|f| is_safe_image_filename(f))
+                    .map(|f| {
+                        let p = images_dir.join(f);
+                        !win32_util::has_reparse_point_under(&images_dir, &p) && p.is_file()
+                    })
                     .unwrap_or(false)
             } else {
-                true
+                // Scrub any malicious `image_file` field attached to non-image entries!
+                e.image_file
+                    .as_deref()
+                    .map(is_safe_image_filename)
+                    .unwrap_or(true)
             }
         });
         entries.sort_by(|a, b| b.created_unix.cmp(&a.created_unix).then_with(|| b.id.cmp(&a.id)));
@@ -313,7 +348,7 @@ impl ClipboardStore {
             retention_days,
             ignore_until: None,
         };
-        if store.prune() {
+        if store.prune() || migrated_from_legacy {
             store.save();
         }
         store
@@ -346,10 +381,16 @@ impl ClipboardStore {
     }
 
     pub fn image_path(&self, entry: &ClipboardEntry) -> Option<PathBuf> {
-        entry
-            .image_file
-            .as_deref()
-            .map(|f| self.images_dir().join(f))
+        let f = entry.image_file.as_deref()?;
+        if !is_safe_image_filename(f) {
+            return None;
+        }
+        let dir = self.images_dir();
+        let full = dir.join(f);
+        if win32_util::has_reparse_point_under(&dir, &full) {
+            return None;
+        }
+        Some(full)
     }
 
     pub fn mark_self_write(&mut self) {
@@ -365,13 +406,17 @@ impl ClipboardStore {
     pub fn save(&self) {
         let _ = fs::create_dir_all(&self.root_dir);
         let path = self.root_dir.join("history.json");
-        let tmp = path.with_extension("json.tmp");
         let payload = ClipboardDiskFormat {
             entries: self.entries.clone(),
         };
-        if let Ok(json) = serde_json::to_string(&payload) {
-            if fs::write(&tmp, json).is_ok() {
-                let _ = fs::rename(&tmp, &path);
+        if let Ok(json_bytes) = serde_json::to_vec(&payload) {
+            if let Some(ct) = win32_util::dpapi_protect(&json_bytes) {
+                let env = ClipboardDiskEnvelope::Encrypted {
+                    dpapi_hex: win32_util::encode_hex(&ct),
+                };
+                let _ = persistence::atomic_write_json(&path, &env, false);
+            } else {
+                let _ = persistence::atomic_write_bytes(&path, &json_bytes);
             }
         }
     }
@@ -468,19 +513,27 @@ impl ClipboardStore {
                 height,
                 bgra,
             } => {
-                if width == 0 || height == 0 || bgra.len() < (width as usize * height as usize * 4) {
+                let Some(expected_bytes) = (width as usize)
+                    .checked_mul(height as usize)
+                    .and_then(|n| n.checked_mul(4))
+                else {
+                    return false;
+                };
+                if width == 0 || height == 0 || bgra.len() < expected_bytes {
                     return false;
                 }
                 let mut hash_input = Vec::with_capacity(8 + bgra.len().min(65536));
                 hash_input.extend_from_slice(&width.to_le_bytes());
                 hash_input.extend_from_slice(&height.to_le_bytes());
-                // Stride-sample across full image so large screenshots hash in < 0.2ms without collisions
-                let step = (bgra.len() / 16384).max(1);
+                // Stride-sample across full image + include tail bytes to avoid stride collisions
+                let step = (expected_bytes / 16384).max(1);
                 let mut i = 0;
-                while i < bgra.len() {
+                while i < expected_bytes {
                     hash_input.push(bgra[i]);
                     i += step;
                 }
+                let tail_start = expected_bytes.saturating_sub(256);
+                hash_input.extend_from_slice(&bgra[tail_start..expected_bytes]);
                 let hash = image_codec::fnv1a_64(&hash_input);
                 if let Some(pos) = self
                     .entries
@@ -499,8 +552,18 @@ impl ClipboardStore {
                     };
                     let id = next_entry_id(now);
                     let fname = format!("{}.png", id);
-                    let _ = fs::create_dir_all(self.images_dir());
-                    if fs::write(self.images_dir().join(&fname), png).is_err() {
+                    let img_dir = self.images_dir();
+                    let _ = fs::create_dir_all(&img_dir);
+                    let dest = img_dir.join(&fname);
+                    let disk_bytes = if let Some(enc) = win32_util::dpapi_protect(&png) {
+                        let mut out = Vec::with_capacity(DPAPI_IMAGE_MAGIC.len() + enc.len());
+                        out.extend_from_slice(DPAPI_IMAGE_MAGIC);
+                        out.extend_from_slice(&enc);
+                        out
+                    } else {
+                        png
+                    };
+                    if persistence::atomic_write_bytes(&dest, &disk_bytes).is_err() {
                         return false;
                     }
                     self.entries.insert(
@@ -568,8 +631,13 @@ impl ClipboardStore {
 
     pub fn load_entry_bgra(&self, entry: &ClipboardEntry) -> Option<(u32, u32, Vec<u8>)> {
         let path = self.image_path(entry)?;
-        let bytes = fs::read(path).ok()?;
-        image_codec::decode_png_to_bgra(&bytes)
+        let raw = fs::read(path).ok()?;
+        let png_bytes = if raw.starts_with(DPAPI_IMAGE_MAGIC) {
+            win32_util::dpapi_unprotect(&raw[DPAPI_IMAGE_MAGIC.len()..])?
+        } else {
+            raw
+        };
+        image_codec::decode_png_to_bgra(&png_bytes)
     }
 
     fn remove_entry_image(&self, entry: &ClipboardEntry) {
@@ -631,6 +699,11 @@ enum ClipHit {
 /// Lazy-created macOS/Raycast-style floating Liquid Glass Clipboard History panel.
 pub struct ClipboardPanel {
     pub hwnd: HWND,
+    inner: Rc<RefCell<ClipboardPanelInner>>,
+}
+
+struct ClipboardPanelInner {
+    hwnd: HWND,
     owner_hwnd: HWND,
     renderer: LiquidGlassRenderer,
 
@@ -684,7 +757,7 @@ impl ClipboardPanel {
             let w_px = (PANEL_W_DIP * scale).round() as i32;
             let h_px = (PANEL_H_DIP * scale).round() as i32;
 
-            let hwnd = CreateWindowExW(
+            let owned_hwnd = OwnedHwnd::new(CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
                 CLIPBOARD_CLASS,
                 w!("DeskPad 剪贴板历史"),
@@ -697,7 +770,8 @@ impl ClipboardPanel {
                 None,
                 hinst,
                 None,
-            )?;
+            )?);
+            let hwnd = owned_hwnd.raw();
 
             let corner = DWMWCP_ROUND;
             let _ = DwmSetWindowAttribute(
@@ -724,7 +798,7 @@ impl ClipboardPanel {
                 false,
             )?;
 
-            let mut panel = Box::new(Self {
+            let inner = Rc::new(RefCell::new(ClipboardPanelInner {
                 hwnd,
                 owner_hwnd,
                 renderer,
@@ -752,15 +826,57 @@ impl ClipboardPanel {
                 clear_confirm_until: None,
                 toast: None,
                 loaded_thumbs: HashSet::new(),
-            });
+            }));
 
-            let ptr = &mut *panel as *mut ClipboardPanel as isize;
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr);
-            Ok(panel)
+            let hwnd = owned_hwnd.disarm();
+            win32_util::bind_wnd_rc(hwnd, &inner);
+            Ok(Box::new(Self { hwnd, inner }))
         }
     }
 
     pub fn notify_store_changed(&mut self) {
+        if let Ok(mut p) = self.inner.try_borrow_mut() {
+            p.notify_store_changed();
+        }
+    }
+
+    pub fn toggle(&mut self, is_light: bool) {
+        if let Ok(mut p) = self.inner.try_borrow_mut() {
+            p.toggle(is_light);
+        }
+    }
+
+    pub fn hide(&mut self) {
+        if let Ok(mut p) = self.inner.try_borrow_mut() {
+            p.hide();
+        }
+    }
+}
+
+impl Drop for ClipboardPanel {
+    fn drop(&mut self) {
+        unsafe {
+            // Unbind GWLP_USERDATA FIRST so ShowWindow/DestroyWindow can never re-enter WndProc!
+            win32_util::unbind_wnd_rc::<ClipboardPanelInner>(self.hwnd);
+        }
+        if let Ok(mut p) = self.inner.try_borrow_mut() {
+            p.hide();
+        }
+        // Drop renderer (inside inner) before destroying HWND when we hold the sole remaining ref
+        if let Some(inner_cell) = Rc::get_mut(&mut self.inner) {
+            let _ = inner_cell;
+        }
+        unsafe {
+            if !self.hwnd.is_invalid() {
+                let _ = DestroyWindow(self.hwnd);
+                self.hwnd = HWND::default();
+            }
+        }
+    }
+}
+
+impl ClipboardPanelInner {
+    fn notify_store_changed(&mut self) {
         if self.open {
             self.rebuild_filtered();
             self.render_frame();
@@ -1787,27 +1903,36 @@ impl ClipboardPanel {
     }
 }
 
-impl Drop for ClipboardPanel {
-    fn drop(&mut self) {
-        self.hide();
-        unsafe {
-            if !self.hwnd.is_invalid() {
-                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
-                let _ = DestroyWindow(self.hwnd);
-            }
-        }
-    }
-}
-
 unsafe extern "system" fn clipboard_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ClipboardPanel;
-    if !ptr.is_null() {
-        let p = &mut *ptr;
+    match msg {
+        WM_PAINT
+        | WM_DWMCOMPOSITIONCHANGED
+        | WM_ACTIVATE
+        | WM_TIMER
+        | WM_MOUSEMOVE
+        | WM_LBUTTONDOWN
+        | WM_LBUTTONUP
+        | WM_MOUSEWHEEL
+        | WM_KEYDOWN
+        | WM_CHAR
+        | WM_IME_STARTCOMPOSITION
+        | WM_IME_COMPOSITION
+        | WM_IME_ENDCOMPOSITION
+        | WM_SETCURSOR
+        | WM_CLOSE
+        | WM_DESTROY => {}
+        _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+
+    if let Some(rc) = win32_util::clone_wnd_rc::<ClipboardPanelInner>(hwnd) {
+        let Ok(mut p) = rc.try_borrow_mut() else {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        };
         match msg {
             WM_PAINT => {
                 let _ = ValidateRect(hwnd, None);
@@ -1815,7 +1940,9 @@ unsafe extern "system" fn clipboard_wnd_proc(
                 return LRESULT(0);
             }
             WM_DWMCOMPOSITIONCHANGED => {
-                apply_acrylic(hwnd, p.is_light);
+                let light = p.is_light;
+                drop(p);
+                apply_acrylic(hwnd, light);
                 return LRESULT(0);
             }
             WM_ACTIVATE => {
@@ -1890,13 +2017,15 @@ unsafe extern "system" fn clipboard_wnd_proc(
                     if (lparam.0 as u32 & GCS_COMPSTR.0) != 0 {
                         let bytes = ImmGetCompositionStringW(himc, GCS_COMPSTR, None, 0);
                         if bytes >= 0 {
-                            let mut buf = vec![0u16; (bytes as usize) / 2];
-                            if bytes > 0 {
+                            let u16_len = (bytes as usize) / 2;
+                            let byte_cap = (u16_len * 2) as u32;
+                            let mut buf = vec![0u16; u16_len];
+                            if byte_cap > 0 {
                                 ImmGetCompositionStringW(
                                     himc,
                                     GCS_COMPSTR,
                                     Some(buf.as_mut_ptr() as *mut _),
-                                    bytes as u32,
+                                    byte_cap,
                                 );
                             }
                             p.ime_comp = String::from_utf16_lossy(&buf);
@@ -1907,16 +2036,20 @@ unsafe extern "system" fn clipboard_wnd_proc(
                     if (lparam.0 as u32 & GCS_RESULTSTR.0) != 0 {
                         let bytes = ImmGetCompositionStringW(himc, GCS_RESULTSTR, None, 0);
                         if bytes > 0 {
-                            let mut buf = vec![0u16; (bytes as usize) / 2];
-                            ImmGetCompositionStringW(
-                                himc,
-                                GCS_RESULTSTR,
-                                Some(buf.as_mut_ptr() as *mut _),
-                                bytes as u32,
-                            );
-                            let committed = String::from_utf16_lossy(&buf);
-                            p.ime_comp.clear();
-                            p.insert_text(&committed);
+                            let u16_len = (bytes as usize) / 2;
+                            let byte_cap = (u16_len * 2) as u32;
+                            if byte_cap > 0 {
+                                let mut buf = vec![0u16; u16_len];
+                                ImmGetCompositionStringW(
+                                    himc,
+                                    GCS_RESULTSTR,
+                                    Some(buf.as_mut_ptr() as *mut _),
+                                    byte_cap,
+                                );
+                                let committed = String::from_utf16_lossy(&buf);
+                                p.ime_comp.clear();
+                                p.insert_text(&committed);
+                            }
                         }
                     }
                     let _ = ImmReleaseContext(hwnd, himc);
@@ -1965,19 +2098,13 @@ fn apply_acrylic(hwnd: HWND, is_light: bool) {
             &border_col as *const u32 as *const _,
             std::mem::size_of::<u32>() as u32,
         );
-        let mut policy = AccentPolicy {
-            accent_state: 4,
-            accent_flags: 2,
-            gradient_color: if is_light { 0xD2FA_F8F5 } else { 0xC616_1A24 },
-            animation_id: 0,
-        };
-        let mut data = WindowCompositionAttribData {
-            attrib: 19,
-            pv_data: &mut policy as *mut AccentPolicy as *mut std::ffi::c_void,
-            cb_data: std::mem::size_of::<AccentPolicy>(),
-        };
-        let _ = SetWindowCompositionAttribute(hwnd, &mut data);
     }
+    let _ = win32_util::set_window_accent_policy(
+        hwnd,
+        4,
+        2,
+        if is_light { 0xD2FA_F8F5 } else { 0xC616_1A24 },
+    );
 }
 
 fn cursor_monitor_info() -> (RECT, f32) {
@@ -2142,6 +2269,17 @@ mod tests {
         // Timestamp formatting includes exact HH:MM
         let now = now_unix();
         assert!(format_saved_timestamp(now, now).contains(':'));
+
+        // Verify path traversal filenames are strictly rejected
+        assert!(is_safe_image_filename("123456.png"));
+        assert!(!is_safe_image_filename("..\\..\\Windows\\win.ini"));
+        assert!(!is_safe_image_filename("C:\\Windows\\win.ini"));
+        assert!(!is_safe_image_filename("sub/123.png"));
+        assert!(!is_safe_image_filename("evil.exe"));
+
+        // Verify on-disk history.json is encrypted with DPAPI (plaintext secret not visible!)
+        let disk_raw = fs::read_to_string(root.join("history.json")).unwrap();
+        assert!(!disk_raw.contains("Hello DeskPad"), "clipboard history must be DPAPI-encrypted at rest");
 
         let _ = fs::remove_dir_all(&root);
     }

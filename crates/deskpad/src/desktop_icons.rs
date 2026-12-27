@@ -8,8 +8,7 @@ use windows::Win32::UI::Shell::{
     SSF_HIDEICONS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, FindWindowW, IsWindowVisible, SendMessageW,
-    WM_COMMAND,
+    EnumWindows, FindWindowExW, FindWindowW, IsWindowVisible, WM_COMMAND,
 };
 
 const TOGGLE_DESKTOP_ICONS_CMD: usize = 0x7402;
@@ -93,11 +92,15 @@ pub fn set_desktop_icons_visible(visible: bool) -> bool {
         if let Some((defview, listview)) = find_desktop_defview() {
             let currently_visible = IsWindowVisible(listview).as_bool();
             if currently_visible != visible {
-                SendMessageW(
+                let mut _res: usize = 0;
+                let _ = windows::Win32::UI::WindowsAndMessaging::SendMessageTimeoutW(
                     defview,
                     WM_COMMAND,
                     WPARAM(TOGGLE_DESKTOP_ICONS_CMD),
                     LPARAM(0),
+                    windows::Win32::UI::WindowsAndMessaging::SMTO_ABORTIFHUNG,
+                    500,
+                    Some(&mut _res),
                 );
             }
             return IsWindowVisible(listview).as_bool() == visible;

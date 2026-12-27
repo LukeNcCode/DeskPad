@@ -130,54 +130,55 @@ pub fn set_brightness_async(target_idx: Option<usize>, percent: u8, notify_hwnd:
     let raw_hwnd = notify_hwnd.0 as isize;
     std::thread::spawn(move || {
         loop {
-            let job = PENDING_SET.swap(-1, Ordering::SeqCst);
-            if job < 0 {
-                break;
-            }
-            let pct = (job & 0xFF).clamp(0, 100) as u8;
-            let idx_code = (job >> 8) as usize;
-            let target = if idx_code == 0 { None } else { Some(idx_code - 1) };
-
-            let monitors = get_cached_snapshot().monitors;
-            match target {
-                Some(i) => {
-                    if let Some(m) = monitors.get(i) {
-                        let _ = apply_monitor_brightness(&m.backend, pct);
-                    }
+            loop {
+                let job = PENDING_SET.swap(-1, Ordering::SeqCst);
+                if job < 0 {
+                    break;
                 }
-                None => {
-                    if monitors.is_empty() {
-                        // Lazy discover on first wheel/slider use
-                        let discovered = query_brightness_sync();
-                        for m in &discovered.monitors {
+                let pct = (job & 0xFF).clamp(0, 100) as u8;
+                let idx_code = (job >> 8) as usize;
+                let target = if idx_code == 0 { None } else { Some(idx_code - 1) };
+
+                let monitors = get_cached_snapshot().monitors;
+                match target {
+                    Some(i) => {
+                        if let Some(m) = monitors.get(i) {
                             let _ = apply_monitor_brightness(&m.backend, pct);
                         }
-                        if let Ok(mut g) = cache().lock() {
-                            *g = discovered;
-                            g.percent = pct;
-                            for m in &mut g.monitors {
-                                m.percent = pct;
+                    }
+                    None => {
+                        if monitors.is_empty() {
+                            // Lazy discover on first wheel/slider use
+                            let discovered = query_brightness_sync();
+                            for m in &discovered.monitors {
+                                let _ = apply_monitor_brightness(&m.backend, pct);
+                            }
+                            if let Ok(mut g) = cache().lock() {
+                                *g = discovered;
+                                g.percent = pct;
+                                for m in &mut g.monitors {
+                                    m.percent = pct;
+                                }
+                            }
+                        } else {
+                            for m in &monitors {
+                                let _ = apply_monitor_brightness(&m.backend, pct);
                             }
                         }
-                    } else {
-                        for m in &monitors {
-                            let _ = apply_monitor_brightness(&m.backend, pct);
-                        }
                     }
                 }
             }
-        }
-        SETTER_RUNNING.store(false, Ordering::Release);
-        // Handle narrow race if another drag landed just before SETTER_RUNNING cleared
-        if PENDING_SET.load(Ordering::SeqCst) >= 0 {
-            let latest = PENDING_SET.load(Ordering::SeqCst);
-            if latest >= 0 {
-                let pct = (latest & 0xFF) as u8;
-                let idx_code = (latest >> 8) as usize;
-                let t = if idx_code == 0 { None } else { Some(idx_code - 1) };
-                set_brightness_async(t, pct, HWND(raw_hwnd as *mut _));
-                return;
+            SETTER_RUNNING.store(false, Ordering::SeqCst);
+            // Re-enter cleanly in-place if a fresh slider drag arrived right before clearing
+            // `SETTER_RUNNING` — NEVER clobber `PENDING_SET` or `SNAPSHOT_CACHE` with a stale value!
+            if PENDING_SET.load(Ordering::SeqCst) >= 0
+                && SETTER_RUNNING
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                continue;
             }
+            break;
         }
         post_updated(raw_hwnd);
     });

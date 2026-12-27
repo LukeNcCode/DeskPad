@@ -30,7 +30,8 @@ use windows::Win32::Foundation::{
 use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDriveTypeW,
-    GetFileInformationByHandle, GetLogicalDriveStringsW, GetVolumeInformationW, OPEN_EXISTING,
+    GetFileInformationByHandle, GetFileSizeEx, GetLogicalDriveStringsW, GetVolumeInformationW,
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{
@@ -44,7 +45,10 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
+use crate::win32_util;
+
 const DRIVE_FIXED: u32 = 3;
+const MAX_INDEX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const FRN_INDEX_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 const FLAG_IS_DIR: u16 = 0x0001;
 
@@ -181,12 +185,57 @@ impl Drop for MappedNtfsIndex {
     }
 }
 
+fn is_on_local_fixed_drive(path: &Path) -> bool {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        return false;
+    };
+    let s = abs.to_string_lossy();
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        return false;
+    }
+    let root: [u16; 4] = [bytes[0].to_ascii_uppercase() as u16, b':' as u16, b'\\' as u16, 0];
+    unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) == DRIVE_FIXED }
+}
+
+fn is_safe_path_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && !seg.bytes().any(|b| matches!(b, b'\\' | b'/' | b':' | b'"' | 0))
+}
+
+fn atomic_replace_file(src: &Path, dst: &Path) -> bool {
+    if win32_util::is_reparse_point(src) || win32_util::is_reparse_point(dst) {
+        return false;
+    }
+    let src_w = win32_util::path_to_wide(src);
+    let dst_w = win32_util::path_to_wide(dst);
+    unsafe {
+        MoveFileExW(
+            PCWSTR(src_w.as_ptr()),
+            PCWSTR(dst_w.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+        .is_ok()
+    }
+}
+
 impl MappedNtfsIndex {
     pub fn open(path: &Path) -> Option<Self> {
-        let meta = fs::metadata(path).ok()?;
-        let file_len = usize::try_from(meta.len()).ok()?;
-        if file_len < HEADER_BYTES {
+        // Reject symlinks/reparse points and non-fixed drives (prevents EXCEPTION_IN_PAGE_ERROR
+        // crashes on network/removable storage and arbitrary file mmap redirects).
+        if win32_util::is_reparse_point(path) || !is_on_local_fixed_drive(path) {
             return None;
+        }
+        if let Some(parent) = path.parent() {
+            if win32_util::is_reparse_point(parent) {
+                return None;
+            }
         }
         let wide: Vec<u16> = path
             .as_os_str()
@@ -207,6 +256,22 @@ impl MappedNtfsIndex {
             if file_handle.is_invalid() {
                 return None;
             }
+            // Query exact size on the opened handle (eliminates metadata -> CreateFileW TOCTOU!)
+            let mut size_i64: i64 = 0;
+            if GetFileSizeEx(file_handle, &mut size_i64).is_err()
+                || size_i64 < HEADER_BYTES as i64
+                || (size_i64 as u64) > MAX_INDEX_FILE_BYTES
+            {
+                let _ = CloseHandle(file_handle);
+                return None;
+            }
+            let file_len = match usize::try_from(size_i64 as u64) {
+                Ok(n) => n,
+                Err(_) => {
+                    let _ = CloseHandle(file_handle);
+                    return None;
+                }
+            };
             let map_handle = match CreateFileMappingW(
                 file_handle,
                 None,
@@ -363,10 +428,11 @@ impl MappedNtfsIndex {
         &b[self.names_offset + s..self.names_offset + e]
     }
 
-    /// O(depth) zero-HashMap path reconstruction straight from the read-only mmap view.
+    /// O(depth) zero-HashMap path reconstruction straight from the read-only mmap view,
+    /// validating every drive letter and path segment against tampering/traversal!
     fn reconstruct_path(&self, e: EntryRec) -> Option<(PathBuf, String)> {
         let leaf = std::str::from_utf8(self.name_bytes(e.name_off, e.name_len)).ok()?;
-        if leaf.is_empty() {
+        if !is_safe_path_segment(leaf) {
             return None;
         }
         let mut parts: Vec<&str> = Vec::with_capacity(10);
@@ -379,12 +445,19 @@ impl MappedNtfsIndex {
             let d = self.dir_at(cur_dir)?;
             if d.parent_dir_id == u32::MAX {
                 if (d.vol_idx as usize) < self.vol_count {
-                    drive = self.vol_drive_letter(d.vol_idx as usize);
+                    let cand = self.vol_drive_letter(d.vol_idx as usize);
+                    if !cand.is_ascii_alphabetic() {
+                        return None;
+                    }
+                    drive = cand.to_ascii_uppercase();
                     reached_root = true;
                 }
                 break;
             }
             let seg = std::str::from_utf8(self.name_bytes(d.name_off, d.name_len)).ok()?;
+            if !is_safe_path_segment(seg) {
+                return None;
+            }
             parts.push(seg);
             if d.parent_dir_id as usize == cur_dir {
                 break;
@@ -653,6 +726,7 @@ pub struct FileIndexManager {
     status: AtomicU8,
     entry_count: AtomicUsize,
     epoch: AtomicU64,
+    is_open: AtomicBool,
     sync_in_flight: AtomicBool,
     last_sync_at: RwLock<Option<Instant>>,
 }
@@ -666,6 +740,7 @@ impl FileIndexManager {
             status: AtomicU8::new(IndexStatus::Unloaded as u8),
             entry_count: AtomicUsize::new(0),
             epoch: AtomicU64::new(0),
+            is_open: AtomicBool::new(false),
             sync_in_flight: AtomicBool::new(false),
             last_sync_at: RwLock::new(None),
         })
@@ -682,24 +757,27 @@ impl FileIndexManager {
     /// Maps existing `file_index.bin` immediately (~0.1ms, 0 MB private heap) and kicks off an
     /// out-of-process `--index-sync` check in the background if stale or missing.
     pub fn ensure_loaded_async(self: &Arc<Self>, notify_hwnd: HWND, notify_msg: u32) {
+        self.is_open.store(true, Ordering::Release);
         let my_epoch = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
 
         // 1. Instant 0.1ms read-only mmap if cache already exists on disk!
         let mut have_mapped = self.mapped.read().map(|g| g.is_some()).unwrap_or(false);
         if !have_mapped {
-            // If a finished staging file was left behind while closed, swap it in first!
-            if self.staging_path.is_file() {
-                let _ = fs::remove_file(&self.cache_path);
-                let _ = fs::rename(&self.staging_path, &self.cache_path);
-            }
-            if let Some(m) = MappedNtfsIndex::open(&self.cache_path) {
-                let cnt = m.entry_count();
-                if let Ok(mut g) = self.mapped.write() {
-                    *g = Some(m);
+            if let Ok(mut g) = self.mapped.write() {
+                if g.is_none() {
+                    if self.staging_path.is_file() {
+                        let _ = atomic_replace_file(&self.staging_path, &self.cache_path);
+                    }
+                    if let Some(m) = MappedNtfsIndex::open(&self.cache_path) {
+                        let cnt = m.entry_count();
+                        *g = Some(m);
+                        self.entry_count.store(cnt, Ordering::Relaxed);
+                        self.status.store(IndexStatus::Ready as u8, Ordering::Release);
+                        have_mapped = true;
+                    }
+                } else {
+                    have_mapped = true;
                 }
-                self.entry_count.store(cnt, Ordering::Relaxed);
-                self.status.store(IndexStatus::Ready as u8, Ordering::Release);
-                have_mapped = true;
             }
         }
 
@@ -740,15 +818,14 @@ impl FileIndexManager {
 
             match code {
                 EXIT_CODE_UPDATED => {
-                    // Atomically unmap old view -> swap staging -> remap ONLY if Spotlight still open!
-                    let still_open = mgr.epoch.load(Ordering::Acquire) == my_epoch;
+                    // Atomically unmap old view -> swap staging -> remap whenever Spotlight is
+                    // currently open (even across a close+reopen race that bumped `epoch`!).
                     if let Ok(mut g) = mgr.mapped.write() {
-                        *g = None; // release file handle before rename
+                        *g = None; // release file handle before atomic swap
                         if mgr.staging_path.is_file() {
-                            let _ = fs::remove_file(&mgr.cache_path);
-                            let _ = fs::rename(&mgr.staging_path, &mgr.cache_path);
+                            let _ = atomic_replace_file(&mgr.staging_path, &mgr.cache_path);
                         }
-                        if still_open {
+                        if mgr.is_open.load(Ordering::Acquire) {
                             if let Some(fresh) = MappedNtfsIndex::open(&mgr.cache_path) {
                                 let cnt = fresh.entry_count();
                                 *g = Some(fresh);
@@ -779,7 +856,10 @@ impl FileIndexManager {
                 }
             }
 
-            if mgr.epoch.load(Ordering::Acquire) == my_epoch && hwnd_raw != 0 {
+            if (mgr.epoch.load(Ordering::Acquire) == my_epoch
+                || mgr.is_open.load(Ordering::Acquire))
+                && hwnd_raw != 0
+            {
                 unsafe {
                     let _ = PostMessageW(
                         HWND(hwnd_raw as *mut _),
@@ -805,6 +885,7 @@ impl FileIndexManager {
     /// Immediately unmaps `file_index.bin` (`UnmapViewOfFile` + `CloseHandle`) so 100% of file
     /// index working-set pages are released back to Windows with ZERO heap residue!
     pub fn unload_immediately(&self) {
+        self.is_open.store(false, Ordering::Release);
         self.epoch.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut g) = self.mapped.write() {
             *g = None;
@@ -994,12 +1075,14 @@ fn volume_has_structural_usn_changes(handle: HANDLE, vol: &VolumeState) -> bool 
             off += rec_len;
         }
         if next_usn <= cur_usn || next_usn >= live.NextUsn {
-            break;
+            return false;
         }
         cur_usn = next_usn;
         read_data.StartUsn = cur_usn;
     }
-    false
+    // Exhausted the 32-chunk (512 KB) USN cap while still behind `live.NextUsn`: trigger a fresh
+    // rebuild instead of returning `false`, which would freeze `next_usn` permanently!
+    true
 }
 
 /// Temporary builder used ONLY inside the short-lived `--index-sync` process (and unit tests).
@@ -1287,9 +1370,17 @@ impl CompactV2Builder {
             write_pad(&mut w, names_offset - entries_end)?;
             w.write_all(&self.names_utf8)?;
             w.flush()?;
+            w.into_inner()
+                .map_err(|e| e.into_error())?
+                .sync_all()?;
         }
-        let _ = fs::remove_file(path);
-        fs::rename(&tmp, path)?;
+        if !atomic_replace_file(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "atomic index replace failed",
+            ));
+        }
         Ok(())
     }
 }
@@ -1372,7 +1463,11 @@ fn scan_volume_raw(
         if (bytes_ret as usize) <= 8 {
             break;
         }
-        med.StartFileReferenceNumber = raw_u64[0];
+        let next_start = raw_u64[0];
+        if next_start <= med.StartFileReferenceNumber && med.StartFileReferenceNumber != 0 {
+            break;
+        }
+        med.StartFileReferenceNumber = next_start;
 
         let bytes = unsafe {
             std::slice::from_raw_parts(raw_u64.as_ptr() as *const u8, bytes_ret as usize)
@@ -1935,5 +2030,19 @@ mod tests {
         // Dropping MappedNtfsIndex must immediately unmap & close the file so deletion succeeds!
         fs::remove_file(&file).expect("file must be unlocked immediately after drop");
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn path_segment_validator_rejects_traversal_streams_and_control_chars() {
+        assert!(is_safe_path_segment("Report_2026.pdf"));
+        assert!(is_safe_path_segment("2026年度报告.docx"));
+        assert!(!is_safe_path_segment(""));
+        assert!(!is_safe_path_segment("."));
+        assert!(!is_safe_path_segment(".."));
+        assert!(!is_safe_path_segment("foo/bar"));
+        assert!(!is_safe_path_segment(r"foo\bar"));
+        assert!(!is_safe_path_segment("ads.txt:Zone.Identifier"));
+        assert!(!is_safe_path_segment("evil\"arg"));
+        assert!(!is_safe_path_segment("nul\0byte"));
     }
 }

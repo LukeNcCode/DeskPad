@@ -1,5 +1,5 @@
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,8 +18,16 @@ use windows::Win32::Networking::WinHttp::{
     WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
     WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
 };
+use windows::Win32::Storage::FileSystem::{
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL, WM_APP};
+
+use crate::win32_util;
+
+const MIN_INSTALLER_SIZE: u64 = 512 * 1024;
+const MAX_INSTALLER_SIZE: u64 = 200 * 1024 * 1024;
 
 /// Posted to `dock_hwnd` whenever auto-update check/download/install state changes.
 pub const WM_UPDATE_STATE_CHANGED: u32 = WM_APP + 57;
@@ -60,6 +68,7 @@ pub enum UpdatePhase {
         download_url: String,
         asset_name: String,
         size_bytes: u64,
+        sha256: Option<String>,
         via_node: String,
     },
     Downloading {
@@ -71,6 +80,7 @@ pub enum UpdatePhase {
     ReadyToInstall {
         version: String,
         installer_path: PathBuf,
+        sha256: String,
     },
     Installing {
         version: String,
@@ -198,17 +208,25 @@ fn notify(hwnd: HWND) {
 /// Removes leftover `.part` or old downloaded installers from `%LOCALAPPDATA%\DeskPad\Updates\`.
 pub fn cleanup_old_installers() {
     let dir = updates_dir();
+    if win32_util::is_reparse_point(&dir) {
+        return;
+    }
     let Ok(rd) = fs::read_dir(&dir) else {
         return;
     };
     for entry in rd.flatten() {
         let p = entry.path();
+        if win32_util::is_reparse_point(&p) || p.is_dir() {
+            continue;
+        }
         let name = p
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if name.ends_with(".part") || (name.starts_with("deskpad-setup-") && name.ends_with(".exe")) {
+        let is_ours = name.starts_with("deskpad-setup-")
+            && (name.ends_with(".exe") || name.ends_with(".exe.part") || name.ends_with(".part"));
+        if is_ours {
             let _ = fs::remove_file(&p);
         }
     }
@@ -248,6 +266,7 @@ pub fn check_for_updates_async(notify_hwnd: HWND, silent: bool) {
                             download_url: rel.download_url,
                             asset_name: rel.asset_name,
                             size_bytes: rel.size_bytes,
+                            sha256: rel.sha256,
                             via_node: node_name,
                         },
                         Some(prefix),
@@ -292,6 +311,7 @@ pub fn download_and_install_async(notify_hwnd: HWND) {
         UpdatePhase::ReadyToInstall {
             version,
             installer_path,
+            sha256,
         } if installer_path.exists() && !check_is_stale => {
             update_phase(
                 notify_hwnd,
@@ -300,10 +320,10 @@ pub fn download_and_install_async(notify_hwnd: HWND) {
                 },
                 None,
             );
-            if !launch_installer(&installer_path) {
+            if !launch_installer(&installer_path, &sha256) {
                 update_phase(
                     notify_hwnd,
-                    UpdatePhase::Error("启动安装程序失败，请重试".to_string()),
+                    UpdatePhase::Error("安装包完整性校验或启动失败，请重试".to_string()),
                     None,
                 );
             }
@@ -312,6 +332,7 @@ pub fn download_and_install_async(notify_hwnd: HWND) {
         UpdatePhase::ReadyToInstall {
             version,
             installer_path,
+            sha256,
         } => {
             if IN_FLIGHT
                 .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -332,6 +353,7 @@ pub fn download_and_install_async(notify_hwnd: HWND) {
                             &fresh.download_url,
                             &fresh.asset_name,
                             fresh.size_bytes,
+                            fresh.sha256.as_deref(),
                             Some(fresh_pref.as_str()),
                         );
                         IN_FLIGHT.store(false, Ordering::SeqCst);
@@ -346,10 +368,10 @@ pub fn download_and_install_async(notify_hwnd: HWND) {
                         },
                         None,
                     );
-                    if !launch_installer(&installer_path) {
+                    if !launch_installer(&installer_path, &sha256) {
                         update_phase(
                             hwnd,
-                            UpdatePhase::Error("启动安装程序失败，请重试".to_string()),
+                            UpdatePhase::Error("安装包完整性校验或启动失败，请重试".to_string()),
                             None,
                         );
                     }
@@ -360,6 +382,7 @@ pub fn download_and_install_async(notify_hwnd: HWND) {
                         &fresh.download_url,
                         &fresh.asset_name,
                         fresh.size_bytes,
+                        fresh.sha256.as_deref(),
                         Some(fresh_pref.as_str()).or(preferred.as_deref()),
                     );
                 } else {
@@ -377,6 +400,7 @@ pub fn download_and_install_async(notify_hwnd: HWND) {
             mut download_url,
             mut asset_name,
             mut size_bytes,
+            mut sha256,
             ..
         } => {
             if IN_FLIGHT
@@ -389,8 +413,6 @@ pub fn download_and_install_async(notify_hwnd: HWND) {
             let raw_hwnd = notify_hwnd.0 as isize;
             std::thread::spawn(move || {
                 let hwnd = HWND(raw_hwnd as *mut _);
-                // If cached Available metadata is >15s old, do a fast parallel refresh so clicking
-                // "立即更新" jumps straight to the newest published version in a single install!
                 if check_is_stale {
                     update_phase(hwnd, UpdatePhase::Checking, None);
                     if let Ok((fresh, _node, fresh_pref)) = fetch_latest_release() {
@@ -399,6 +421,7 @@ pub fn download_and_install_async(notify_hwnd: HWND) {
                             download_url = fresh.download_url;
                             asset_name = fresh.asset_name;
                             size_bytes = fresh.size_bytes;
+                            sha256 = fresh.sha256;
                             preferred = Some(fresh_pref);
                         }
                     }
@@ -409,6 +432,7 @@ pub fn download_and_install_async(notify_hwnd: HWND) {
                     &download_url,
                     &asset_name,
                     size_bytes,
+                    sha256.as_deref(),
                     preferred.as_deref(),
                 );
                 IN_FLIGHT.store(false, Ordering::SeqCst);
@@ -426,6 +450,7 @@ fn run_download_and_launch(
     download_url: &str,
     asset_name: &str,
     size_bytes: u64,
+    expected_sha256: Option<&str>,
     preferred: Option<&str>,
 ) {
     match download_installer_with_mirrors(
@@ -434,9 +459,10 @@ fn run_download_and_launch(
         download_url,
         asset_name,
         size_bytes,
+        expected_sha256,
         preferred,
     ) {
-        Ok(installer_path) => {
+        Ok((installer_path, verified_sha256)) => {
             update_phase_with_time(
                 hwnd,
                 UpdatePhase::Installing {
@@ -445,12 +471,13 @@ fn run_download_and_launch(
                 None,
                 true,
             );
-            if !launch_installer(&installer_path) {
+            if !launch_installer(&installer_path, &verified_sha256) {
                 update_phase(
                     hwnd,
                     UpdatePhase::ReadyToInstall {
                         version: version.to_string(),
                         installer_path,
+                        sha256: verified_sha256,
                     },
                     None,
                 );
@@ -468,6 +495,7 @@ struct ReleaseInfo {
     asset_name: String,
     download_url: String,
     size_bytes: u64,
+    sha256: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -478,6 +506,8 @@ struct GhReleaseJson {
     draft: bool,
     #[serde(default)]
     prerelease: bool,
+    #[serde(default)]
+    body: String,
     #[serde(default)]
     assets: Vec<GhAssetJson>,
 }
@@ -490,6 +520,51 @@ struct GhAssetJson {
     browser_download_url: String,
     #[serde(default)]
     size: u64,
+    /// Native GitHub Release asset digest field (e.g. `"sha256:abcdef..."`).
+    #[serde(default)]
+    digest: Option<String>,
+}
+
+/// Strictly validates that a download URL points over HTTPS to the official DeskPad GitHub
+/// Releases path (defeating mirror URL injection & `http://` downgrade attacks).
+fn is_trusted_release_download_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    let expected_prefix = format!(
+        "https://github.com/{}/releases/download/",
+        GITHUB_REPO.to_ascii_lowercase()
+    );
+    lower.starts_with(&expected_prefix)
+        && !lower.contains("..")
+        && !lower.contains('@')
+        && !lower.contains('\\')
+}
+
+fn parse_sha256_token(raw: &str) -> Option<String> {
+    let hex = raw
+        .trim()
+        .strip_prefix("sha256:")
+        .or_else(|| raw.trim().strip_prefix("SHA256:"))
+        .unwrap_or(raw.trim());
+    if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(hex.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn extract_sha256_from_body(body: &str, asset_name: &str) -> Option<String> {
+    let asset_lower = asset_name.to_ascii_lowercase();
+    for line in body.lines() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("sha256") || lower.contains(&asset_lower) {
+            for token in line.split(|c: char| c.is_whitespace() || matches!(c, '`' | '|' | ',' | ';')) {
+                if let Some(h) = parse_sha256_token(token) {
+                    return Some(h);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn build_mirrored_url(prefix: &str, raw_url: &str) -> String {
@@ -528,20 +603,29 @@ fn extract_release_info(parsed: &GhReleaseJson) -> Result<ReleaseInfo, String> {
                 .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
         })
         .ok_or_else(|| "最新发布中未找到安装程序".to_string())?;
-    if asset.browser_download_url.is_empty() {
-        return Err("最新发布缺少下载地址".to_string());
+    if !is_trusted_release_download_url(&asset.browser_download_url) {
+        return Err("更新下载地址未通过安全校验".to_string());
     }
+    if asset.size > 0 && (asset.size < MIN_INSTALLER_SIZE || asset.size > MAX_INSTALLER_SIZE) {
+        return Err("安装包大小超出安全范围".to_string());
+    }
+    let sha256 = asset
+        .digest
+        .as_deref()
+        .and_then(parse_sha256_token)
+        .or_else(|| extract_sha256_from_body(&parsed.body, &asset.name));
     Ok(ReleaseInfo {
         version,
         asset_name: asset.name.clone(),
         download_url: asset.browser_download_url.clone(),
         size_bytes: asset.size,
+        sha256,
     })
 }
 
 /// Parses either a single GitHub Release JSON object (`/releases/latest`) OR an array of releases
 /// (`/releases?per_page=10`), always returning the strictly highest non-draft, non-prerelease
-/// semver release that carries an `.exe` setup installer.
+/// semver release that carries an `.exe` setup installer from the official GitHub repo.
 fn parse_release_json(body: &str) -> Result<ReleaseInfo, String> {
     let trimmed = body.trim_start();
     if trimmed.starts_with('[') {
@@ -567,20 +651,81 @@ fn parse_release_json(body: &str) -> Result<ReleaseInfo, String> {
     }
 }
 
-/// Picks the strictly highest semver release across all responding mirror/direct nodes, so a stale
-/// CDN edge cache (e.g. returning `v4.9.0` while `v4.9.2` is live) can NEVER force step-by-step
-/// upgrades! Ties break by preferring earlier `node_idx` (China acceleration nodes first).
+/// Anti-hijack release selection across GitHub Direct + China mirrors:
+/// 1. When **GitHub Direct** (`prefix == ""`) responds, it is the single source of truth — an
+///    untrusted mirror can NEVER override GitHub Direct by returning a fake higher version!
+///    A China mirror is still selected as the preferred download node if it agrees on the exact
+///    `(version, download_url, size_bytes)`.
+/// 2. When GitHub Direct is unreachable (e.g. mainland China without VPN) and 2+ mirrors respond,
+///    require independent mirror quorum (`>= 2` mirrors agreeing on exact `(version, download_url,
+///    size_bytes)`) so a single compromised mirror cannot hijack updates with a fake semver.
 fn select_highest_release(
     candidates: Vec<(ReleaseInfo, String, String, usize)>,
 ) -> Option<(ReleaseInfo, String, String)> {
-    candidates
+    let valid: Vec<(ReleaseInfo, String, String, usize)> = candidates
         .into_iter()
-        .filter_map(|(info, node, pref, idx)| {
-            let sv = parse_semver(&info.version)?;
-            Some((sv, idx, info, node, pref))
+        .filter(|(info, _, _, _)| {
+            parse_semver(&info.version).is_some()
+                && is_trusted_release_download_url(&info.download_url)
         })
-        .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)))
-        .map(|(_, _, info, node, pref)| (info, node, pref))
+        .collect();
+    if valid.is_empty() {
+        return None;
+    }
+
+    // 1. Authoritative GitHub Direct path (immune to mirror version spoofing!)
+    if let Some((direct_info, direct_node, direct_pref, _)) =
+        valid.iter().find(|(_, _, pref, _)| pref.is_empty())
+    {
+        // Prefer the fastest China acceleration mirror that agrees exactly with GitHub Direct
+        let matching_mirror = valid
+            .iter()
+            .filter(|(info, _, pref, _)| {
+                !pref.is_empty()
+                    && info.version == direct_info.version
+                    && info.download_url == direct_info.download_url
+                    && info.size_bytes == direct_info.size_bytes
+            })
+            .min_by_key(|(_, _, _, idx)| *idx);
+        if let Some((_, m_node, m_pref, _)) = matching_mirror {
+            return Some((direct_info.clone(), m_node.clone(), m_pref.clone()));
+        }
+        return Some((direct_info.clone(), direct_node.clone(), direct_pref.clone()));
+    }
+
+    // 2. GitHub Direct unreachable: require quorum (>= 2 mirrors agree) when multiple mirrors answered
+    let mut best_quorum: Option<((u32, u32, u32), usize, ReleaseInfo, String, String)> = None;
+    for (info, node, pref, idx) in &valid {
+        let agree_count = valid
+            .iter()
+            .filter(|(other, _, _, _)| {
+                other.version == info.version
+                    && other.download_url == info.download_url
+                    && other.size_bytes == info.size_bytes
+            })
+            .count();
+        if agree_count >= 2 {
+            if let Some(sv) = parse_semver(&info.version) {
+                let take = best_quorum
+                    .as_ref()
+                    .map(|(bsv, bidx, _, _, _)| sv > *bsv || (sv == *bsv && *idx < *bidx))
+                    .unwrap_or(true);
+                if take {
+                    best_quorum = Some((sv, *idx, info.clone(), node.clone(), pref.clone()));
+                }
+            }
+        }
+    }
+    if let Some((_, _, info, node, pref)) = best_quorum {
+        return Some((info, node, pref));
+    }
+
+    // Only allow a lone single-mirror response if literally only 1 mirror answered (no disagreement)
+    if valid.len() == 1 {
+        let (info, node, pref, _) = valid.into_iter().next().unwrap();
+        return Some((info, node, pref));
+    }
+    None
 }
 
 enum NodeProbeOutcome {
@@ -702,21 +847,31 @@ fn download_installer_with_mirrors(
     raw_download_url: &str,
     asset_name: &str,
     expected_size: u64,
+    expected_sha256: Option<&str>,
     preferred_prefix: Option<&str>,
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, String), String> {
+    if !is_trusted_release_download_url(raw_download_url) {
+        return Err("更新下载地址未通过安全校验".to_string());
+    }
     let dir = updates_dir();
     let _ = fs::create_dir_all(&dir);
+    if win32_util::is_reparse_point(&dir) {
+        return Err("更新缓存目录异常（符号链接）".to_string());
+    }
     let safe_name: String = asset_name
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
         .collect();
-    let final_name = if safe_name.to_ascii_lowercase().ends_with(".exe") {
+    let final_name = if safe_name.to_ascii_lowercase().starts_with("deskpad-setup-")
+        && safe_name.to_ascii_lowercase().ends_with(".exe")
+        && !safe_name.contains("..")
+    {
         safe_name
     } else {
         format!("DeskPad-Setup-{}.exe", version)
     };
     let final_path = dir.join(&final_name);
-    let part_path = dir.join(format!("{}.part", final_name));
+    let part_path = dir.join(format!("{}.{}.part", final_name, std::process::id()));
 
     let nodes = build_download_node_order(preferred_prefix);
     for (node_name, prefix) in nodes {
@@ -732,10 +887,11 @@ fn download_installer_with_mirrors(
             },
             None,
         );
-        if winhttp_download_pe_file(
+        if let Ok(actual_sha256) = winhttp_download_pe_file(
             &url,
             &part_path,
             expected_size,
+            expected_sha256,
             |downloaded, total| {
                 update_phase(
                     notify_hwnd,
@@ -748,21 +904,85 @@ fn download_installer_with_mirrors(
                     None,
                 );
             },
-        )
-        .is_ok()
-        {
-            let _ = fs::remove_file(&final_path);
-            if fs::rename(&part_path, &final_path).is_ok() {
-                return Ok(final_path);
+        ) {
+            if win32_util::is_reparse_point(&final_path) {
+                let _ = fs::remove_file(&part_path);
+                return Err("更新目标路径异常".to_string());
+            }
+            let src_w = win32_util::path_to_wide(&part_path);
+            let dst_w = win32_util::path_to_wide(&final_path);
+            let moved = unsafe {
+                MoveFileExW(
+                    PCWSTR(src_w.as_ptr()),
+                    PCWSTR(dst_w.as_ptr()),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+                .is_ok()
+            };
+            if moved {
+                return Ok((final_path, actual_sha256));
             }
         }
         let _ = fs::remove_file(&part_path);
     }
 
-    Err("所有加速节点下载失败，请稍后重试".to_string())
+    Err("所有加速节点下载或完整性校验失败，请稍后重试".to_string())
 }
 
-fn launch_installer(installer_path: &Path) -> bool {
+fn verify_pe_and_sha256_file(path: &Path, expected_sha256: &str) -> bool {
+    if win32_util::is_reparse_point(path) {
+        return false;
+    }
+    if let Some(parent) = path.parent() {
+        if win32_util::is_reparse_point(parent) {
+            return false;
+        }
+    }
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = f.metadata() else {
+        return false;
+    };
+    let len = meta.len();
+    if !(MIN_INSTALLER_SIZE..=MAX_INSTALLER_SIZE).contains(&len) {
+        return false;
+    }
+    let mut header = Vec::with_capacity(4096);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 32 * 1024];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if header.len() < 4096 {
+                    let take = (4096 - header.len()).min(n);
+                    header.extend_from_slice(&buf[..take]);
+                }
+                hasher.update(&buf[..n]);
+            }
+            Err(_) => return false,
+        }
+    }
+    if !is_valid_pe_header(&header) {
+        return false;
+    }
+    hasher.finalize_hex().eq_ignore_ascii_case(expected_sha256)
+}
+
+fn is_valid_pe_header(head: &[u8]) -> bool {
+    if head.len() < 64 || &head[0..2] != b"MZ" {
+        return false;
+    }
+    let pe_off = u32::from_le_bytes([head[60], head[61], head[62], head[63]]) as usize;
+    pe_off >= 64 && pe_off + 4 <= head.len() && &head[pe_off..pe_off + 4] == b"PE\0\0"
+}
+
+fn launch_installer(installer_path: &Path, expected_sha256: &str) -> bool {
+    // Re-verify PE structure and SHA-256 right before execution to defeat local TOCTOU tampering!
+    if !verify_pe_and_sha256_file(installer_path, expected_sha256) {
+        return false;
+    }
     let file_w: Vec<u16> = installer_path
         .as_os_str()
         .encode_wide()
@@ -788,6 +1008,7 @@ fn launch_installer(installer_path: &Path) -> bool {
 }
 
 /// Parses a `semver` string like `"v4.7.6"`, `"4.7.6"`, or `"4.8.0-beta.1"` into `(major, minor, patch)`.
+/// Rejects malformed 4+ segment strings like `"1.2.3.4"`.
 pub fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
     let core = raw
         .trim()
@@ -798,6 +1019,9 @@ pub fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
     let major = parts.next()?.parse::<u32>().ok()?;
     let minor = parts.next().unwrap_or("0").parse::<u32>().ok()?;
     let patch = parts.next().unwrap_or("0").parse::<u32>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
     Some((major, minor, patch))
 }
 
@@ -808,28 +1032,23 @@ pub fn is_newer_version(current: &str, remote: &str) -> bool {
     }
 }
 
+/// Strictly parses `https://` URLs ONLY — rejects plaintext `http://` to prevent MITM downgrade.
 fn parse_http_url(url: &str) -> Option<(bool, String, u16, String)> {
-    let (secure, rest) = if let Some(r) = url.strip_prefix("https://") {
-        (true, r)
-    } else if let Some(r) = url.strip_prefix("http://") {
-        (false, r)
-    } else {
-        return None;
-    };
+    let rest = url.strip_prefix("https://")?;
     let (authority, path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], rest[idx..].to_string()),
         None => (rest, "/".to_string()),
     };
-    if authority.is_empty() {
+    if authority.is_empty() || authority.contains('@') {
         return None;
     }
-    let default_port = if secure { 443 } else { 80 };
+    let default_port = 443u16;
     let (host, port) = match authority.rfind(':') {
         Some(idx) if !authority[idx + 1..].is_empty() => {
             if let Ok(p) = authority[idx + 1..].parse::<u16>() {
                 (authority[..idx].to_string(), p)
             } else {
-                (authority.to_string(), default_port)
+                return None;
             }
         }
         _ => (authority.to_string(), default_port),
@@ -837,7 +1056,132 @@ fn parse_http_url(url: &str) -> Option<(bool, String, u16, String)> {
     if host.is_empty() {
         return None;
     }
-    Some((secure, host, port, path))
+    Some((true, host, port, path))
+}
+
+/// Self-contained FIPS 180-4 SHA-256 implementation (zero external crate dependencies).
+struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bits: u64,
+}
+
+impl Sha256 {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
+                0x1f83d9ab, 0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bits: 0,
+        }
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(Self::K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, delta) in self.state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bits = self.total_bits.wrapping_add((data.len() as u64) * 8);
+        if self.buf_len > 0 {
+            let need = 64 - self.buf_len;
+            let take = need.min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let blk = self.buf;
+                self.compress(&blk);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let blk: [u8; 64] = data[..64].try_into().unwrap();
+            self.compress(&blk);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finalize_hex(mut self) -> String {
+        let bit_len = self.total_bits;
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            let blk = self.buf;
+            self.compress(&blk);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let blk = self.buf;
+        self.compress(&blk);
+        let mut digest = [0u8; 32];
+        for (i, &w) in self.state.iter().enumerate() {
+            digest[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        win32_util::encode_hex(&digest)
+    }
 }
 
 fn to_wide_nul(s: &str) -> Vec<u16> {
@@ -1011,22 +1355,30 @@ fn winhttp_download_pe_file<F: FnMut(u64, u64)>(
     url: &str,
     dest_path: &Path,
     expected_size: u64,
+    expected_sha256: Option<&str>,
     mut on_progress: F,
-) -> Result<(), ()> {
+) -> Result<String, ()> {
     let (_s, _c, req, status, resp_len) =
         open_winhttp_request(url, 8000, "application/octet-stream", true)
             .or_else(|_| open_winhttp_request(url, 8000, "application/octet-stream", false))?;
     if status != 200 {
         return Err(());
     }
+    if resp_len > MAX_INSTALLER_SIZE {
+        return Err(());
+    }
 
     let total = if resp_len > 0 { resp_len } else { expected_size };
-    let mut file = File::create(dest_path).map_err(|_| ())?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest_path)
+        .map_err(|_| ())?;
     let mut buf = [0u8; 32 * 1024];
     let mut written: u64 = 0;
-    let mut header_checked = false;
-    let mut header_buf = [0u8; 2];
-    let mut header_fill = 0usize;
+    let mut header_buf = Vec::with_capacity(4096);
+    let mut mz_checked = false;
+    let mut hasher = Sha256::new();
     let mut last_cb = Instant::now();
 
     unsafe {
@@ -1047,22 +1399,22 @@ fn winhttp_download_pe_file<F: FnMut(u64, u64)>(
                 break;
             }
             let slice = &buf[..got as usize];
+            if written.saturating_add(got as u64) > MAX_INSTALLER_SIZE {
+                return Err(());
+            }
 
-            // Verify genuine Windows PE executable magic (`MZ`) immediately so broken mirror HTML
-            // error pages fail over instantaneously to the next China acceleration node!
-            if !header_checked {
-                let need = 2 - header_fill;
-                let take = need.min(slice.len());
-                header_buf[header_fill..header_fill + take].copy_from_slice(&slice[..take]);
-                header_fill += take;
-                if header_fill >= 2 {
-                    header_checked = true;
-                    if &header_buf != b"MZ" {
+            if header_buf.len() < 4096 {
+                let take = (4096 - header_buf.len()).min(slice.len());
+                header_buf.extend_from_slice(&slice[..take]);
+                if !mz_checked && header_buf.len() >= 2 {
+                    mz_checked = true;
+                    if &header_buf[0..2] != b"MZ" {
                         return Err(());
                     }
                 }
             }
 
+            hasher.update(slice);
             file.write_all(slice).map_err(|_| ())?;
             written += got as u64;
             if last_cb.elapsed() >= Duration::from_millis(120) {
@@ -1072,17 +1424,22 @@ fn winhttp_download_pe_file<F: FnMut(u64, u64)>(
         }
     }
 
-    file.flush().map_err(|_| ())?;
+    file.sync_all().map_err(|_| ())?;
     on_progress(written, total);
 
-    // Sanity check: valid DeskPad Inno Setup installer is always >= 512 KB, and matches expected size if known
-    if !header_checked || written < 512 * 1024 {
+    if !is_valid_pe_header(&header_buf) || written < MIN_INSTALLER_SIZE {
         return Err(());
     }
     if expected_size > 0 && written != expected_size {
         return Err(());
     }
-    Ok(())
+    let actual_sha = hasher.finalize_hex();
+    if let Some(exp) = expected_sha256 {
+        if !actual_sha.eq_ignore_ascii_case(exp) {
+            return Err(());
+        }
+    }
+    Ok(actual_sha)
 }
 
 #[cfg(test)]
@@ -1094,6 +1451,7 @@ mod tests {
         assert_eq!(parse_semver("4.7.6"), Some((4, 7, 6)));
         assert_eq!(parse_semver("v4.8.0"), Some((4, 8, 0)));
         assert_eq!(parse_semver("V5.0.1-rc.1"), Some((5, 0, 1)));
+        assert_eq!(parse_semver("1.2.3.4"), None);
         assert_eq!(parse_semver("not-a-version"), None);
 
         assert!(is_newer_version("4.7.6", "v4.7.7"));
@@ -1101,6 +1459,16 @@ mod tests {
         assert!(is_newer_version("4.7.6", "5.0.0"));
         assert!(!is_newer_version("4.7.6", "v4.7.6"));
         assert!(!is_newer_version("4.7.6", "v4.7.5"));
+    }
+
+    #[test]
+    fn sha256_matches_standard_test_vectors() {
+        let mut h = Sha256::new();
+        h.update(b"abc");
+        assert_eq!(
+            h.finalize_hex(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 
     #[test]
@@ -1118,7 +1486,8 @@ mod tests {
                 {
                     "name": "DeskPad-Setup-4.8.0.exe",
                     "browser_download_url": "https://github.com/LukeNcCode/DeskPad/releases/download/v4.8.0/DeskPad-Setup-4.8.0.exe",
-                    "size": 2450000
+                    "size": 2450000,
+                    "digest": "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
                 }
             ]
         }"#;
@@ -1126,6 +1495,10 @@ mod tests {
         assert_eq!(info.version, "4.8.0");
         assert_eq!(info.asset_name, "DeskPad-Setup-4.8.0.exe");
         assert_eq!(info.size_bytes, 2_450_000);
+        assert_eq!(
+            info.sha256.as_deref(),
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
         assert_eq!(
             build_mirrored_url("https://gh-proxy.com/", &info.download_url),
             "https://gh-proxy.com/https://github.com/LukeNcCode/DeskPad/releases/download/v4.8.0/DeskPad-Setup-4.8.0.exe"
@@ -1141,7 +1514,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_http_urls_cleanly() {
+    fn rejects_plaintext_http_and_untrusted_download_hosts() {
         assert_eq!(
             parse_http_url("https://gh-proxy.com/https://api.github.com/repos/a/b/releases/latest"),
             Some((
@@ -1151,44 +1524,45 @@ mod tests {
                 "/https://api.github.com/repos/a/b/releases/latest".to_string()
             ))
         );
-        assert_eq!(
-            parse_http_url("http://127.0.0.1:7897/test"),
-            Some((false, "127.0.0.1".to_string(), 7897, "/test".to_string()))
-        );
+        assert_eq!(parse_http_url("http://127.0.0.1:7897/test"), None);
+        assert!(!is_trusted_release_download_url("https://evil.example.com/DeskPad-Setup-9.9.9.exe"));
+        assert!(is_trusted_release_download_url(
+            "https://github.com/LukeNcCode/DeskPad/releases/download/v4.9.4/DeskPad-Setup-4.9.4.exe"
+        ));
     }
 
     #[test]
-    fn parses_releases_array_and_picks_strictly_highest_release_over_stale_mirrors() {
+    fn prevents_rogue_mirror_hijack_while_jumping_to_latest_verified_release() {
         let list_json = r#"[
             {
                 "tag_name": "v5.0.0",
                 "draft": true,
                 "prerelease": false,
-                "assets": [{"name": "DeskPad-Setup-5.0.0.exe", "browser_download_url": "https://example.com/5.0.0.exe", "size": 3000000}]
+                "assets": [{"name": "DeskPad-Setup-5.0.0.exe", "browser_download_url": "https://github.com/LukeNcCode/DeskPad/releases/download/v5.0.0/DeskPad-Setup-5.0.0.exe", "size": 3000000}]
             },
             {
                 "tag_name": "v4.9.5-beta.1",
                 "draft": false,
                 "prerelease": true,
-                "assets": [{"name": "DeskPad-Setup-4.9.5.exe", "browser_download_url": "https://example.com/4.9.5.exe", "size": 3000000}]
+                "assets": [{"name": "DeskPad-Setup-4.9.5.exe", "browser_download_url": "https://github.com/LukeNcCode/DeskPad/releases/download/v4.9.5/DeskPad-Setup-4.9.5.exe", "size": 3000000}]
             },
             {
                 "tag_name": "v4.9.1",
                 "draft": false,
                 "prerelease": false,
-                "assets": [{"name": "DeskPad-Setup-4.9.1.exe", "browser_download_url": "https://example.com/4.9.1.exe", "size": 3189783}]
+                "assets": [{"name": "DeskPad-Setup-4.9.1.exe", "browser_download_url": "https://github.com/LukeNcCode/DeskPad/releases/download/v4.9.1/DeskPad-Setup-4.9.1.exe", "size": 3189783}]
             },
             {
                 "tag_name": "v4.9.3",
                 "draft": false,
                 "prerelease": false,
-                "assets": [{"name": "DeskPad-Setup-4.9.3.exe", "browser_download_url": "https://example.com/4.9.3.exe", "size": 3192000}]
+                "assets": [{"name": "DeskPad-Setup-4.9.3.exe", "browser_download_url": "https://github.com/LukeNcCode/DeskPad/releases/download/v4.9.3/DeskPad-Setup-4.9.3.exe", "size": 3192000}]
             },
             {
                 "tag_name": "v4.9.2",
                 "draft": false,
                 "prerelease": false,
-                "assets": [{"name": "DeskPad-Setup-4.9.2.exe", "browser_download_url": "https://example.com/4.9.2.exe", "size": 3190944}]
+                "assets": [{"name": "DeskPad-Setup-4.9.2.exe", "browser_download_url": "https://github.com/LukeNcCode/DeskPad/releases/download/v4.9.2/DeskPad-Setup-4.9.2.exe", "size": 3190944}]
             }
         ]"#;
         let highest = parse_release_json(list_json).expect("releases array must pick highest stable release");
@@ -1199,17 +1573,27 @@ mod tests {
             asset_name: format!("DeskPad-Setup-{ver}.exe"),
             download_url: format!("https://github.com/LukeNcCode/DeskPad/releases/download/v{ver}/DeskPad-Setup-{ver}.exe"),
             size_bytes: 3_190_000,
+            sha256: None,
         };
-        // Stale mirror 0 returns 4.9.0, stale mirror 1 returns 4.9.1, fresh mirror 2 & direct return 4.9.3
-        // -> must jump straight to 4.9.3 AND prefer fast China mirror 2 over direct on tie!
+        // Rogue mirror 0 returns fake v9.9.9, direct (idx 4) returns real v4.9.3, mirror 2 agrees on v4.9.3
+        // -> MUST trust GitHub Direct (v4.9.3), reject rogue v9.9.9, and prefer agreeing China mirror 2!
         let picked = select_highest_release(vec![
-            (mk("4.9.0"), "GH-Proxy 加速".into(), "https://gh-proxy.com/".into(), 0),
+            (mk("9.9.9"), "GH-Proxy 加速".into(), "https://gh-proxy.com/".into(), 0),
             (mk("4.9.1"), "GH-Proxy 备用".into(), "https://gh-proxy.org/".into(), 1),
             (mk("4.9.3"), "GitHub 直连".into(), "".into(), 4),
             (mk("4.9.3"), "GH-Proxy 香港".into(), "https://hk.gh-proxy.com/".into(), 2),
         ])
-        .expect("must select a release");
+        .expect("must select authoritative release");
         assert_eq!(picked.0.version, "4.9.3");
         assert_eq!(picked.1, "GH-Proxy 香港");
+
+        // Without GitHub Direct: rogue lone mirror v9.9.9 MUST lose to quorum of 2 mirrors agreeing on v4.9.3!
+        let quorum = select_highest_release(vec![
+            (mk("9.9.9"), "GH-Proxy 加速".into(), "https://gh-proxy.com/".into(), 0),
+            (mk("4.9.3"), "GH-Proxy 备用".into(), "https://gh-proxy.org/".into(), 1),
+            (mk("4.9.3"), "GH-Proxy 香港".into(), "https://hk.gh-proxy.com/".into(), 2),
+        ])
+        .expect("must pick quorum release");
+        assert_eq!(quorum.0.version, "4.9.3");
     }
 }

@@ -275,13 +275,16 @@ fn hicon_to_pixels(hicon: HICON) -> Option<IconPixels> {
         if GetIconInfo(hicon, &mut info).is_err() {
             return None;
         }
+        // RAII guards guarantee `DeleteObject` runs on EVERY early return (zero GDI handle leaks!)
+        let color_bmp = crate::win32_util::OwnedHBitmap::new(info.hbmColor);
+        let mask_bmp = crate::win32_util::OwnedHBitmap::new(info.hbmMask);
 
-        let result = if !info.hbmColor.is_invalid() {
-            let mut color_px = hbitmap_to_pixels(info.hbmColor, false)?;
+        if color_bmp.is_valid() {
+            let mut color_px = hbitmap_to_pixels(color_bmp.raw(), false)?;
             // If all alpha bytes are zero (legacy 24-bit icon), reconstruct alpha from hbmMask
             let has_alpha = color_px.bgra.chunks_exact(4).any(|p| p[3] != 0);
-            if !has_alpha && !info.hbmMask.is_invalid() {
-                if let Some(mask_px) = hbitmap_to_pixels(info.hbmMask, false) {
+            if !has_alpha && mask_bmp.is_valid() {
+                if let Some(mask_px) = hbitmap_to_pixels(mask_bmp.raw(), false) {
                     if mask_px.width == color_px.width && mask_px.height == color_px.height {
                         for (c, m) in color_px
                             .bgra
@@ -300,20 +303,12 @@ fn hicon_to_pixels(hicon: HICON) -> Option<IconPixels> {
             }
             premultiply_bgra(&mut color_px.bgra);
             Some(color_px)
-        } else if !info.hbmMask.is_invalid() {
+        } else if mask_bmp.is_valid() {
             // Monochrome / mask-only HICON (no hbmColor): render cleanly via DrawIconEx onto a 32-bit DIB!
             draw_hicon_via_dib(hicon, 32)
         } else {
             None
-        };
-
-        if !info.hbmColor.is_invalid() {
-            let _ = DeleteObject(info.hbmColor);
         }
-        if !info.hbmMask.is_invalid() {
-            let _ = DeleteObject(info.hbmMask);
-        }
-        result
     }
 }
 
@@ -401,6 +396,10 @@ fn hbitmap_to_pixels(hbmp: HBITMAP, premultiply: bool) -> Option<IconPixels> {
 
         let w = bm.bmWidth as u32;
         let h = bm.bmHeight as u32;
+        if w > 16384 || h > 32768 {
+            return None;
+        }
+        let byte_len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
         let mut bi = BITMAPINFO::default();
         bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
         bi.bmiHeader.biWidth = w as i32;
@@ -409,12 +408,12 @@ fn hbitmap_to_pixels(hbmp: HBITMAP, premultiply: bool) -> Option<IconPixels> {
         bi.bmiHeader.biBitCount = 32;
         bi.bmiHeader.biCompression = BI_RGB.0;
 
-        let mut buf = vec![0u8; (w * h * 4) as usize];
+        let mut buf = vec![0u8; byte_len];
         let hdc = CreateCompatibleDC(None);
         if hdc.is_invalid() {
             return None;
         }
-        let old = SelectObject(hdc, hbmp);
+        // Per MSDN: `hbmp` MUST NOT be selected into `hdc` when calling `GetDIBits`!
         let lines = GetDIBits(
             hdc,
             hbmp,
@@ -424,7 +423,6 @@ fn hbitmap_to_pixels(hbmp: HBITMAP, premultiply: bool) -> Option<IconPixels> {
             &mut bi,
             DIB_RGB_COLORS,
         );
-        SelectObject(hdc, old);
         let _ = DeleteDC(hdc);
 
         if lines == 0 {

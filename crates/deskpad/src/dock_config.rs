@@ -103,7 +103,6 @@ impl PinnedDockApp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HotCornerAction {
-    Off,
     Launchpad,
     Spotlight,
     Screenshot,
@@ -111,6 +110,8 @@ pub enum HotCornerAction {
     ShowDesktop,
     TaskView,
     LockScreen,
+    #[serde(other)]
+    Off,
 }
 
 impl Default for HotCornerAction {
@@ -306,10 +307,11 @@ impl HotCornersConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeMode {
-    /// Adapts TopBar ink/glass to top-edge wallpaper/window brightness and panels to Windows theme.
-    Auto,
     Dark,
     Light,
+    /// Adapts TopBar ink/glass to top-edge wallpaper/window brightness and panels to Windows theme.
+    #[serde(other)]
+    Auto,
 }
 
 impl Default for ThemeMode {
@@ -519,8 +521,8 @@ impl DockConfig {
 
     pub fn load() -> Self {
         let path = Self::config_path();
-        if let Ok(text) = fs::read_to_string(&path) {
-            if let Ok(mut cfg) = serde_json::from_str::<DockConfig>(&text) {
+        match crate::persistence::load_json_with_backup::<DockConfig>(&path) {
+            crate::persistence::LoadOutcome::Loaded(mut cfg) => {
                 // Upgrade safety: migrate any legacy pins whose `launch_path` still points inside
                 // `%APPDATA%\...\User Pinned\TaskBar` into DeskPad's own isolated `DockPins\` folder.
                 if cfg.isolate_external_taskbar_pins() {
@@ -528,6 +530,12 @@ impl DockConfig {
                 }
                 return cfg;
             }
+            crate::persistence::LoadOutcome::Corrupt { .. }
+            | crate::persistence::LoadOutcome::IoError => {
+                // Never overwrite an existing/locked/corrupt user config with a first-run taskbar clone!
+                return Self::default();
+            }
+            crate::persistence::LoadOutcome::NotFound => {}
         }
         // First-run smart clone: clone user's existing Windows native Taskbar pinned apps
         // (in exact Win11 order, Win32 + UWP/Store) into DeskPad's own isolated backup directory!
@@ -625,9 +633,6 @@ impl DockConfig {
     }
 
     pub fn save_snapshot(path: &Path, source: &str, pinned: &[PinnedDockApp]) {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -637,34 +642,19 @@ impl DockConfig {
             source: source.to_string(),
             pinned: pinned.to_vec(),
         };
-        if let Ok(json) = serde_json::to_string_pretty(&snap) {
-            let tmp = path.with_extension("json.tmp");
-            if fs::write(&tmp, &json).is_ok() {
-                let _ = fs::rename(&tmp, path);
-            } else {
-                let _ = fs::write(path, &json);
-            }
-        }
+        let _ = crate::persistence::atomic_write_json(path, &snap, true);
     }
 
     pub fn load_snapshot(path: &Path) -> Option<DockPinSnapshot> {
-        let text = fs::read_to_string(path).ok()?;
-        serde_json::from_str::<DockPinSnapshot>(&text).ok()
+        match crate::persistence::load_json_with_backup::<DockPinSnapshot>(path) {
+            crate::persistence::LoadOutcome::Loaded(snap) => Some(snap),
+            _ => None,
+        }
     }
 
     pub fn save(&self) {
         let path = Self::config_path();
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let tmp = path.with_extension("json.tmp");
-            if fs::write(&tmp, &json).is_ok() {
-                let _ = fs::rename(&tmp, &path);
-            } else {
-                let _ = fs::write(&path, &json);
-            }
-        }
+        let _ = crate::persistence::atomic_write_json(&path, self, true);
     }
 
     pub fn insert_divider_at(&mut self, idx: usize) -> String {
@@ -1257,6 +1247,36 @@ fn normalize_aumid(aumid: Option<&str>) -> Option<String> {
     if s.is_empty() { None } else { Some(s) }
 }
 
+/// Returns true when two apps share a generic multi-app host or explicit browser profile / PWA
+/// identity (`ApplicationFrameHost.exe`, `WWAHost.exe`, `_crx_` PWAs, `.UserData.` profiles)
+/// and must NEVER be merged across differing AUMIDs even as an unclaimed same-exe fallback.
+pub fn aumids_are_strictly_separate(
+    a_path: &Path,
+    a_aumid: Option<&str>,
+    b_path: &Path,
+    b_aumid: Option<&str>,
+) -> bool {
+    let is_multi_host = |p: &Path| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| {
+                let l = n.to_ascii_lowercase();
+                l == "applicationframehost.exe" || l == "wwahost.exe"
+            })
+            .unwrap_or(false)
+    };
+    if is_multi_host(a_path) || is_multi_host(b_path) {
+        return true;
+    }
+    let na = normalize_aumid(a_aumid);
+    let nb = normalize_aumid(b_aumid);
+    let is_pwa_or_profile = |opt: Option<&str>| {
+        opt.map(|s| s.contains("_crx_") || s.contains(".userdata."))
+            .unwrap_or(false)
+    };
+    is_pwa_or_profile(na.as_deref()) || is_pwa_or_profile(nb.as_deref())
+}
+
 /// Universal, zero-hack Windows application identity comparator used to deduplicate:
 /// 1) Pinned shortcuts vs running windows (e.g. `douyin_launcher.exe` -> `4.8.0\douyin.exe`,
 ///    `Steam.exe` -> `steamwebhelper.exe`, `Update.exe` -> `Discord.exe`, Desktop `Firefox.exe`,
@@ -1490,15 +1510,21 @@ pub(crate) fn mirror_shortcut_into_dir(
 
 fn is_valid_pidl_bytes(bytes: &[u8]) -> bool {
     let mut off = 0usize;
-    while off + 2 <= bytes.len() {
+    while let Some(hdr_end) = off.checked_add(2) {
+        if hdr_end > bytes.len() {
+            break;
+        }
         let cb = u16::from_le_bytes([bytes[off], bytes[off + 1]]) as usize;
         if cb == 0 {
             return off > 0;
         }
-        if cb < 2 || off + cb > bytes.len() {
+        let Some(next) = off.checked_add(cb) else {
+            return false;
+        };
+        if cb < 2 || next > bytes.len() {
             return false;
         }
-        off += cb;
+        off = next;
     }
     false
 }
@@ -1514,7 +1540,10 @@ pub(crate) fn parse_taskband_favorites_pidls(blob: &[u8]) -> Vec<&[u8]> {
         if tag == 0xFF {
             break;
         }
-        if tag != 0x00 || pos + 5 > blob.len() {
+        let Some(hdr_end) = pos.checked_add(5) else {
+            break;
+        };
+        if tag != 0x00 || hdr_end > blob.len() {
             break;
         }
         let len = u32::from_le_bytes([
@@ -1523,15 +1552,18 @@ pub(crate) fn parse_taskband_favorites_pidls(blob: &[u8]) -> Vec<&[u8]> {
             blob[pos + 3],
             blob[pos + 4],
         ]) as usize;
-        pos += 5;
-        if len < 2 || pos + len > blob.len() {
+        pos = hdr_end;
+        let Some(end) = pos.checked_add(len) else {
+            break;
+        };
+        if len < 2 || end > blob.len() {
             break;
         }
-        let slice = &blob[pos..pos + len];
+        let slice = &blob[pos..end];
         if is_valid_pidl_bytes(slice) {
             out.push(slice);
         }
-        pos += len;
+        pos = end;
     }
     out
 }
@@ -2016,5 +2048,29 @@ mod tests {
         let json = serde_json::to_string(&combo).unwrap();
         let back: HotkeySpec = serde_json::from_str(&json).unwrap();
         assert_eq!(back, combo);
+    }
+
+    #[test]
+    fn pidl_parser_handles_u32_max_overflow_and_unknown_enum_variants_gracefully() {
+        // Malformed Favorites blob claiming u32::MAX length must NEVER wrap/panic!
+        let bad_blob = [0x00u8, 0xFF, 0xFF, 0xFF, 0xFF, 0x04, 0x00, 0x00, 0x00];
+        assert!(parse_taskband_favorites_pidls(&bad_blob).is_empty());
+        assert!(!is_valid_pidl_bytes(&[0xFF, 0xFF]));
+
+        // Future/unknown enum variants in dock_config.json must fall back cleanly instead of failing load!
+        let json = r#"{
+            "theme_mode": "future_neon_theme",
+            "hot_corners": {
+                "top_left": "future_ai_agent",
+                "top_right": "launchpad",
+                "bottom_left": "off",
+                "bottom_right": "unknown_action"
+            }
+        }"#;
+        let cfg: DockConfig = serde_json::from_str(json).expect("unknown variants should fall back cleanly");
+        assert_eq!(cfg.theme_mode, ThemeMode::Auto);
+        assert_eq!(cfg.hot_corners.top_left, HotCornerAction::Off);
+        assert_eq!(cfg.hot_corners.top_right, HotCornerAction::Launchpad);
+        assert_eq!(cfg.hot_corners.bottom_right, HotCornerAction::Off);
     }
 }

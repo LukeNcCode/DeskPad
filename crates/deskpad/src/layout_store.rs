@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::thread;
@@ -39,24 +38,14 @@ pub struct DesktopLayout {
 
 impl DesktopLayout {
     pub fn load(path: &Path) -> Self {
-        fs::read_to_string(path)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+        match crate::persistence::load_json_with_backup::<DesktopLayout>(path) {
+            crate::persistence::LoadOutcome::Loaded(d) => d,
+            _ => Self::default(),
+        }
     }
 
     pub fn save(&self, path: &Path) {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let tmp = path.with_extension("json.tmp");
-            if fs::write(&tmp, &json).is_ok() {
-                let _ = fs::rename(&tmp, path);
-            } else {
-                let _ = fs::write(path, &json);
-            }
-        }
+        let _ = crate::persistence::atomic_write_json(path, self, true);
     }
 
     /// Merges freshly captured icon coordinates into an existing layout map so previously
@@ -123,7 +112,10 @@ pub fn capture_desktop_layout() -> Option<DesktopLayout> {
     let (_, view, folder) = get_desktop_views()?;
     unsafe {
         let count = view.ItemCount(SVGIO_ALLVIEW).ok()?;
-        let mut items = HashMap::with_capacity(count as usize);
+        if count <= 0 {
+            return Some(DesktopLayout::default());
+        }
+        let mut items = HashMap::with_capacity((count as usize).min(4096));
 
         for idx in 0..count {
             if let Ok(pidl) = view.Item(idx) {

@@ -12,7 +12,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible,
-    SW_HIDE, SW_SHOW, SetForegroundWindow, ShowWindow, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND,
+    SW_HIDE, SW_SHOW, SetForegroundWindow, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
 };
 
@@ -245,13 +245,17 @@ unsafe extern "system" fn taskbar_win_event_proc(
     }
     if event == EVENT_OBJECT_SHOW && id_object == 0 {
         if !TRAY_PEEK_ACTIVE.load(Ordering::Relaxed) && is_native_taskbar_hwnd(hwnd) {
-            let _ = ShowWindow(hwnd, SW_HIDE);
+            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindowAsync(hwnd, SW_HIDE);
         }
     } else if event == EVENT_SYSTEM_FOREGROUND && TRAY_PEEK_ACTIVE.load(Ordering::Relaxed) {
         if !is_native_taskbar_or_tray_popup(hwnd) {
             TRAY_PEEK_ACTIVE.store(false, Ordering::SeqCst);
-            set_native_taskbar_autohide(true);
             hide_all_native_taskbars();
+            // Dispatch SHAppBarMessage off the WinEvent callback so it never synchronously
+            // re-enters TrayProxy or stalls the UI thread while Explorer is busy!
+            std::thread::spawn(|| {
+                set_native_taskbar_autohide(true);
+            });
         }
     }
 }
@@ -297,7 +301,7 @@ fn find_primary_explorer_taskbar() -> Option<HWND> {
 fn hide_all_native_taskbars() {
     for h in find_all_native_taskbars() {
         unsafe {
-            let _ = ShowWindow(h, SW_HIDE);
+            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindowAsync(h, SW_HIDE);
         }
     }
 }
@@ -305,7 +309,7 @@ fn hide_all_native_taskbars() {
 fn show_all_native_taskbars() {
     for h in find_all_native_taskbars() {
         unsafe {
-            let _ = ShowWindow(h, SW_SHOW);
+            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindowAsync(h, SW_SHOW);
         }
     }
 }

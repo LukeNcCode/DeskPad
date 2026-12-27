@@ -124,7 +124,7 @@ impl PdhGpuHandle {
 
             // 8-byte aligned backing storage matching `PdhFmtCounterValueItemW`.
             let mut storage = vec![0u64; (buf_size as usize).div_ceil(8) + 8];
-            let mut cap_bytes = (storage.len() * 8) as u32;
+            let mut cap_bytes = u32::try_from(storage.len().checked_mul(8)?).ok()?;
             let mut status2 = PdhGetFormattedCounterArrayW(
                 self.counter,
                 PDH_FMT_DOUBLE,
@@ -134,7 +134,7 @@ impl PdhGpuHandle {
             );
             if status2 == PDH_MORE_DATA && cap_bytes > 0 {
                 storage.resize((cap_bytes as usize).div_ceil(8) + 16, 0);
-                cap_bytes = (storage.len() * 8) as u32;
+                cap_bytes = u32::try_from(storage.len().checked_mul(8)?).ok()?;
                 status2 = PdhGetFormattedCounterArrayW(
                     self.counter,
                     PDH_FMT_DOUBLE,
@@ -147,9 +147,14 @@ impl PdhGpuHandle {
                 return None;
             }
 
+            let count_usize = item_count as usize;
+            let needed_bytes = count_usize.checked_mul(std::mem::size_of::<PdhFmtCounterValueItemW>())?;
+            if needed_bytes > storage.len().checked_mul(8)? {
+                return None;
+            }
             let items = std::slice::from_raw_parts(
                 storage.as_ptr() as *const PdhFmtCounterValueItemW,
-                item_count as usize,
+                count_usize,
             );
             let mut samples = Vec::with_capacity(items.len());
             for item in items {
@@ -183,8 +188,9 @@ impl PerfSampler {
         self.pdh_seeded = false;
     }
 
-    fn sample_now(&mut self) -> PerfSnapshot {
-        // Seed baseline once on the background thread so the very first UI update has real readings!
+    /// Prepares CPU & PDH baselines and returns `true` if the caller should sleep 180ms OUTSIDE
+    /// the mutex before calling `finish_sample()`.
+    fn begin_sample(&mut self) -> bool {
         let mut need_seed_wait = false;
         if self.prev_cpu.is_none() {
             self.prev_cpu = read_system_cpu_times();
@@ -200,10 +206,18 @@ impl PerfSampler {
                 }
             }
         }
-        if need_seed_wait {
+        need_seed_wait
+    }
+
+    #[cfg(test)]
+    fn sample_now(&mut self) -> PerfSnapshot {
+        if self.begin_sample() {
             std::thread::sleep(std::time::Duration::from_millis(180));
         }
+        self.finish_sample()
+    }
 
+    fn finish_sample(&mut self) -> PerfSnapshot {
         let cpu_percent = if let (Some(prev), Some(curr)) = (self.prev_cpu, read_system_cpu_times())
         {
             self.prev_cpu = Some(curr);
@@ -241,6 +255,7 @@ impl PerfSampler {
 static SNAPSHOT: OnceLock<Mutex<PerfSnapshot>> = OnceLock::new();
 static SAMPLER: OnceLock<Mutex<PerfSampler>> = OnceLock::new();
 static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn snapshot_store() -> &'static Mutex<PerfSnapshot> {
     SNAPSHOT.get_or_init(|| Mutex::new(PerfSnapshot::default()))
@@ -257,14 +272,21 @@ pub fn get_cached_snapshot() -> PerfSnapshot {
         .unwrap_or_default()
 }
 
-/// Releases the persistent PDH GPU query handle when the user turns off the TopBar monitor
-/// so zero handles and zero CPU are consumed while disabled.
+/// Releases the persistent PDH GPU query handle asynchronously without ever blocking the UI
+/// thread, and bumps `GENERATION` so in-flight workers cannot re-open or leak PDH handles!
 pub fn shutdown() {
-    if let Ok(mut s) = sampler_store().lock() {
-        s.reset();
-    }
+    GENERATION.fetch_add(1, Ordering::SeqCst);
     if let Ok(mut g) = snapshot_store().lock() {
         *g = PerfSnapshot::default();
+    }
+    if let Ok(mut s) = sampler_store().try_lock() {
+        s.reset();
+    } else {
+        std::thread::spawn(|| {
+            if let Ok(mut s) = sampler_store().lock() {
+                s.reset();
+            }
+        });
     }
 }
 
@@ -277,12 +299,59 @@ pub fn request_async_refresh(notify_hwnd: HWND) {
     {
         return;
     }
+    let gen = GENERATION.load(Ordering::SeqCst);
     let raw_hwnd = notify_hwnd.0 as isize;
     std::thread::spawn(move || {
+        struct ResetFlag;
+        impl Drop for ResetFlag {
+            fn drop(&mut self) {
+                IN_FLIGHT.store(false, Ordering::Release);
+            }
+        }
+        let _flag = ResetFlag;
+
+        if GENERATION.load(Ordering::SeqCst) != gen {
+            return;
+        }
+        let need_wait = sampler_store()
+            .lock()
+            .map(|mut s| {
+                if GENERATION.load(Ordering::SeqCst) != gen {
+                    s.reset();
+                    false
+                } else {
+                    s.begin_sample()
+                }
+            })
+            .unwrap_or(false);
+
+        if need_wait {
+            std::thread::sleep(std::time::Duration::from_millis(180));
+        }
+
+        if GENERATION.load(Ordering::SeqCst) != gen {
+            if let Ok(mut s) = sampler_store().lock() {
+                s.reset();
+            }
+            return;
+        }
+
         let next = sampler_store()
             .lock()
-            .map(|mut s| s.sample_now())
+            .map(|mut s| {
+                if GENERATION.load(Ordering::SeqCst) != gen {
+                    s.reset();
+                    PerfSnapshot::default()
+                } else {
+                    s.finish_sample()
+                }
+            })
             .unwrap_or_default();
+
+        if GENERATION.load(Ordering::SeqCst) != gen {
+            return;
+        }
+
         let changed = snapshot_store()
             .lock()
             .map(|mut g| {
@@ -291,7 +360,6 @@ pub fn request_async_refresh(notify_hwnd: HWND) {
                 diff
             })
             .unwrap_or(false);
-        IN_FLIGHT.store(false, Ordering::Release);
 
         if changed && raw_hwnd != 0 {
             unsafe {

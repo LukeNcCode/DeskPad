@@ -30,10 +30,11 @@ use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::NetworkManagement::WiFi::{
     DOT11_BSS_TYPE, WLAN_AVAILABLE_NETWORK_CONNECTED, WLAN_AVAILABLE_NETWORK_HAS_PROFILE,
     WLAN_AVAILABLE_NETWORK_INCLUDE_ALL_MANUAL_HIDDEN_PROFILES, WLAN_AVAILABLE_NETWORK_LIST,
-    WLAN_CONNECTION_ATTRIBUTES, WLAN_CONNECTION_PARAMETERS, WLAN_INTERFACE_INFO_LIST,
-    WLAN_PROFILE_USER, WlanCloseHandle, WlanConnect, WlanDisconnect, WlanEnumInterfaces,
-    WlanFreeMemory, WlanGetAvailableNetworkList, WlanOpenHandle, WlanQueryInterface, WlanScan,
-    WlanSetProfile, wlan_connection_mode_profile, wlan_interface_state_connected,
+    WLAN_CONNECTION_ATTRIBUTES, WLAN_CONNECTION_PARAMETERS, WLAN_INTERFACE_INFO,
+    WLAN_INTERFACE_INFO_LIST, WLAN_PROFILE_USER, WlanCloseHandle, WlanConnect, WlanDisconnect,
+    WlanEnumInterfaces, WlanFreeMemory, WlanGetAvailableNetworkList, WlanGetProfile,
+    WlanOpenHandle, WlanQueryInterface, WlanScan, WlanSetProfile, wlan_connection_mode_profile,
+    wlan_interface_state_connected, wlan_interface_state_disconnected,
     wlan_intf_opcode_current_connection,
 };
 use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
@@ -715,19 +716,22 @@ fn query_wlan_sync(include_networks: bool) -> (bool, bool, String, u8, Vec<WifiN
                     None,
                 ) == ERROR_SUCCESS.0
                     && !data_ptr.is_null()
-                    && (data_sz as usize) >= std::mem::size_of::<WLAN_CONNECTION_ATTRIBUTES>()
                 {
-                    let attrs = &*(data_ptr as *const WLAN_CONNECTION_ATTRIBUTES);
-                    let ssid_raw = &attrs.wlanAssociationAttributes.dot11Ssid;
-                    let len = (ssid_raw.uSSIDLength as usize).min(ssid_raw.ucSSID.len());
-                    active_ssid = String::from_utf8_lossy(&ssid_raw.ucSSID[..len]).to_string();
-                    active_signal = attrs
-                        .wlanAssociationAttributes
-                        .wlanSignalQuality
-                        .min(100) as u8;
-                    connected = true;
+                    if (data_sz as usize) >= std::mem::size_of::<WLAN_CONNECTION_ATTRIBUTES>() {
+                        let attrs = &*(data_ptr as *const WLAN_CONNECTION_ATTRIBUTES);
+                        let ssid_raw = &attrs.wlanAssociationAttributes.dot11Ssid;
+                        let len = (ssid_raw.uSSIDLength as usize).min(ssid_raw.ucSSID.len());
+                        active_ssid = String::from_utf8_lossy(&ssid_raw.ucSSID[..len]).to_string();
+                        active_signal = attrs
+                            .wlanAssociationAttributes
+                            .wlanSignalQuality
+                            .min(100) as u8;
+                        connected = true;
+                    }
                     WlanFreeMemory(data_ptr as *const c_void);
-                    break;
+                    if connected {
+                        break;
+                    }
                 }
             }
         }
@@ -755,10 +759,8 @@ fn query_wlan_sync(include_networks: bool) -> (bool, bool, String, u8, Vec<WifiN
                     if slen == 0 {
                         continue;
                     }
-                    let ssid = String::from_utf8_lossy(&n.dot11Ssid.ucSSID[..slen])
-                        .trim()
-                        .to_string();
-                    if ssid.is_empty() {
+                    let ssid = String::from_utf8_lossy(&n.dot11Ssid.ucSSID[..slen]).to_string();
+                    if ssid.trim().is_empty() {
                         continue;
                     }
                     let signal = n.wlanSignalQuality.min(100) as u8;
@@ -846,6 +848,19 @@ fn trigger_wifi_scan_sync() {
     }
 }
 
+fn select_best_wlan_interface(ifaces: &[WLAN_INTERFACE_INFO]) -> Option<GUID> {
+    ifaces
+        .iter()
+        .find(|i| i.isState == wlan_interface_state_connected)
+        .or_else(|| {
+            ifaces
+                .iter()
+                .find(|i| i.isState == wlan_interface_state_disconnected)
+        })
+        .or_else(|| ifaces.first())
+        .map(|i| i.InterfaceGuid)
+}
+
 fn connect_wifi_profile_sync(profile_name: &str) -> bool {
     if profile_name.is_empty() {
         return false;
@@ -869,15 +884,17 @@ fn connect_wifi_profile_sync(profile_name: &str) -> bool {
             if count > 0 {
                 let ifaces =
                     std::slice::from_raw_parts((*iface_list_ptr).InterfaceInfo.as_ptr(), count);
-                let params = WLAN_CONNECTION_PARAMETERS {
-                    wlanConnectionMode: wlan_connection_mode_profile,
-                    strProfile: PCWSTR(wide.as_ptr()),
-                    pDot11Ssid: std::ptr::null_mut(),
-                    pDesiredBssidList: std::ptr::null_mut(),
-                    dot11BssType: DOT11_BSS_TYPE(1), // dot11_BSS_type_infrastructure
-                    dwFlags: 0,
-                };
-                ok = WlanConnect(handle, &ifaces[0].InterfaceGuid, &params, None) == ERROR_SUCCESS.0;
+                if let Some(iface_guid) = select_best_wlan_interface(ifaces) {
+                    let params = WLAN_CONNECTION_PARAMETERS {
+                        wlanConnectionMode: wlan_connection_mode_profile,
+                        strProfile: PCWSTR(wide.as_ptr()),
+                        pDot11Ssid: std::ptr::null_mut(),
+                        pDesiredBssidList: std::ptr::null_mut(),
+                        dot11BssType: DOT11_BSS_TYPE(1), // dot11_BSS_type_infrastructure
+                        dwFlags: 0,
+                    };
+                    ok = WlanConnect(handle, &iface_guid, &params, None) == ERROR_SUCCESS.0;
+                }
             }
             WlanFreeMemory(iface_list_ptr as *const c_void);
         }
@@ -936,7 +953,7 @@ pub fn build_wlan_profile_xml(
                 "<name>{name}</name>",
                 "<SSIDConfig><SSID><hex>{hex}</hex><name>{name}</name></SSID></SSIDConfig>",
                 "<connectionType>ESS</connectionType>",
-                "<connectionMode>auto</connectionMode>",
+                "<connectionMode>manual</connectionMode>",
                 "<MSM><security><authEncryption>",
                 "<authentication>open</authentication>",
                 "<encryption>none</encryption>",
@@ -1000,6 +1017,22 @@ fn xml_escape(s: &str) -> String {
     out
 }
 
+fn would_downgrade_existing_wlan_profile(existing_xml: &str, new_xml: &str) -> bool {
+    let existing_lower = existing_xml.to_ascii_lowercase();
+    let new_lower = new_xml.to_ascii_lowercase();
+    // Never clobber an Enterprise 802.1X profile with a simple PSK/open profile.
+    if existing_lower.contains("<useonex>true</useonex>") {
+        return true;
+    }
+    // Never downgrade an existing encrypted/authenticated profile to open/none (evil-twin defense).
+    let new_is_open = new_lower.contains("<authentication>open</authentication>")
+        && new_lower.contains("<encryption>none</encryption>");
+    let existing_is_secured = !existing_lower.contains("<encryption>none</encryption>")
+        || existing_lower.contains("<authentication>wpa")
+        || existing_lower.contains("<authentication>owe");
+    new_is_open && existing_is_secured
+}
+
 fn set_and_connect_wlan_profile_sync(profile_name: &str, xml: &str) -> bool {
     let xml_w: Vec<u16> = xml.encode_utf16().chain(std::iter::once(0)).collect();
     let prof_w: Vec<u16> = profile_name
@@ -1021,40 +1054,65 @@ fn set_and_connect_wlan_profile_sync(profile_name: &str, xml: &str) -> bool {
             if count > 0 {
                 let ifaces =
                     std::slice::from_raw_parts((*iface_list_ptr).InterfaceInfo.as_ptr(), count);
-                let mut reason = 0u32;
-                let mut set_rc = WlanSetProfile(
-                    handle,
-                    &ifaces[0].InterfaceGuid,
-                    0,
-                    PCWSTR(xml_w.as_ptr()),
-                    PCWSTR::null(),
-                    true,
-                    None,
-                    &mut reason,
-                );
-                if set_rc != ERROR_SUCCESS.0 {
-                    set_rc = WlanSetProfile(
+                if let Some(iface_guid) = select_best_wlan_interface(ifaces) {
+                    // Check whether an existing profile exists and refuse security downgrades / 802.1X clobber.
+                    let mut existing_pwstr = windows::core::PWSTR::null();
+                    let mut blocked_downgrade = false;
+                    if WlanGetProfile(
                         handle,
-                        &ifaces[0].InterfaceGuid,
-                        WLAN_PROFILE_USER,
-                        PCWSTR(xml_w.as_ptr()),
-                        PCWSTR::null(),
-                        true,
+                        &iface_guid,
+                        PCWSTR(prof_w.as_ptr()),
                         None,
-                        &mut reason,
-                    );
-                }
-                if set_rc == ERROR_SUCCESS.0 {
-                    let params = WLAN_CONNECTION_PARAMETERS {
-                        wlanConnectionMode: wlan_connection_mode_profile,
-                        strProfile: PCWSTR(prof_w.as_ptr()),
-                        pDot11Ssid: std::ptr::null_mut(),
-                        pDesiredBssidList: std::ptr::null_mut(),
-                        dot11BssType: DOT11_BSS_TYPE(1),
-                        dwFlags: 0,
-                    };
-                    ok = WlanConnect(handle, &ifaces[0].InterfaceGuid, &params, None)
-                        == ERROR_SUCCESS.0;
+                        &mut existing_pwstr,
+                        None,
+                        None,
+                    ) == ERROR_SUCCESS.0
+                        && !existing_pwstr.is_null()
+                    {
+                        if let Ok(existing_xml) = existing_pwstr.to_string() {
+                            blocked_downgrade =
+                                would_downgrade_existing_wlan_profile(&existing_xml, xml);
+                        }
+                        WlanFreeMemory(existing_pwstr.0 as *const c_void);
+                    }
+
+                    if !blocked_downgrade {
+                        let mut reason = 0u32;
+                        let mut set_rc = WlanSetProfile(
+                            handle,
+                            &iface_guid,
+                            0,
+                            PCWSTR(xml_w.as_ptr()),
+                            PCWSTR::null(),
+                            true,
+                            None,
+                            &mut reason,
+                        );
+                        if set_rc != ERROR_SUCCESS.0 {
+                            set_rc = WlanSetProfile(
+                                handle,
+                                &iface_guid,
+                                WLAN_PROFILE_USER,
+                                PCWSTR(xml_w.as_ptr()),
+                                PCWSTR::null(),
+                                true,
+                                None,
+                                &mut reason,
+                            );
+                        }
+                        if set_rc == ERROR_SUCCESS.0 {
+                            let params = WLAN_CONNECTION_PARAMETERS {
+                                wlanConnectionMode: wlan_connection_mode_profile,
+                                strProfile: PCWSTR(prof_w.as_ptr()),
+                                pDot11Ssid: std::ptr::null_mut(),
+                                pDesiredBssidList: std::ptr::null_mut(),
+                                dot11BssType: DOT11_BSS_TYPE(1),
+                                dwFlags: 0,
+                            };
+                            ok = WlanConnect(handle, &iface_guid, &params, None)
+                                == ERROR_SUCCESS.0;
+                        }
+                    }
                 }
             }
             WlanFreeMemory(iface_list_ptr as *const c_void);
@@ -1070,19 +1128,33 @@ fn parse_bt_mac_from_str(s: &str) -> Option<u64> {
         return None;
     }
     for start in (0..=bytes.len() - 17).rev() {
-        let sub = &s[start..start + 17];
-        let sep = sub.as_bytes()[2];
+        let sub = &bytes[start..start + 17];
+        let sep = sub[2];
         if (sep == b':' || sep == b'-')
-            && sub.as_bytes()[5] == sep
-            && sub.as_bytes()[8] == sep
-            && sub.as_bytes()[11] == sep
-            && sub.as_bytes()[14] == sep
+            && sub[5] == sep
+            && sub[8] == sep
+            && sub[11] == sep
+            && sub[14] == sep
         {
-            let hex: String = sub.chars().filter(|c| c.is_ascii_hexdigit()).collect();
-            if hex.len() == 12 {
-                if let Ok(v) = u64::from_str_radix(&hex, 16) {
-                    return Some(v);
+            let mut val = 0u64;
+            let mut valid = true;
+            for (i, &b) in sub.iter().enumerate() {
+                if matches!(i, 2 | 5 | 8 | 11 | 14) {
+                    continue;
                 }
+                let nibble = match b {
+                    b'0'..=b'9' => (b - b'0') as u64,
+                    b'a'..=b'f' => (b - b'a' + 10) as u64,
+                    b'A'..=b'F' => (b - b'A' + 10) as u64,
+                    _ => {
+                        valid = false;
+                        break;
+                    }
+                };
+                val = (val << 4) | nibble;
+            }
+            if valid {
+                return Some(val);
             }
         }
     }
@@ -1248,7 +1320,8 @@ fn disconnect_bt_radio_acl(bt_addr: u64) -> bool {
 fn query_ip_and_ethernet_sync() -> (bool, String, String) {
     let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
     let mut buf_len = 16384u32;
-    let mut buf = vec![0u8; buf_len as usize];
+    // Use `Vec<u64>` so `IP_ADAPTER_ADDRESSES_LH` (8-byte alignment on x64) is strictly aligned.
+    let mut buf = vec![0u64; (buf_len as usize).div_ceil(8)];
 
     let rc = unsafe {
         GetAdaptersAddresses(
@@ -1260,7 +1333,7 @@ fn query_ip_and_ethernet_sync() -> (bool, String, String) {
         )
     };
     if rc == ERROR_BUFFER_OVERFLOW.0 {
-        buf.resize(buf_len as usize, 0);
+        buf.resize((buf_len as usize).div_ceil(8), 0);
         let rc2 = unsafe {
             GetAdaptersAddresses(
                 AF_INET.0 as u32,
@@ -1404,10 +1477,23 @@ mod tests {
         let open = build_wlan_profile_xml("PublicFree", "", false, 1, 0);
         assert!(open.contains("<authentication>open</authentication>"));
         assert!(open.contains("<encryption>none</encryption>"));
+        assert!(open.contains("<connectionMode>manual</connectionMode>"));
+
+        // Must refuse downgrading WPA2/WPA3 or 802.1X profiles to open/PSK
+        assert!(would_downgrade_existing_wlan_profile(&xml, &open));
+        let eap_xml = "<WLANProfile><MSM><security><authEncryption><authentication>WPA2</authentication><encryption>AES</encryption><useOneX>true</useOneX></authEncryption></security></MSM></WLANProfile>";
+        assert!(would_downgrade_existing_wlan_profile(eap_xml, &xml));
+        assert!(!would_downgrade_existing_wlan_profile(&open, &xml));
 
         assert_eq!(
             parse_bt_mac_from_str("BluetoothLE#BluetoothLEbc:17:b8:2f:a1:00-de:ad:be:ef:01:23"),
             Some(0xDEADBEEF0123)
         );
+        // UTF-8 multi-byte Chinese & emoji strings must NEVER panic on byte boundaries!
+        assert_eq!(
+            parse_bt_mac_from_str("🎧我的蓝牙耳机-bc:17:b8:2f:a1:00"),
+            Some(0xBC17B82FA100)
+        );
+        assert_eq!(parse_bt_mac_from_str("这是一个完全没有MAC地址的中文字符串🔥🔥🔥"), None);
     }
 }

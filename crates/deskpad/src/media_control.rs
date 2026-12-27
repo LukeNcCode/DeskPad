@@ -582,9 +582,45 @@ pub fn get_cached_snapshot() -> MediaSnapshot {
     cache().lock().map(|g| g.clone()).unwrap_or_default()
 }
 
-/// Fast incremental live lyric tick (called every ~300ms while DeskPad runs):
-/// - For NetEase Cloud Music: checks `cloudmusic.elog` file size (`stat` = 0.01ms) and reads ONLY
-///   newly appended seek/play/pause bytes so progress bar drags sync within <=300ms!
+static ELOG_POLL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+fn trigger_async_elog_poll(pid: u32, notify_hwnd: HWND) {
+    if pid == 0
+        || ELOG_POLL_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+    {
+        return;
+    }
+    let raw_hwnd = notify_hwnd.0 as isize;
+    std::thread::spawn(move || {
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                ELOG_POLL_IN_FLIGHT.store(false, Ordering::Release);
+            }
+        }
+        let _g = Guard;
+        let updated = netease_elog()
+            .lock()
+            .map(|mut elog| elog.poll(pid))
+            .unwrap_or(false);
+        if updated && raw_hwnd != 0 {
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(raw_hwnd as *mut _),
+                    WM_MEDIA_UPDATED,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    });
+}
+
+/// Fast, 100% non-blocking live lyric tick (called every ~300ms on the main UI thread):
+/// - Reads cached NetEase `.elog` state in memory via `try_lock()` (0 disk I/O on the UI thread!)
+///   and dispatches actual `.elog` file reads asynchronously on a coalesced worker thread.
 /// - Returns `Some(updated_snapshot)` ONLY when the displayed lyric, play state, or progress changed!
 pub fn tick_live_lyric(notify_hwnd: HWND) -> Option<MediaSnapshot> {
     let mut snap = cache().lock().ok()?.clone();
@@ -594,12 +630,11 @@ pub fn tick_live_lyric(notify_hwnd: HWND) -> Option<MediaSnapshot> {
     let provider = snap.provider?;
     let mut changed = false;
 
-    // 1. Live incremental NetEase `.elog` poll -> catches seeks, pauses & resumes in <300ms!
+    // 1. Read in-memory NetEase `.elog` clock via non-blocking `try_lock()` and poll disk off-thread!
     let mut elog_pos: Option<f64> = None;
     if provider == MusicProvider::NetEase && snap.player_pid != 0 {
-        if let Ok(mut elog) = netease_elog().lock() {
-            let _ = elog.poll(snap.player_pid);
-            if elog.has_events {
+        if let Ok(elog) = netease_elog().try_lock() {
+            if elog.has_events && elog.active_pid == snap.player_pid {
                 if elog.playing != snap.playing {
                     snap.playing = elog.playing;
                     changed = true;
@@ -615,6 +650,7 @@ pub fn tick_live_lyric(notify_hwnd: HWND) -> Option<MediaSnapshot> {
                 elog_pos = Some(elog.current_pos_secs());
             }
         }
+        trigger_async_elog_poll(snap.player_pid, notify_hwnd);
     }
 
     let parsed = lyrics::get_or_fetch_lyrics_async(

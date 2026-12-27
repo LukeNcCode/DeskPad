@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use windows::core::PCWSTR;
@@ -50,15 +51,114 @@ pub struct ParsedLyrics {
     pub duration_secs: Option<f64>,
 }
 
-static LYRIC_CACHE: OnceLock<Mutex<HashMap<String, Option<ParsedLyrics>>>> = OnceLock::new();
-static LYRIC_IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+struct LyricCacheEntry {
+    lyrics: Option<ParsedLyrics>,
+    stored_at: Instant,
+    last_used: Instant,
+}
 
-fn cache_map() -> &'static Mutex<HashMap<String, Option<ParsedLyrics>>> {
+struct LyricFetchJob {
+    key: String,
+    provider: MusicProvider,
+    song_id: Option<u64>,
+    title: String,
+    artist: String,
+    raw_hwnd: isize,
+}
+
+const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(60);
+const MIN_CANDIDATE_SCORE: i32 = 50;
+
+static LYRIC_CACHE: OnceLock<Mutex<HashMap<String, LyricCacheEntry>>> = OnceLock::new();
+static LYRIC_IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static LYRIC_WORKER: OnceLock<(Mutex<Option<LyricFetchJob>>, Condvar)> = OnceLock::new();
+
+fn cache_map() -> &'static Mutex<HashMap<String, LyricCacheEntry>> {
     LYRIC_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn in_flight_set() -> &'static Mutex<HashSet<String>> {
     LYRIC_IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn ensure_lyric_worker() -> &'static (Mutex<Option<LyricFetchJob>>, Condvar) {
+    LYRIC_WORKER.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("deskpad-lyrics-worker".to_string())
+            .spawn(|| {
+                let Some((lock, cv)) = LYRIC_WORKER.get() else {
+                    return;
+                };
+                loop {
+                    let job = {
+                        let Ok(mut slot) = lock.lock() else {
+                            return;
+                        };
+                        while slot.is_none() {
+                            match cv.wait(slot) {
+                                Ok(next) => slot = next,
+                                Err(_) => return,
+                            }
+                        }
+                        slot.take()
+                    };
+                    let Some(job) = job else {
+                        continue;
+                    };
+
+                    struct InFlightGuard(String);
+                    impl Drop for InFlightGuard {
+                        fn drop(&mut self) {
+                            if let Ok(mut s) = in_flight_set().lock() {
+                                s.remove(&self.0);
+                            }
+                        }
+                    }
+                    let _guard = InFlightGuard(job.key.clone());
+
+                    let fetched = fetch_lyrics_sync(
+                        job.provider,
+                        job.song_id,
+                        &job.title,
+                        &job.artist,
+                    );
+                    let now = Instant::now();
+                    if let Ok(mut g) = cache_map().lock() {
+                        if g.len() >= 120 {
+                            let mut by_age: Vec<(String, Instant)> = g
+                                .iter()
+                                .map(|(k, v)| (k.clone(), v.last_used))
+                                .collect();
+                            by_age.sort_by_key(|(_, ts)| *ts);
+                            let remove_n = by_age.len().saturating_sub(96);
+                            for (old_k, _) in by_age.into_iter().take(remove_n) {
+                                g.remove(&old_k);
+                            }
+                        }
+                        g.insert(
+                            job.key.clone(),
+                            LyricCacheEntry {
+                                lyrics: fetched,
+                                stored_at: now,
+                                last_used: now,
+                            },
+                        );
+                    }
+                    drop(_guard);
+                    if job.raw_hwnd != 0 {
+                        unsafe {
+                            let _ = PostMessageW(
+                                HWND(job.raw_hwnd as *mut _),
+                                WM_MEDIA_UPDATED,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                }
+            });
+        (Mutex::new(None), Condvar::new())
+    })
 }
 
 pub fn make_lyric_cache_key(
@@ -94,45 +194,44 @@ pub fn get_or_fetch_lyrics_async(
         return None;
     }
     let key = make_lyric_cache_key(provider, song_id, clean_title, artist);
-    if let Ok(g) = cache_map().lock() {
-        if let Some(cached) = g.get(&key) {
-            return cached.clone();
+    if let Ok(mut g) = cache_map().lock() {
+        if let Some(entry) = g.get_mut(&key) {
+            let expired_negative =
+                entry.lyrics.is_none() && entry.stored_at.elapsed() >= NEGATIVE_CACHE_TTL;
+            if !expired_negative {
+                entry.last_used = Instant::now();
+                return entry.lyrics.clone();
+            }
         }
     }
 
-    let should_spawn = in_flight_set()
+    let should_enqueue = in_flight_set()
         .lock()
         .map(|mut s| s.insert(key.clone()))
         .unwrap_or(false);
-    if !should_spawn {
+    if !should_enqueue {
         return None;
     }
 
-    let t = clean_title.to_string();
-    let a = artist.trim().to_string();
-    let raw_hwnd = notify_hwnd.0 as isize;
-    std::thread::spawn(move || {
-        let fetched = fetch_lyrics_sync(provider, song_id, &t, &a);
-        if let Ok(mut g) = cache_map().lock() {
-            if g.len() > 120 {
-                g.clear();
-            }
-            g.insert(key.clone(), fetched);
-        }
-        if let Ok(mut s) = in_flight_set().lock() {
-            s.remove(&key);
-        }
-        if raw_hwnd != 0 {
-            unsafe {
-                let _ = PostMessageW(
-                    HWND(raw_hwnd as *mut _),
-                    WM_MEDIA_UPDATED,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
+    let (lock, cv) = ensure_lyric_worker();
+    if let Ok(mut slot) = lock.lock() {
+        // If a previous queued (not yet started) job gets superseded by a track skip, release its in-flight key.
+        if let Some(replaced) = slot.replace(LyricFetchJob {
+            key: key.clone(),
+            provider,
+            song_id,
+            title: clean_title.to_string(),
+            artist: artist.trim().to_string(),
+            raw_hwnd: notify_hwnd.0 as isize,
+        }) {
+            if let Ok(mut s) = in_flight_set().lock() {
+                s.remove(&replaced.key);
             }
         }
-    });
+        cv.notify_one();
+    } else if let Ok(mut s) = in_flight_set().lock() {
+        s.remove(&key);
+    }
     None
 }
 
@@ -147,7 +246,7 @@ pub fn get_cached_lyrics(
     cache_map()
         .lock()
         .ok()
-        .and_then(|g| g.get(&key).cloned().flatten())
+        .and_then(|g| g.get(&key).and_then(|e| e.lyrics.clone()))
 }
 
 /// Returns the active lyric line at `pos_secs` (with 150ms human perception / render lookahead so
@@ -289,7 +388,10 @@ fn fetch_netease_lyrics(title: &str, artist: &str) -> Option<ParsedLyrics> {
         }
     }
 
-    let (_, song_id, duration_secs) = best?;
+    let (best_score, song_id, duration_secs) = best?;
+    if best_score < MIN_CANDIDATE_SCORE {
+        return None;
+    }
     fetch_netease_lyrics_by_id(song_id, duration_secs)
 }
 
@@ -349,7 +451,10 @@ fn fetch_qq_lyrics(title: &str, artist: &str) -> Option<ParsedLyrics> {
         }
     }
 
-    let (_, songmid, duration_secs) = best?;
+    let (best_score, songmid, duration_secs) = best?;
+    if best_score < MIN_CANDIDATE_SCORE {
+        return None;
+    }
     let lyric_path = format!(
         "/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid={}&format=json&nobase64=1",
         url_encode(&songmid)
@@ -371,49 +476,64 @@ fn decode_html_entities(s: &str) -> String {
     if !s.contains('&') {
         return s.to_string();
     }
+    // Decode `&amp;` LAST so `&amp;lt;` becomes `&lt;` instead of double-decoding into `<`.
     s.replace("&apos;", "'")
         .replace("&#39;", "'")
         .replace("&#x27;", "'")
         .replace("&quot;", "\"")
-        .replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+}
+
+fn parse_ascii_u32(s: &str) -> Option<u32> {
+    if s.is_empty() || s.len() > 6 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u32>().ok()
 }
 
 fn parse_lrc_timestamp(tag: &str) -> Option<f64> {
-    // Supports `mm:ss.xx`, `mm:ss.xxx`, `mm:ss:xx`, `mm:ss`
+    // Supports `mm:ss.xx`, `mm:ss.xxx`, `mm:ss:xx`, `mm:ss` (strict ASCII digits, rejects NaN/inf/signs).
     let mut parts = tag.split(':');
-    let mins: f64 = parts.next()?.trim().parse().ok()?;
+    let mins = parse_ascii_u32(parts.next()?.trim())? as f64;
     let sec_part = parts.next()?.trim();
     let (secs, frac) = if let Some((s, f)) = sec_part.split_once('.') {
-        let s_val: f64 = s.parse().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        let s_val = parse_ascii_u32(s.trim())? as f64;
         let f_digits = f.trim();
         let f_val = if f_digits.is_empty() {
             0.0
         } else {
-            let num: f64 = f_digits.parse().ok()?;
+            let num = parse_ascii_u32(f_digits)? as f64;
             num / 10f64.powi(f_digits.len() as i32)
         };
         (s_val, f_val)
     } else if let Some(third) = parts.next() {
-        let s_val: f64 = sec_part.parse().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        let s_val = parse_ascii_u32(sec_part)? as f64;
         let f_digits = third.trim();
         let f_val = if f_digits.is_empty() {
             0.0
         } else {
-            let num: f64 = f_digits.parse().ok()?;
+            let num = parse_ascii_u32(f_digits)? as f64;
             num / 10f64.powi(f_digits.len() as i32)
         };
         (s_val, f_val)
     } else {
-        let s_val: f64 = sec_part.parse().ok()?;
+        let s_val = parse_ascii_u32(sec_part)? as f64;
         (s_val, 0.0)
     };
-    if mins < 0.0 || secs < 0.0 || secs >= 60.0 {
+    if secs >= 60.0 || mins > 9999.0 {
         return None;
     }
-    Some(mins * 60.0 + secs + frac)
+    let total = mins * 60.0 + secs + frac;
+    total.is_finite().then_some(total)
 }
 
 /// Parses standard LRC lyric text (NetEase 163 / QQ Music) into sorted `(time_secs, text)` lines.
@@ -440,7 +560,9 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
                 .or_else(|| tag.strip_prefix("OFFSET:"))
             {
                 if let Ok(ms) = off_str.trim().parse::<f64>() {
-                    offset_secs = ms / 1000.0;
+                    if ms.is_finite() && ms.abs() <= 600_000.0 {
+                        offset_secs = ms / 1000.0;
+                    }
                 }
             } else if let Some(t) = parse_lrc_timestamp(tag) {
                 times.push(t);
@@ -492,9 +614,23 @@ fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+enum HttpFetchOutcome {
+    Ok(String),
+    HttpStatus,
+    TransportError,
+}
+
 fn winhttp_get_text(host: &str, path: &str, referer: &str) -> Option<String> {
-    winhttp_get_text_with_access(host, path, referer, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY)
-        .or_else(|| winhttp_get_text_with_access(host, path, referer, WINHTTP_ACCESS_TYPE_NO_PROXY))
+    match winhttp_get_text_with_access(host, path, referer, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY) {
+        HttpFetchOutcome::Ok(s) => Some(s),
+        HttpFetchOutcome::HttpStatus => None,
+        HttpFetchOutcome::TransportError => {
+            match winhttp_get_text_with_access(host, path, referer, WINHTTP_ACCESS_TYPE_NO_PROXY) {
+                HttpFetchOutcome::Ok(s) => Some(s),
+                _ => None,
+            }
+        }
+    }
 }
 
 fn winhttp_get_text_with_access(
@@ -502,7 +638,7 @@ fn winhttp_get_text_with_access(
     path: &str,
     referer: &str,
     access_type: WINHTTP_ACCESS_TYPE,
-) -> Option<String> {
+) -> HttpFetchOutcome {
     unsafe {
         let ua = to_wide("Mozilla/5.0 (Windows NT 10.0; Win64; x64) DeskPad/4.7");
         let h_session = WinHttpOpen(
@@ -513,7 +649,7 @@ fn winhttp_get_text_with_access(
             0,
         );
         if h_session.is_null() {
-            return None;
+            return HttpFetchOutcome::TransportError;
         }
         let _ = WinHttpSetTimeouts(h_session, 4000, 4000, 4000, 6000);
 
@@ -521,7 +657,7 @@ fn winhttp_get_text_with_access(
         let h_connect = WinHttpConnect(h_session, PCWSTR(host_w.as_ptr()), 443, 0);
         if h_connect.is_null() {
             let _ = WinHttpCloseHandle(h_session);
-            return None;
+            return HttpFetchOutcome::TransportError;
         }
 
         let verb_w = to_wide("GET");
@@ -538,7 +674,7 @@ fn winhttp_get_text_with_access(
         if h_req.is_null() {
             let _ = WinHttpCloseHandle(h_connect);
             let _ = WinHttpCloseHandle(h_session);
-            return None;
+            return HttpFetchOutcome::TransportError;
         }
 
         let headers = to_wide(&format!(
@@ -547,7 +683,7 @@ fn winhttp_get_text_with_access(
         ));
         let _ = WinHttpAddRequestHeaders(h_req, &headers[..headers.len() - 1], 0x2000_0000);
 
-        let mut result: Option<String> = None;
+        let mut outcome = HttpFetchOutcome::TransportError;
         if WinHttpSendRequest(h_req, None, None, 0, 0, 0).is_ok()
             && WinHttpReceiveResponse(h_req, std::ptr::null_mut()).is_ok()
         {
@@ -592,14 +728,20 @@ fn winhttp_get_text_with_access(
                         break;
                     }
                 }
-                result = String::from_utf8(body).ok();
+                if let Ok(text) = String::from_utf8(body) {
+                    outcome = HttpFetchOutcome::Ok(text);
+                } else {
+                    outcome = HttpFetchOutcome::HttpStatus;
+                }
+            } else if st_ok {
+                outcome = HttpFetchOutcome::HttpStatus;
             }
         }
 
         let _ = WinHttpCloseHandle(h_req);
         let _ = WinHttpCloseHandle(h_connect);
         let _ = WinHttpCloseHandle(h_session);
-        result
+        outcome
     }
 }
 
@@ -630,5 +772,30 @@ mod tests {
         assert_eq!(lookup_lyric_line(&lines, 12.4).as_deref(), Some("故事的小黄花 & 从出生那年就飘着"));
         assert_eq!(lookup_lyric_line(&lines, 18.0).as_deref(), Some("It's a sunny day"));
         assert_eq!(lookup_lyric_line(&lines, 70.0).as_deref(), Some("故事的小黄花 & 从出生那年就飘着"));
+    }
+
+    #[test]
+    fn rejects_non_finite_timestamps_low_scores_and_double_entity_decode() {
+        // Non-finite, negative, signed, and scientific-notation timestamps must be ignored safely
+        let malformed = "\
+[offset:NaN]
+[offset:inf]
+[NaN:00.00]bad nan
+[inf:01.00]bad inf
+[-1:10.00]bad negative
+[00:1e2]bad sci
+[00:65.00]bad sec
+[00:10.50]valid &amp;lt;tag&amp;gt;
+";
+        let lines = parse_lrc(malformed);
+        assert_eq!(lines.len(), 1);
+        assert!((lines[0].time_secs - 10.5).abs() < 1e-6);
+        assert_eq!(lines[0].text, "valid &lt;tag&gt;");
+
+        // Unrelated candidate must score below MIN_CANDIDATE_SCORE so cross-provider fallback works
+        let unrelated = score_candidate("晴天", "周杰伦", "Never Gonna Give You Up", &["Rick Astley".into()]);
+        assert!(unrelated < MIN_CANDIDATE_SCORE);
+        let matched = score_candidate("晴天", "周杰伦", "晴天", &["周杰伦".into()]);
+        assert!(matched >= MIN_CANDIDATE_SCORE);
     }
 }

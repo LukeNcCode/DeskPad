@@ -297,6 +297,14 @@ pub struct SharedGpuContext {
     pub fmt_hero_clock: IDWriteTextFormat,
 }
 
+impl SharedGpuContext {
+    /// Returns `true` if the underlying D3D11 device has been removed/reset (TDR, driver update,
+    /// dock/eGPU disconnect) so callers like `ScreenshotManager` can transparently recreate it.
+    pub fn is_device_lost(&self) -> bool {
+        unsafe { self.d3d_device.GetDeviceRemovedReason().is_err() }
+    }
+}
+
 /// Selects the hardware DXGI adapter that actually drives the primary desktop display (`(0, 0)`).
 /// On hybrid Optimus / AMD Switchable laptops (built-in display wired to iGPU while dGPU has no
 /// attached outputs), pinning D3D11 to the display-owning adapter prevents cross-GPU DirectComposition
@@ -826,13 +834,28 @@ impl LiquidGlassRenderer {
             self.bg_tex = None;
             self.clear_blur_pyramid();
             self.has_bg_frame = false;
-            self.swap_chain.ResizeBuffers(
+            // Flush deferred D3D11/D2D backbuffer references BEFORE ResizeBuffers (prevents DXGI_ERROR_INVALID_CALL)
+            self.d3d_ctx.OMSetRenderTargets(None, None);
+            self.d3d_ctx.Flush();
+            if let Err(e) = self.swap_chain.ResizeBuffers(
                 2,
                 w,
                 h,
                 DXGI_FORMAT_B8G8R8A8_UNORM,
                 DXGI_SWAP_CHAIN_FLAG(0),
-            )?;
+            ) {
+                if is_device_lost_hr(e.code().0 as u32) {
+                    self.width_px = w;
+                    self.height_px = h;
+                    if self.recreate_device() {
+                        return Ok(());
+                    }
+                    return Err(e);
+                }
+                // Re-bind existing backbuffer so target_bitmap is NEVER left permanently `None`!
+                let _ = self.bind_targets();
+                return Err(e);
+            }
         }
         self.width_px = w;
         self.height_px = h;
@@ -1200,7 +1223,6 @@ impl LiquidGlassRenderer {
                                 self.dupl = Some(dupl);
                                 self.dupl_output_rect = rc;
                                 self.dupl_failed = false;
-                                self.dupl_fail_streak = 0;
                                 self.dupl_retry_at = None;
                                 return true;
                             }
@@ -1234,9 +1256,20 @@ impl LiquidGlassRenderer {
         }
         self.last_dupl_grab = Instant::now();
 
+        // Re-attach duplication cleanly if the window moved onto a different monitor!
+        let cx = win_left + (self.width_px as i32) / 2;
+        let cy = win_top + (self.height_px as i32) / 2;
+        if self.dupl.is_some()
+            && !(cx >= self.dupl_output_rect.left
+                && cx < self.dupl_output_rect.right
+                && cy >= self.dupl_output_rect.top
+                && cy < self.dupl_output_rect.bottom)
+        {
+            self.dupl = None;
+            let _ = self.attach_duplication(win_left, win_top);
+        }
+
         // Auto-recover DXGI Desktop Duplication after display switch, UAC, lock screen, or 3D game exit.
-        // CRITICAL: Never loop `BitBlt(GetDC(None))` when DXGI duplication fails while we already have
-        // a valid backdrop frame — repeated GDI screen readbacks stall DWM globally on iGPU/Optimus laptops!
         if self.dupl.is_none() && self.dupl_failed {
             if let Some(retry_at) = self.dupl_retry_at {
                 if Instant::now() >= retry_at {
@@ -1259,10 +1292,8 @@ impl LiquidGlassRenderer {
             let mut resource = None;
             match dupl.AcquireNextFrame(0, &mut info, &mut resource) {
                 Ok(()) => {
-                    // CRITICAL Microsoft DXGI Desktop Duplication spec invariant:
-                    // On a freshly created IDXGIOutputDuplication, mouse-only updates return Ok(())
-                    // with LastPresentTime == 0 && AccumulatedFrames == 0 while the acquired surface
-                    // is UNINITIALIZED ALL-BLACK (0,0,0,0)! Only copy when a real desktop present occurred!
+                    // Only clear exponential failure streak once a real AcquireNextFrame succeeds!
+                    self.dupl_fail_streak = 0;
                     if info.LastPresentTime != 0 && info.AccumulatedFrames > 0 {
                         if let Some(res) = resource {
                             if let Ok(desktop_tex) = res.cast::<ID3D11Texture2D>() {
@@ -1271,8 +1302,16 @@ impl LiquidGlassRenderer {
 
                                 let rel_x = (win_left - self.dupl_output_rect.left).max(0) as u32;
                                 let rel_y = (win_top - self.dupl_output_rect.top).max(0) as u32;
-                                let copy_w = self.width_px.min(ddesc.Width.saturating_sub(rel_x));
-                                let copy_h = self.height_px.min(ddesc.Height.saturating_sub(rel_y));
+                                let dst_x = (self.dupl_output_rect.left - win_left).max(0) as u32;
+                                let dst_y = (self.dupl_output_rect.top - win_top).max(0) as u32;
+                                let copy_w = self
+                                    .width_px
+                                    .saturating_sub(dst_x)
+                                    .min(ddesc.Width.saturating_sub(rel_x));
+                                let copy_h = self
+                                    .height_px
+                                    .saturating_sub(dst_y)
+                                    .min(ddesc.Height.saturating_sub(rel_y));
 
                                 if copy_w > 0 && copy_h > 0 {
                                     if let Some(ref bg_tex) = self.bg_tex {
@@ -1287,8 +1326,8 @@ impl LiquidGlassRenderer {
                                         self.d3d_ctx.CopySubresourceRegion(
                                             bg_tex,
                                             0,
-                                            0,
-                                            0,
+                                            dst_x,
+                                            dst_y,
                                             0,
                                             &desktop_tex,
                                             0,
@@ -1305,12 +1344,13 @@ impl LiquidGlassRenderer {
                     let _ = dupl.ReleaseFrame();
                 }
                 Err(e) => {
-                    // DXGI_ERROR_WAIT_TIMEOUT (0x887A0027) simply means screen hasn't changed -> reuse last texture!
                     if e.code().0 as u32 != 0x887A_0027 {
-                        // Access lost (MPO video switch / display mode change / UAC): drop & fast-retry in 200ms
+                        // Exponential backoff on persistent AcquireNextFrame errors (DRM/MPO)
                         self.dupl = None;
                         self.dupl_failed = true;
-                        self.dupl_retry_at = Some(Instant::now() + Duration::from_millis(200));
+                        self.dupl_fail_streak = self.dupl_fail_streak.saturating_add(1);
+                        let backoff = duplication_retry_backoff_ms(self.dupl_fail_streak);
+                        self.dupl_retry_at = Some(Instant::now() + Duration::from_millis(backoff));
                     }
                 }
             }
@@ -1414,8 +1454,17 @@ impl LiquidGlassRenderer {
         self.set_icon(key, pixels);
     }
 
-    /// Uploads or replaces a cached icon bitmap (used for live animated tray icons like WeChat/Clash).
-    pub fn set_icon(&mut self, key: &str, pixels: &IconPixels) {
+    /// Uploads or replaces a cached icon bitmap from a borrowed BGRA slice (zero extra clone!).
+    pub fn set_icon_bgra(&mut self, key: &str, width: u32, height: u32, bgra: &[u8]) -> bool {
+        let Some(needed) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+        else {
+            return false;
+        };
+        if width == 0 || height == 0 || bgra.len() < needed {
+            return false;
+        }
         let props = D2D1_BITMAP_PROPERTIES1 {
             pixelFormat: D2D1_PIXEL_FORMAT {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -1427,18 +1476,26 @@ impl LiquidGlassRenderer {
             ..Default::default()
         };
         unsafe {
+            let max_dim = self.d2d_ctx.GetMaximumBitmapSize();
+            if max_dim > 0 && (width > max_dim || height > max_dim) {
+                return false;
+            }
             if let Ok(bmp) = self.d2d_ctx.CreateBitmap(
-                D2D_SIZE_U {
-                    width: pixels.width,
-                    height: pixels.height,
-                },
-                Some(pixels.bgra.as_ptr() as *const _),
-                pixels.width * 4,
+                D2D_SIZE_U { width, height },
+                Some(bgra.as_ptr() as *const _),
+                width * 4,
                 &props,
             ) {
                 self.icon_bitmaps.insert(key.to_string(), bmp);
+                return true;
             }
         }
+        false
+    }
+
+    /// Uploads or replaces a cached icon bitmap (used for live animated tray icons like WeChat/Clash).
+    pub fn set_icon(&mut self, key: &str, pixels: &IconPixels) {
+        let _ = self.set_icon_bgra(key, pixels.width, pixels.height, &pixels.bgra);
     }
 
     pub fn retain_icons<F: Fn(&str) -> bool>(&mut self, keep: F) {
@@ -1629,8 +1686,9 @@ impl LiquidGlassRenderer {
         }
         self.dcomp_device = None;
 
+        let saved_static_backdrop = self.static_backdrop_only;
         if let Ok(fresh_shared) = SharedGpuContext::new() {
-            if let Ok(fresh) = Self::new_with_shared(
+            if let Ok(mut fresh) = Self::new_with_shared(
                 &fresh_shared,
                 self.hwnd,
                 self.width_px,
@@ -1638,6 +1696,7 @@ impl LiquidGlassRenderer {
                 self.dpi,
                 self.enable_glass_shader,
             ) {
+                fresh.static_backdrop_only = saved_static_backdrop;
                 *self = fresh;
                 return true;
             }

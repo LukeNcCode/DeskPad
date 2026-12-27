@@ -1,10 +1,10 @@
 use std::collections::HashMap;
-use std::fs;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
 use crate::app_catalog::AffinityRank;
+use crate::persistence::{LoadOutcome, atomic_write_json, load_json_with_backup};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -52,27 +52,17 @@ impl AppConfig {
 
     pub fn load() -> Self {
         let path = Self::config_path();
-        if let Ok(text) = fs::read_to_string(&path) {
-            if let Ok(cfg) = serde_json::from_str::<AppConfig>(&text) {
-                return cfg;
+        match load_json_with_backup::<AppConfig>(&path) {
+            LoadOutcome::Loaded(cfg) => cfg,
+            LoadOutcome::NotFound | LoadOutcome::Corrupt { .. } | LoadOutcome::IoError => {
+                Self::default()
             }
         }
-        Self::default()
     }
 
     pub fn save(&self) {
         let path = Self::config_path();
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let tmp = path.with_extension("json.tmp");
-            if fs::write(&tmp, &json).is_ok() {
-                let _ = fs::rename(&tmp, &path);
-            } else {
-                let _ = fs::write(&path, &json);
-            }
-        }
+        let _ = atomic_write_json(&path, self, true);
     }
 
     /// Sorts items by smart category affinity (same-type apps grouped together).

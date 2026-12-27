@@ -1,4 +1,7 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -9,13 +12,7 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
 };
-use windows::Win32::System::DataExchange::{
-    CloseClipboard, GetClipboardData, OpenClipboard,
-};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
-use windows::Win32::System::Ole::CF_UNICODETEXT;
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, VIRTUAL_KEY, VK_BACK, VK_CONTROL,
@@ -23,39 +20,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, GA_ROOT, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow,
-    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, GWL_EXSTYLE, GWLP_USERDATA,
-    HWND_TOPMOST, IDC_ARROW, IDC_HAND, IsHungAppWindow, KillTimer, LoadCursorW, MA_NOACTIVATE,
-    PostMessageW,
-    RegisterClassW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, SetCursor,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WA_ACTIVE,
-    WA_CLICKACTIVE, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY,
+    CreateWindowExW, DefWindowProcW, GA_ROOT, GetAncestor, GetClassNameW, GetCursorPos,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, GWL_EXSTYLE, HWND_TOPMOST,
+    IDC_ARROW, IDC_HAND, KillTimer, LoadCursorW, MA_NOACTIVATE, PostMessageW, RegisterClassW,
+    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, SetCursor, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WA_ACTIVE, WA_CLICKACTIVE, WA_INACTIVE,
+    WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY,
     WM_DWMCOMPOSITIONCHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
     WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
+    WM_SETCURSOR, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
 };
-
-#[repr(C)]
-struct AccentPolicy {
-    accent_state: u32,
-    accent_flags: u32,
-    gradient_color: u32,
-    animation_id: u32,
-}
-
-#[repr(C)]
-struct WindowCompositionAttribData {
-    attrib: u32,
-    pv_data: *mut std::ffi::c_void,
-    cb_data: usize,
-}
-
-#[link(name = "user32")]
-extern "system" {
-    fn SetWindowCompositionAttribute(hwnd: HWND, data: *mut WindowCompositionAttribData) -> i32;
-}
 
 use crate::anim::{self, Spring1D, VsyncSubscription, WM_VSYNC_TICK};
 use crate::brightness::{self, BrightnessSnapshot};
@@ -68,10 +43,14 @@ use crate::system_status::{self, AudioDeviceInfo, PowerPlanInfo, SystemStatus};
 use crate::theme::PanelPalette;
 use crate::tray_proxy::{TrayIconId, TrayIconItem, TrayMouseEvent};
 use crate::updater::{UpdatePhase, UpdateSnapshot};
+use crate::win32_util::{
+    self, ComGuard, OwnedHwnd, bind_wnd_rc, clone_wnd_rc, unbind_wnd_rc,
+};
 
 const FLYOUT_CLASS: PCWSTR = w!("DeskPad_LiquidGlass_Flyout_v3");
 const FLYOUT_TICK_TIMER: usize = 202;
 const FLYOUT_MENU_WATCH_TIMER: usize = 203;
+const WM_FLYOUT_ASYNC_DATA: u32 = WM_APP + 52;
 
 /// Posted back to `dock_hwnd` whenever user changes volume/mute/power inside the flyout so Dock repaints instantly.
 pub const WM_FLYOUT_STATUS_CHANGED: u32 = WM_APP + 25;
@@ -162,7 +141,6 @@ enum FlyoutVis {
     Hidden,
     Opening,
     Open,
-    Closing,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,7 +204,13 @@ enum FlyoutHit {
 
 pub struct StatusFlyout {
     pub hwnd: HWND,
+    inner: Rc<RefCell<StatusFlyoutInner>>,
+}
+
+struct StatusFlyoutInner {
+    hwnd: HWND,
     dock_hwnd: HWND,
+    vsync: Option<VsyncSubscription>,
     renderer: LiquidGlassRenderer,
 
     kind: FlyoutKind,
@@ -238,7 +222,6 @@ pub struct StatusFlyout {
     last_render: Instant,
     needs_render: bool,
     anim_running: bool,
-    vsync: Option<VsyncSubscription>,
     vol_spring: Spring1D,
     bright_spring: Spring1D,
     bt_switch_spring: Spring1D,
@@ -253,6 +236,7 @@ pub struct StatusFlyout {
     mon_rect: RECT,
     panel_w_dip: f32,
     panel_h_dip: f32,
+    settings_scroll_y: f32,
     dpi: f32,
 
     mouse_dip: (f32, f32),
@@ -277,6 +261,10 @@ pub struct StatusFlyout {
     pin_clone_notice: Option<(String, bool)>,
     audio_devices: Vec<AudioDeviceInfo>,
     power_plans: Vec<PowerPlanInfo>,
+    pending_audio_devices: Arc<Mutex<Option<Vec<AudioDeviceInfo>>>>,
+    pending_power_plans: Arc<Mutex<Option<Vec<PowerPlanInfo>>>>,
+    audio_loading: Arc<AtomicBool>,
+    power_loading: Arc<AtomicBool>,
     power_confirm: Option<(PowerConfirmKind, Instant)>,
     cal_year: i32,
     cal_month: u32,
@@ -289,6 +277,7 @@ pub struct StatusFlyout {
     // Liquid Glass System Tray Grid state
     tray_icons: Vec<TrayIconItem>,
     tray_pinned_keys: Vec<String>,
+    tray_alerted_keys: std::collections::HashSet<String>,
     tray_icon_versions: HashMap<String, u64>,
     tray_notice: Option<(String, Instant)>,
     last_tray_click: Option<(TrayIconId, Instant)>,
@@ -299,6 +288,9 @@ pub struct StatusFlyout {
     prev_mouse_down: bool,
     pending_tray_actions: Arc<Mutex<Vec<TrayFlyoutAction>>>,
     pending_settings_actions: Arc<Mutex<Vec<SettingsAction>>>,
+
+    // Declared LAST so `vsync` and `renderer` drop strictly before `DestroyWindow`.
+    _owned_hwnd: OwnedHwnd,
 }
 
 impl StatusFlyout {
@@ -322,7 +314,7 @@ impl StatusFlyout {
             let init_w = (340.0 * scale) as i32;
             let init_h = (320.0 * scale) as i32;
 
-            let hwnd = CreateWindowExW(
+            let owned_hwnd = OwnedHwnd::new(CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
                 FLYOUT_CLASS,
                 w!("DeskPad 状态面板"),
@@ -335,7 +327,8 @@ impl StatusFlyout {
                 None,
                 hinst,
                 None,
-            )?;
+            )?);
+            let hwnd = owned_hwnd.raw();
             // Enable genuine OS-level Windows 11 DWM real-time transparent Acrylic blur + rounded corners + drop shadow!
             apply_dwm_realtime_glass(hwnd, PanelPalette::dark());
 
@@ -355,9 +348,10 @@ impl StatusFlyout {
                 status.volume_percent as f32 / 100.0
             };
 
-            let mut flyout = Box::new(Self {
+            let inner = Rc::new(RefCell::new(StatusFlyoutInner {
                 hwnd,
                 dock_hwnd,
+                vsync: None,
                 renderer,
                 kind: FlyoutKind::Clock,
                 anchor_edge: FlyoutAnchorEdge::Bottom,
@@ -368,7 +362,6 @@ impl StatusFlyout {
                 last_render: Instant::now() - Duration::from_secs(1),
                 needs_render: false,
                 anim_running: false,
-                vsync: None,
                 vol_spring: Spring1D::new(init_vol),
                 bright_spring: Spring1D::new(1.0),
                 bt_switch_spring: Spring1D::new(0.0),
@@ -382,6 +375,7 @@ impl StatusFlyout {
                 mon_rect: RECT::default(),
                 panel_w_dip: 308.0,
                 panel_h_dip: 356.0,
+                settings_scroll_y: 0.0,
                 dpi,
                 mouse_dip: (-1000.0, -1000.0),
                 hovered: None,
@@ -403,6 +397,10 @@ impl StatusFlyout {
                 pin_clone_notice: None,
                 audio_devices: Vec::new(),
                 power_plans: Vec::new(),
+                pending_audio_devices: Arc::new(Mutex::new(None)),
+                pending_power_plans: Arc::new(Mutex::new(None)),
+                audio_loading: Arc::new(AtomicBool::new(false)),
+                power_loading: Arc::new(AtomicBool::new(false)),
                 power_confirm: None,
                 cal_year,
                 cal_month,
@@ -411,6 +409,7 @@ impl StatusFlyout {
                 wifi_pwd_reveal: false,
                 tray_icons: Vec::new(),
                 tray_pinned_keys: Vec::new(),
+                tray_alerted_keys: std::collections::HashSet::new(),
                 tray_icon_versions: HashMap::new(),
                 tray_notice: None,
                 last_tray_click: None,
@@ -421,19 +420,183 @@ impl StatusFlyout {
                 prev_mouse_down: false,
                 pending_tray_actions: Arc::new(Mutex::new(Vec::new())),
                 pending_settings_actions: Arc::new(Mutex::new(Vec::new())),
-            });
+                _owned_hwnd: owned_hwnd,
+            }));
 
-            let ptr = &mut *flyout as *mut StatusFlyout as isize;
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr);
-            Ok(flyout)
+            bind_wnd_rc(hwnd, &inner);
+            Ok(Box::new(Self { hwnd, inner }))
         }
     }
 
     pub fn is_open(&self) -> bool {
-        self.vis != FlyoutVis::Hidden
+        self.inner.try_borrow().map(|f| f.is_open()).unwrap_or(false)
     }
 
     pub fn update_dpi(&mut self, dpi: f32) {
+        if let Ok(mut f) = self.inner.try_borrow_mut() {
+            f.update_dpi(dpi);
+        }
+    }
+
+    pub fn is_open_kind(&self, kind: FlyoutKind) -> bool {
+        self.inner
+            .try_borrow()
+            .map(|f| f.is_open_kind(kind))
+            .unwrap_or(false)
+    }
+
+    pub fn take_tray_actions(&self) -> Vec<TrayFlyoutAction> {
+        self.inner
+            .try_borrow()
+            .map(|f| f.take_tray_actions())
+            .unwrap_or_default()
+    }
+
+    pub fn take_settings_actions(&self) -> Vec<SettingsAction> {
+        self.inner
+            .try_borrow()
+            .map(|f| f.take_settings_actions())
+            .unwrap_or_default()
+    }
+
+    pub fn set_hotkey_conflicts(&mut self, screenshot: bool, clipboard: bool) {
+        if let Ok(mut f) = self.inner.try_borrow_mut() {
+            f.set_hotkey_conflicts(screenshot, clipboard);
+        }
+    }
+
+    pub fn set_light_theme(&mut self, is_light: bool) {
+        if let Ok(mut f) = self.inner.try_borrow_mut() {
+            f.set_light_theme(is_light);
+        }
+    }
+
+    pub fn set_settings_config(&mut self, cfg: DockConfig) {
+        if let Ok(mut f) = self.inner.try_borrow_mut() {
+            f.set_settings_config(cfg);
+        }
+    }
+
+    pub fn set_pin_clone_notice(&mut self, msg: String, is_error: bool) {
+        if let Ok(mut f) = self.inner.try_borrow_mut() {
+            f.set_pin_clone_notice(msg, is_error);
+        }
+    }
+
+    pub fn set_brightness(&mut self, snap: BrightnessSnapshot) {
+        if let Ok(mut f) = self.inner.try_borrow_mut() {
+            f.set_brightness(snap);
+        }
+    }
+
+    pub fn set_media(&mut self, snap: MediaSnapshot) {
+        if let Ok(mut f) = self.inner.try_borrow_mut() {
+            f.set_media(snap);
+        }
+    }
+
+    pub fn set_tray_notice(&mut self, msg: impl Into<String>) {
+        if let Ok(mut f) = self.inner.try_borrow_mut() {
+            f.set_tray_notice(msg);
+        }
+    }
+
+    pub fn set_update_snapshot(&mut self, snap: UpdateSnapshot) {
+        if let Ok(mut f) = self.inner.try_borrow_mut() {
+            f.set_update_snapshot(snap);
+        }
+    }
+
+    pub fn set_control_states(&mut self, keep_awake: bool, do_not_disturb: bool) {
+        if let Ok(mut f) = self.inner.try_borrow_mut() {
+            f.set_control_states(keep_awake, do_not_disturb);
+        }
+    }
+
+    pub fn set_connectivity(&mut self, snap: ConnectivitySnapshot) {
+        if let Ok(mut f) = self.inner.try_borrow_mut() {
+            f.set_connectivity(snap);
+        }
+    }
+
+    pub fn set_tray_snapshot(&mut self, icons: Vec<TrayIconItem>, pinned_keys: Vec<String>) {
+        if let Ok(mut f) = self.inner.try_borrow_mut() {
+            f.set_tray_snapshot(icons, pinned_keys);
+        }
+    }
+
+    pub fn set_tray_alerted_keys(&mut self, keys: std::collections::HashSet<String>) {
+        if let Ok(mut f) = self.inner.try_borrow_mut() {
+            f.set_tray_alerted_keys(keys);
+        }
+    }
+
+    pub fn toggle(
+        &mut self,
+        kind: FlyoutKind,
+        anchor_edge: FlyoutAnchorEdge,
+        anchor_screen_cx: i32,
+        anchor_edge_screen_y: i32,
+        mon_rect: RECT,
+        dpi: f32,
+    ) {
+        if let Ok(mut f) = self.inner.try_borrow_mut() {
+            f.toggle(
+                kind,
+                anchor_edge,
+                anchor_screen_cx,
+                anchor_edge_screen_y,
+                mon_rect,
+                dpi,
+            );
+        }
+    }
+
+    pub fn open(
+        &mut self,
+        kind: FlyoutKind,
+        anchor_edge: FlyoutAnchorEdge,
+        anchor_screen_cx: i32,
+        anchor_edge_screen_y: i32,
+        mon_rect: RECT,
+        dpi: f32,
+    ) {
+        if let Ok(mut f) = self.inner.try_borrow_mut() {
+            f.open(
+                kind,
+                anchor_edge,
+                anchor_screen_cx,
+                anchor_edge_screen_y,
+                mon_rect,
+                dpi,
+            );
+        }
+    }
+
+    pub fn hide_immediately(&mut self) {
+        if let Ok(mut f) = self.inner.try_borrow_mut() {
+            f.hide_immediately();
+        }
+    }
+}
+
+impl Drop for StatusFlyout {
+    fn drop(&mut self) {
+        if let Ok(mut f) = self.inner.try_borrow_mut() {
+            f.hide_immediately();
+        }
+        unsafe {
+            unbind_wnd_rc::<StatusFlyoutInner>(self.hwnd);
+        }
+    }
+}
+
+impl StatusFlyoutInner {
+    fn is_open(&self) -> bool {
+        self.vis != FlyoutVis::Hidden
+    }
+
+    fn update_dpi(&mut self, dpi: f32) {
         if (self.dpi - dpi).abs() < 0.5 {
             return;
         }
@@ -445,7 +608,7 @@ impl StatusFlyout {
         let _ = self.renderer.resize(w, h, dpi);
     }
 
-    pub fn is_open_kind(&self, kind: FlyoutKind) -> bool {
+    fn is_open_kind(&self, kind: FlyoutKind) -> bool {
         self.vis != FlyoutVis::Hidden && self.kind == kind
     }
 
@@ -617,6 +780,9 @@ impl StatusFlyout {
         }
         self.panel_w_dip = pw;
         self.panel_h_dip = ph;
+        if self.kind == FlyoutKind::Settings {
+            self.settings_scroll_y = self.settings_scroll_y.clamp(0.0, self.settings_max_scroll());
+        }
         let scale = self.dpi / 96.0;
         let canvas_w_px = (pw * scale).round() as i32;
         let canvas_h_px = (ph * scale).round() as i32;
@@ -674,6 +840,15 @@ impl StatusFlyout {
         }
     }
 
+    pub fn set_tray_alerted_keys(&mut self, keys: std::collections::HashSet<String>) {
+        if self.tray_alerted_keys != keys {
+            self.tray_alerted_keys = keys;
+            if self.is_open_kind(FlyoutKind::Tray) {
+                self.request_render();
+            }
+        }
+    }
+
     fn push_tray_action(&self, action: TrayFlyoutAction) {
         if let Ok(mut q) = self.pending_tray_actions.lock() {
             q.push(action);
@@ -703,18 +878,6 @@ impl StatusFlyout {
                 }
             }
         }
-        if self.vis == FlyoutVis::Closing && self.kind == kind {
-            if self
-                .last_close_at
-                .map(|t| t.elapsed().as_millis() >= 120)
-                .unwrap_or(true)
-            {
-                self.vis = FlyoutVis::Opening;
-                self.last_frame = Instant::now();
-                self.start_anim_timer();
-            }
-            return;
-        }
         if (self.vis == FlyoutVis::Open || self.vis == FlyoutVis::Opening) && self.kind == kind {
             self.start_close();
             return;
@@ -722,7 +885,7 @@ impl StatusFlyout {
         self.open(kind, anchor_edge, anchor_screen_cx, anchor_edge_screen_y, mon_rect, dpi);
     }
 
-    pub fn open(
+    fn open(
         &mut self,
         kind: FlyoutKind,
         anchor_edge: FlyoutAnchorEdge,
@@ -737,6 +900,7 @@ impl StatusFlyout {
         self.anchor_edge_screen_y = anchor_edge_screen_y;
         self.mon_rect = mon_rect;
         self.dpi = dpi;
+        self.settings_scroll_y = 0.0;
         self.hovered = None;
         self.dragging_volume = false;
         self.dragging_brightness = None;
@@ -839,13 +1003,13 @@ impl StatusFlyout {
                 SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, next);
             }
             if allow_activate {
-                force_activate_flyout(self.hwnd);
+                win32_util::force_activate_window(self.hwnd);
             }
         }
     }
 
-    pub fn start_close(&mut self) {
-        if self.vis == FlyoutVis::Hidden || self.vis == FlyoutVis::Closing {
+    fn start_close(&mut self) {
+        if self.vis == FlyoutVis::Hidden {
             return;
         }
         self.last_close_at = Some(Instant::now());
@@ -911,10 +1075,10 @@ impl StatusFlyout {
                 media_control::request_async_refresh(self.dock_hwnd);
             }
             FlyoutKind::Volume => {
-                self.audio_devices = system_status::list_audio_output_devices();
+                self.spawn_audio_devices_refresh();
             }
             FlyoutKind::Battery => {
-                self.power_plans = system_status::list_power_plans();
+                self.spawn_power_plans_refresh();
                 self.keep_awake = system_status::is_keep_awake_active();
                 // Keep `self.do_not_disturb` strictly synchronized with `DockManager`'s single source of truth
                 // (pushed right before `toggle()` via `set_control_states`) so TopBar & Power panel never disagree!
@@ -991,20 +1155,128 @@ impl StatusFlyout {
             }
             FlyoutKind::Clock => (316.0, 366.0),
             FlyoutKind::Settings => {
-                let game_extra = if self.settings_cfg.game_fullscreen_blacklist.is_empty() {
-                    0.0
+                let full_h = self.settings_full_height_dip();
+                let mon_h_dip = if self.mon_rect.bottom > self.mon_rect.top {
+                    (self.mon_rect.bottom - self.mon_rect.top) as f32 * 96.0 / self.dpi.max(96.0)
                 } else {
-                    let rows = self
-                        .settings_cfg
-                        .game_fullscreen_blacklist
-                        .len()
-                        .min(6)
-                        .div_ceil(2) as f32;
-                    30.0 + rows * 26.0
+                    900.0
                 };
-                // 14 compact toggles (24 DIP pitch) + Hotkey & Clipboard Retention Card (102) + Update & Pin Backup + Hot Corners
-                (360.0, 778.0 + game_extra)
+                let max_h = (mon_h_dip - 68.0).max(320.0);
+                (360.0, full_h.min(max_h))
             }
+        }
+    }
+
+    fn settings_full_height_dip(&self) -> f32 {
+        let game_extra = if self.settings_cfg.game_fullscreen_blacklist.is_empty() {
+            0.0
+        } else {
+            let rows = self
+                .settings_cfg
+                .game_fullscreen_blacklist
+                .len()
+                .min(6)
+                .div_ceil(2) as f32;
+            30.0 + rows * 26.0
+        };
+        // 14 compact toggles (24 DIP pitch) + Hotkey & Clipboard Retention Card (102) + Update & Pin Backup + Hot Corners
+        778.0 + game_extra
+    }
+
+    fn settings_max_scroll(&self) -> f32 {
+        (self.settings_full_height_dip() - self.panel_h_dip).max(0.0)
+    }
+
+    fn spawn_audio_devices_refresh(&self) {
+        if self.audio_loading.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let hwnd_raw = self.hwnd.0 as isize;
+        let slot = Arc::clone(&self.pending_audio_devices);
+        let flag = Arc::clone(&self.audio_loading);
+        let _ = std::thread::Builder::new()
+            .name("deskpad-flyout-audio".to_string())
+            .spawn(move || {
+                let _com = ComGuard::init_sta();
+                let devs = system_status::list_audio_output_devices();
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(devs);
+                }
+                flag.store(false, Ordering::Release);
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(hwnd_raw as *mut _),
+                        WM_FLYOUT_ASYNC_DATA,
+                        WPARAM(1),
+                        LPARAM(0),
+                    );
+                }
+            });
+    }
+
+    fn spawn_power_plans_refresh(&self) {
+        if self.power_loading.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let hwnd_raw = self.hwnd.0 as isize;
+        let slot = Arc::clone(&self.pending_power_plans);
+        let flag = Arc::clone(&self.power_loading);
+        let _ = std::thread::Builder::new()
+            .name("deskpad-flyout-power".to_string())
+            .spawn(move || {
+                let plans = system_status::list_power_plans();
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(plans);
+                }
+                flag.store(false, Ordering::Release);
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(hwnd_raw as *mut _),
+                        WM_FLYOUT_ASYNC_DATA,
+                        WPARAM(2),
+                        LPARAM(0),
+                    );
+                }
+            });
+    }
+
+    fn consume_async_data(&mut self) {
+        let mut changed = false;
+        if let Ok(mut g) = self.pending_audio_devices.lock() {
+            if let Some(devs) = g.take() {
+                let same = self.audio_devices.len() == devs.len()
+                    && self
+                        .audio_devices
+                        .iter()
+                        .zip(&devs)
+                        .all(|(a, b)| a.id == b.id && a.is_default == b.is_default && a.name == b.name);
+                if !same {
+                    self.audio_devices = devs;
+                    if self.kind == FlyoutKind::Volume {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if let Ok(mut g) = self.pending_power_plans.lock() {
+            if let Some(plans) = g.take() {
+                let same = self.power_plans.len() == plans.len()
+                    && self
+                        .power_plans
+                        .iter()
+                        .zip(&plans)
+                        .all(|(a, b)| a.guid == b.guid && a.active == b.active && a.name == b.name);
+                if !same {
+                    self.power_plans = plans;
+                    if self.kind == FlyoutKind::Battery {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed && self.vis != FlyoutVis::Hidden {
+            self.reposition_if_size_changed();
+            self.request_render();
         }
     }
 
@@ -1077,10 +1349,6 @@ impl StatusFlyout {
                 } else {
                     animating = true;
                 }
-            }
-            FlyoutVis::Closing => {
-                self.hide_immediately();
-                return;
             }
             FlyoutVis::Open => {}
         }
@@ -1284,8 +1552,17 @@ impl StatusFlyout {
                 let cy = (cell.top + cell.bottom) * 0.5;
                 let lift = if cell_hov { -1.0 } else { 0.0 };
                 let icon_r = rect(cx - 10.0, cy - 10.0 + lift, cx + 10.0, cy + 10.0 + lift);
+                let icon_alpha = if item.blink_dimmed { alpha * 0.20 } else { alpha };
                 if let Some(bmp) = self.renderer.get_icon(&item.bitmap_key()) {
-                    self.renderer.draw_bitmap(bmp, icon_r, alpha);
+                    self.renderer.draw_bitmap(bmp, icon_r, icon_alpha);
+                }
+                if self.tray_alerted_keys.contains(&item.pin_key) {
+                    let dx = cell.left + 7.5;
+                    let dy = cell.top + 7.5;
+                    self.renderer
+                        .fill_circle(dx, dy, 4.0, rgba(1.0, 0.30, 0.28, 0.28 * alpha));
+                    self.renderer
+                        .fill_circle(dx, dy, 2.5, rgba(1.0, 0.26, 0.24, 0.98 * alpha));
                 }
 
                 if is_pinned || cell_hov {
@@ -2234,6 +2511,12 @@ impl StatusFlyout {
     }
 
     fn draw_settings_panel(&self, p: D2D_RECT_F, alpha: f32) {
+        let max_scroll = self.settings_max_scroll();
+        let scroll = self.settings_scroll_y.clamp(0.0, max_scroll);
+        let p_orig = p;
+        self.renderer.push_clip(p_orig);
+        let p = rect(p_orig.left, p_orig.top - scroll, p_orig.right, p_orig.bottom - scroll);
+
         let pal = self.pal();
         self.renderer.draw_text(
             "DeskPad 偏好设置",
@@ -2697,6 +2980,25 @@ impl StatusFlyout {
                     },
                 );
             }
+        }
+
+        self.renderer.pop_clip();
+        if max_scroll > 1.0 {
+            let track_top = p_orig.top + 10.0;
+            let track_h = (p_orig.bottom - p_orig.top - 20.0).max(24.0);
+            let full_h = self.settings_full_height_dip().max(1.0);
+            let thumb_h = (track_h * (self.panel_h_dip / full_h)).clamp(24.0, track_h);
+            let thumb_y = track_top + (track_h - thumb_h) * (scroll / max_scroll);
+            self.renderer.fill_rr(
+                rect(
+                    p_orig.right - 6.0,
+                    thumb_y,
+                    p_orig.right - 2.5,
+                    thumb_y + thumb_h,
+                ),
+                1.75,
+                self.ink(0.32 * alpha),
+            );
         }
     }
 
@@ -3527,6 +3829,7 @@ impl StatusFlyout {
                 None
             }
             FlyoutKind::Settings => {
+                let y = y + self.settings_scroll_y.clamp(0.0, self.settings_max_scroll());
                 for (sr, mode, _) in self.settings_theme_rects(p) {
                     if point_in_rect(x, y, sr) {
                         return Some(FlyoutHit::SettingsTheme(mode));
@@ -3782,8 +4085,10 @@ impl StatusFlyout {
             return;
         }
         let next = self.hit_test(x, y);
-        self.hovered = next;
-        self.request_render();
+        if next != self.hovered {
+            self.hovered = next;
+            self.request_render();
+        }
     }
 
     fn on_lbutton_down(&mut self, x: f32, y: f32) {
@@ -4169,10 +4474,13 @@ impl StatusFlyout {
             FlyoutHit::AudioDevice(i) => {
                 if let Some(dev) = self.audio_devices.get(i).cloned() {
                     if system_status::set_default_audio_device(&dev.id) {
-                        self.audio_devices = system_status::list_audio_output_devices();
+                        for d in &mut self.audio_devices {
+                            d.is_default = d.id == dev.id;
+                        }
                         self.status = system_status::query_system_status();
                         self.notify_dock();
                         self.render_frame();
+                        self.spawn_audio_devices_refresh();
                     }
                 }
             }
@@ -4183,8 +4491,11 @@ impl StatusFlyout {
             FlyoutHit::PowerPlan(i) => {
                 if let Some(plan) = self.power_plans.get(i).cloned() {
                     if system_status::set_active_power_plan(plan.guid) {
-                        self.power_plans = system_status::list_power_plans();
+                        for p in &mut self.power_plans {
+                            p.active = p.guid == plan.guid;
+                        }
                         self.render_frame();
+                        self.spawn_power_plans_refresh();
                     }
                 }
             }
@@ -4271,12 +4582,23 @@ impl StatusFlyout {
             FlyoutKind::Clock => {
                 self.step_calendar_month(if delta > 0 { -1 } else { 1 });
             }
+            FlyoutKind::Settings => {
+                let max_scroll = self.settings_max_scroll();
+                if max_scroll > 0.5 {
+                    let step = -(delta as f32 / 120.0) * 48.0;
+                    let next = (self.settings_scroll_y + step).clamp(0.0, max_scroll);
+                    if (next - self.settings_scroll_y).abs() > 0.25 {
+                        self.settings_scroll_y = next;
+                        self.hovered = self.hit_test(self.mouse_dip.0, self.mouse_dip.1);
+                        self.request_render();
+                    }
+                }
+            }
             FlyoutKind::Battery
             | FlyoutKind::Tray
             | FlyoutKind::Bluetooth
             | FlyoutKind::Network
-            | FlyoutKind::Media
-            | FlyoutKind::Settings => {}
+            | FlyoutKind::Media => {}
         }
     }
 
@@ -4361,7 +4683,7 @@ impl StatusFlyout {
                 VK_V => {
                     let ctrl = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
                     if ctrl {
-                        if let Some(clip) = read_clipboard_text() {
+                        if let Some(clip) = win32_util::read_clipboard_text_safe(256) {
                             for ch in clip.chars() {
                                 if !ch.is_control() && self.wifi_pwd_text.chars().count() < 63 {
                                     self.wifi_pwd_text.push(ch);
@@ -4578,16 +4900,64 @@ impl StatusFlyout {
         let scale = 96.0 / self.dpi;
         (px * scale, py * scale)
     }
-}
-
-impl Drop for StatusFlyout {
-    fn drop(&mut self) {
-        self.hide_immediately();
-        unsafe {
-            if !self.hwnd.is_invalid() {
-                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
-                let _ = DestroyWindow(self.hwnd);
+    fn tick_periodic(&mut self) {
+        if self.vis != FlyoutVis::Open {
+            return;
+        }
+        match self.kind {
+            FlyoutKind::Clock => {
+                let next = system_status::query_system_status();
+                let changed = next.time_sec_str != self.status.time_sec_str
+                    || next.date_full_str != self.status.date_full_str;
+                self.status = next;
+                if changed {
+                    self.render_frame();
+                }
             }
+            FlyoutKind::Battery => {
+                let next = system_status::query_system_status();
+                let mut changed = next.battery_percent != self.status.battery_percent
+                    || next.charging != self.status.charging
+                    || next.plugged_in != self.status.plugged_in
+                    || next.remaining_secs != self.status.remaining_secs
+                    || next.battery_saver != self.status.battery_saver;
+                self.status = next;
+                if let Some((_, t)) = self.power_confirm {
+                    if t.elapsed().as_millis() >= 3500 {
+                        self.power_confirm = None;
+                        changed = true;
+                    }
+                }
+                self.spawn_power_plans_refresh();
+                if changed {
+                    self.render_frame();
+                }
+            }
+            FlyoutKind::Volume => {
+                let next = system_status::query_system_status();
+                let changed = next.volume_percent != self.status.volume_percent
+                    || next.muted != self.status.muted;
+                self.status = next;
+                if changed {
+                    self.start_anim_timer();
+                    self.request_render();
+                }
+            }
+            FlyoutKind::Media => {
+                media_control::request_async_refresh(self.dock_hwnd);
+            }
+            FlyoutKind::Tray => {
+                if let Some((_, since)) = self.tray_notice {
+                    if since.elapsed().as_secs() >= 6 {
+                        self.tray_notice = None;
+                        self.render_frame();
+                    }
+                }
+            }
+            FlyoutKind::Bluetooth
+            | FlyoutKind::Network
+            | FlyoutKind::Brightness
+            | FlyoutKind::Settings => {}
         }
     }
 }
@@ -4598,59 +4968,73 @@ unsafe extern "system" fn flyout_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut StatusFlyout;
-    if !ptr.is_null() {
-        let f = &mut *ptr;
+    if let Some(rc) = clone_wnd_rc::<StatusFlyoutInner>(hwnd) {
         match msg {
             WM_PAINT => {
                 let _ = windows::Win32::Graphics::Gdi::ValidateRect(hwnd, None);
-                f.render_frame();
+                if let Ok(mut f) = rc.try_borrow_mut() {
+                    f.render_frame();
+                }
                 return LRESULT(0);
             }
             WM_VSYNC_TICK => {
-                if let Some(ref sub) = f.vsync {
-                    sub.ack();
+                if let Ok(mut f) = rc.try_borrow_mut() {
+                    if let Some(ref sub) = f.vsync {
+                        sub.ack_msg(wparam);
+                    }
+                    f.tick_animation();
                 }
-                f.tick_animation();
+                return LRESULT(0);
+            }
+            WM_FLYOUT_ASYNC_DATA => {
+                if let Ok(mut f) = rc.try_borrow_mut() {
+                    f.consume_async_data();
+                }
                 return LRESULT(0);
             }
             WM_TIMER => {
-                if wparam.0 == FLYOUT_TICK_TIMER && f.vis == FlyoutVis::Open {
-                    f.status = system_status::query_system_status();
-                    if f.kind == FlyoutKind::Battery {
-                        f.power_plans = system_status::list_power_plans();
-                        if let Some((_, t)) = f.power_confirm {
-                            if t.elapsed().as_millis() >= 3500 {
-                                f.power_confirm = None;
-                            }
-                        }
-                    } else if f.kind == FlyoutKind::Media {
-                        media_control::request_async_refresh(f.dock_hwnd);
+                if let Ok(mut f) = rc.try_borrow_mut() {
+                    if wparam.0 == FLYOUT_TICK_TIMER {
+                        f.tick_periodic();
+                    } else if wparam.0 == FLYOUT_MENU_WATCH_TIMER {
+                        f.tick_outside_click_watch();
                     }
-                    f.render_frame();
-                } else if wparam.0 == FLYOUT_MENU_WATCH_TIMER {
-                    f.tick_outside_click_watch();
+                }
+                return LRESULT(0);
+            }
+            WM_CAPTURECHANGED => {
+                if let Ok(mut f) = rc.try_borrow_mut() {
+                    f.dragging_volume = false;
+                    f.dragging_brightness = None;
+                    f.dragging_icon_size = false;
                 }
                 return LRESULT(0);
             }
             WM_MOUSEACTIVATE => {
-                if f.wifi_pwd_target.is_none() && f.recording_hotkey.is_none() {
+                let no_activate = rc
+                    .try_borrow()
+                    .map(|f| f.wifi_pwd_target.is_none() && f.recording_hotkey.is_none())
+                    .unwrap_or(true);
+                if no_activate {
                     return LRESULT(MA_NOACTIVATE as isize);
                 }
             }
             WM_ACTIVATE => {
                 let state = (wparam.0 & 0xFFFF) as u32;
                 if state == WA_INACTIVE {
-                    // Only keep Tray open across WA_INACTIVE if user ACTUALLY just left/right-clicked
-                    // an icon inside the Tray (or a native context menu is actively open right now);
-                    // otherwise clicking any other window immediately dismisses the Tray!
-                    let keep_for_tray_menu = f.kind == FlyoutKind::Tray
-                        && (f.tray_rclick_at
-                            .map(|t| t.elapsed().as_millis() < 650)
-                            .unwrap_or(false)
-                            || system_status::is_context_menu_open());
-                    if !keep_for_tray_menu {
-                        f.start_close();
+                    if let Ok(mut f) = rc.try_borrow_mut() {
+                        // Only keep Tray open across WA_INACTIVE if user ACTUALLY just left/right-clicked
+                        // an icon inside the Tray (or a native context menu is actively open right now);
+                        // otherwise clicking any other window immediately dismisses the Tray!
+                        let keep_for_tray_menu = f.kind == FlyoutKind::Tray
+                            && (f
+                                .tray_rclick_at
+                                .map(|t| t.elapsed().as_millis() < 650)
+                                .unwrap_or(false)
+                                || system_status::is_context_menu_open());
+                        if !keep_for_tray_menu {
+                            f.start_close();
+                        }
                     }
                 } else if state == WA_ACTIVE || state == WA_CLICKACTIVE {
                     // Keep the 20ms outside-click watcher running cleanly while open
@@ -4658,75 +5042,104 @@ unsafe extern "system" fn flyout_wnd_proc(
                 return LRESULT(0);
             }
             WM_KEYDOWN => {
-                f.on_key_down(VIRTUAL_KEY(wparam.0 as u16));
+                if let Ok(mut f) = rc.try_borrow_mut() {
+                    f.on_key_down(VIRTUAL_KEY(wparam.0 as u16));
+                }
                 return LRESULT(0);
             }
             WM_SYSKEYDOWN => {
-                if f.recording_hotkey.is_some() {
-                    f.on_key_down(VIRTUAL_KEY(wparam.0 as u16));
+                let is_rec = rc
+                    .try_borrow()
+                    .map(|f| f.recording_hotkey.is_some())
+                    .unwrap_or(false);
+                if is_rec {
+                    if let Ok(mut f) = rc.try_borrow_mut() {
+                        f.on_key_down(VIRTUAL_KEY(wparam.0 as u16));
+                    }
                     return LRESULT(0);
                 }
             }
             WM_CHAR => {
-                f.on_char(wparam.0 as u32);
+                if let Ok(mut f) = rc.try_borrow_mut() {
+                    f.on_char(wparam.0 as u32);
+                }
                 return LRESULT(0);
             }
             WM_MOUSEMOVE => {
-                let (x, y) = f.dip_from_lparam(lparam);
-                f.on_mouse_move(x, y);
+                if let Ok(mut f) = rc.try_borrow_mut() {
+                    let (x, y) = f.dip_from_lparam(lparam);
+                    f.on_mouse_move(x, y);
+                }
                 return LRESULT(0);
             }
             WM_LBUTTONDOWN => {
-                let (x, y) = f.dip_from_lparam(lparam);
-                f.on_lbutton_down(x, y);
+                if let Ok(mut f) = rc.try_borrow_mut() {
+                    let (x, y) = f.dip_from_lparam(lparam);
+                    f.on_lbutton_down(x, y);
+                }
                 return LRESULT(0);
             }
             WM_LBUTTONUP => {
-                let (x, y) = f.dip_from_lparam(lparam);
-                f.on_lbutton_up(x, y);
+                if let Ok(mut f) = rc.try_borrow_mut() {
+                    let (x, y) = f.dip_from_lparam(lparam);
+                    f.on_lbutton_up(x, y);
+                }
                 return LRESULT(0);
             }
             WM_RBUTTONDOWN => {
-                let (x, y) = f.dip_from_lparam(lparam);
-                f.on_rbutton_down(x, y);
+                if let Ok(mut f) = rc.try_borrow_mut() {
+                    let (x, y) = f.dip_from_lparam(lparam);
+                    f.on_rbutton_down(x, y);
+                }
                 return LRESULT(0);
             }
             WM_RBUTTONUP => {
-                let (x, y) = f.dip_from_lparam(lparam);
-                f.on_rbutton_up(x, y);
+                if let Ok(mut f) = rc.try_borrow_mut() {
+                    let (x, y) = f.dip_from_lparam(lparam);
+                    f.on_rbutton_up(x, y);
+                }
                 return LRESULT(0);
             }
             WM_MBUTTONUP => {
-                let (x, y) = f.dip_from_lparam(lparam);
-                f.on_mbutton_up(x, y);
+                if let Ok(mut f) = rc.try_borrow_mut() {
+                    let (x, y) = f.dip_from_lparam(lparam);
+                    f.on_mbutton_up(x, y);
+                }
                 return LRESULT(0);
             }
             WM_MOUSEWHEEL => {
-                let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
-                f.on_mouse_wheel(delta);
+                if let Ok(mut f) = rc.try_borrow_mut() {
+                    let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+                    f.on_mouse_wheel(delta);
+                }
                 return LRESULT(0);
             }
             WM_SETCURSOR => {
-                let cid = if f.hovered.is_some()
-                    || f.dragging_volume
-                    || f.dragging_brightness.is_some()
-                    || f.dragging_icon_size
-                {
-                    IDC_HAND
-                } else {
-                    IDC_ARROW
-                };
+                let hand = rc
+                    .try_borrow()
+                    .map(|f| {
+                        f.hovered.is_some()
+                            || f.dragging_volume
+                            || f.dragging_brightness.is_some()
+                            || f.dragging_icon_size
+                    })
+                    .unwrap_or(false);
+                let cid = if hand { IDC_HAND } else { IDC_ARROW };
                 if let Ok(h) = LoadCursorW(None, cid) {
                     SetCursor(h);
                 }
                 return LRESULT(1);
             }
             WM_DWMCOMPOSITIONCHANGED => {
-                apply_dwm_realtime_glass(hwnd, f.pal());
+                if let Ok(f) = rc.try_borrow() {
+                    apply_dwm_realtime_glass(hwnd, f.pal());
+                }
                 return LRESULT(0);
             }
             WM_CLOSE => {
-                f.start_close();
+                if let Ok(mut f) = rc.try_borrow_mut() {
+                    f.start_close();
+                }
                 return LRESULT(0);
             }
             WM_DESTROY => {
@@ -4773,18 +5186,7 @@ fn apply_dwm_realtime_glass(hwnd: HWND, pal: PanelPalette) {
             std::mem::size_of::<u32>() as u32,
         );
 
-        let mut policy = AccentPolicy {
-            accent_state: 4,
-            accent_flags: 2,
-            gradient_color: pal.dwm_acrylic_tint,
-            animation_id: 0,
-        };
-        let mut data = WindowCompositionAttribData {
-            attrib: 19,
-            pv_data: &mut policy as *mut AccentPolicy as *mut std::ffi::c_void,
-            cb_data: std::mem::size_of::<AccentPolicy>(),
-        };
-        let _ = SetWindowCompositionAttribute(hwnd, &mut data);
+        win32_util::set_window_accent_policy(hwnd, 4, 2, pal.dwm_acrylic_tint);
     }
 }
 
@@ -4793,47 +5195,4 @@ fn format_mm_ss(secs: f64) -> String {
     let m = total / 60;
     let s = total % 60;
     format!("{}:{:02}", m, s)
-}
-
-fn read_clipboard_text() -> Option<String> {
-    unsafe {
-        if OpenClipboard(None).is_err() {
-            return None;
-        }
-        let mut out = None;
-        if let Ok(h) = GetClipboardData(CF_UNICODETEXT.0 as u32) {
-            let ptr = GlobalLock(windows::Win32::Foundation::HGLOBAL(h.0 as *mut _)) as *const u16;
-            if !ptr.is_null() {
-                let mut len = 0usize;
-                while len < 256 && *ptr.add(len) != 0 {
-                    len += 1;
-                }
-                out = Some(String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len)));
-                let _ = GlobalUnlock(windows::Win32::Foundation::HGLOBAL(h.0 as *mut _));
-            }
-        }
-        let _ = CloseClipboard();
-        out
-    }
-}
-
-fn force_activate_flyout(hwnd: HWND) {
-    unsafe {
-        let _ = AllowSetForegroundWindow(ASFW_ANY);
-        let cur_tid = GetCurrentThreadId();
-        let fg = GetForegroundWindow();
-        let fg_tid = if !fg.is_invalid() && !IsHungAppWindow(fg).as_bool() {
-            GetWindowThreadProcessId(fg, None)
-        } else {
-            0
-        };
-        let attached = fg_tid != 0
-            && fg_tid != cur_tid
-            && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
-        let _ = BringWindowToTop(hwnd);
-        let _ = SetForegroundWindow(hwnd);
-        if attached {
-            let _ = AttachThreadInput(cur_tid, fg_tid, false);
-        }
-    }
 }

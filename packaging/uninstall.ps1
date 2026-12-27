@@ -23,8 +23,13 @@ if ($pkg) {
 }
 
 # 3. Remove auto-start & Start Menu shortcut
-Write-Host "[3/4] 正在清理开机自启与快捷方式..." -ForegroundColor Yellow
+Write-Host "[3/4] 正在清理开机自启、剪贴板缓存与快捷方式..." -ForegroundColor Yellow
+Unregister-ScheduledTask -TaskName "DeskPadAutoStart" -Confirm:$false -ErrorAction SilentlyContinue
 Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "DeskPad" -ErrorAction SilentlyContinue
+$clipDir = Join-Path $env:LOCALAPPDATA "DeskPad\Clipboard"
+if (Test-Path $clipDir) {
+    Remove-Item -LiteralPath $clipDir -Recurse -Force -ErrorAction SilentlyContinue
+}
 $lnkPath = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\DeskPad.lnk"
 if (Test-Path $lnkPath) {
     Remove-Item -Force $lnkPath

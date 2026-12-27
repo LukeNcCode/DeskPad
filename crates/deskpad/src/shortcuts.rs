@@ -19,9 +19,8 @@ use windows::Win32::Storage::FileSystem::{
     FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadDirectoryChangesW,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IDispatch, IPersistFile,
-    IServiceProvider, STGM_READ,
+    CLSCTX_ALL, CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, CoCreateInstance, CoTaskMemFree,
+    IDispatch, IPersistFile, IServiceProvider, STGM_READ,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
@@ -665,19 +664,152 @@ pub fn shell_execute_smart(
     let params_owned = params.map(str::to_string);
     let dir_owned = dir.map(str::to_string);
     thread::spawn(move || {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        }
+        let _com = crate::win32_util::ComGuard::init_sta();
         shell_execute_smart_blocking(
             &file_owned,
             params_owned.as_deref(),
             dir_owned.as_deref(),
             as_admin,
         );
-        unsafe {
-            CoUninitialize();
-        }
     });
+}
+
+/// Secondary Medium-IL de-elevation fallback via Explorer's primary token (`DuplicateTokenEx` +
+/// `CreateProcessWithTokenW`) when `IShellDispatch2` COM is momentarily unavailable.
+fn de_elevate_via_explorer_token(file: &str, params: Option<&str>, dir: Option<&str>) -> bool {
+    use windows::Win32::Security::{
+        DuplicateTokenEx, SecurityImpersonation, TokenPrimary, TOKEN_ADJUST_DEFAULT,
+        TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{
+        CreateProcessWithTokenW, LOGON_WITH_PROFILE, OpenProcess, OpenProcessToken,
+        PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+        STARTUPINFOW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
+
+    let is_direct_exe = file.to_ascii_lowercase().ends_with(".exe");
+    let (app_cmd, cmd_line) = if is_direct_exe {
+        let quoted = quote_windows_arg(file);
+        let full = match params {
+            Some(p) if !p.is_empty() => format!("{} {}", quoted, p),
+            _ => quoted,
+        };
+        (Some(file.to_string()), full)
+    } else {
+        // Delegate `.lnk`, `.url`, folders, and documents to Medium-IL `explorer.exe`
+        let explorer = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+            .join("explorer.exe");
+        let explorer_str = explorer.to_string_lossy().into_owned();
+        let full = format!("{} {}", quote_windows_arg(&explorer_str), quote_windows_arg(file));
+        (Some(explorer_str), full)
+    };
+
+    unsafe {
+        let shell_hwnd = GetShellWindow();
+        if shell_hwnd.is_invalid() {
+            return false;
+        }
+        let mut shell_pid: u32 = 0;
+        GetWindowThreadProcessId(shell_hwnd, Some(&mut shell_pid));
+        if shell_pid == 0 {
+            return false;
+        }
+        let Ok(hproc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, shell_pid) else {
+            return false;
+        };
+        let mut shell_tok = HANDLE::default();
+        let opened = OpenProcessToken(hproc, TOKEN_DUPLICATE | TOKEN_QUERY, &mut shell_tok).is_ok();
+        let _ = CloseHandle(hproc);
+        if !opened || shell_tok.is_invalid() {
+            return false;
+        }
+        let mut prim_tok = HANDLE::default();
+        let dup_ok = DuplicateTokenEx(
+            shell_tok,
+            TOKEN_ASSIGN_PRIMARY
+                | TOKEN_DUPLICATE
+                | TOKEN_QUERY
+                | TOKEN_ADJUST_DEFAULT
+                | TOKEN_ADJUST_SESSIONID,
+            None,
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut prim_tok,
+        )
+        .is_ok();
+        let _ = CloseHandle(shell_tok);
+        if !dup_ok || prim_tok.is_invalid() {
+            return false;
+        }
+
+        let app_w: Option<Vec<u16>> = app_cmd.as_deref().map(crate::win32_util::to_wide);
+        let mut cmd_w: Vec<u16> = crate::win32_util::to_wide(&cmd_line);
+        let dir_w: Option<Vec<u16>> = dir
+            .filter(|d| !d.is_empty())
+            .map(crate::win32_util::to_wide);
+        let si = STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            ..Default::default()
+        };
+        let mut pi = PROCESS_INFORMATION::default();
+        let ok = CreateProcessWithTokenW(
+            prim_tok,
+            LOGON_WITH_PROFILE,
+            app_w
+                .as_ref()
+                .map(|v| PCWSTR(v.as_ptr()))
+                .unwrap_or(PCWSTR::null()),
+            windows::core::PWSTR(cmd_w.as_mut_ptr()),
+            PROCESS_CREATION_FLAGS(0),
+            None,
+            dir_w
+                .as_ref()
+                .map(|v| PCWSTR(v.as_ptr()))
+                .unwrap_or(PCWSTR::null()),
+            &si,
+            &mut pi,
+        )
+        .is_ok();
+        let _ = CloseHandle(prim_tok);
+        if ok {
+            let _ = CloseHandle(pi.hThread);
+            let _ = CloseHandle(pi.hProcess);
+        }
+        ok
+    }
+}
+
+/// Quotes a single argument according to Windows `CommandLineToArgvW` backslash-escaping rules
+/// (properly doubling backslashes preceding `"` and trailing backslashes before the closing `"`).
+pub(crate) fn quote_windows_arg(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
 }
 
 /// Synchronous inner implementation of [`shell_execute_smart`] (must be called off the UI thread).
@@ -688,26 +820,35 @@ pub(crate) fn shell_execute_smart_blocking(
     as_admin: bool,
 ) {
     if !as_admin && is_current_process_elevated() {
-        if let Ok(dispatch) = resolve_explorer_shell_dispatch() {
-            let file_bstr = BSTR::from(file);
-            let v_args = match params {
-                Some(p) if !p.is_empty() => VARIANT::from(BSTR::from(p)),
-                _ => VARIANT::default(),
-            };
-            let v_dir = match dir {
-                Some(d) if !d.is_empty() => VARIANT::from(BSTR::from(d)),
-                _ => VARIANT::default(),
-            };
-            let v_verb = VARIANT::from(BSTR::from("open"));
-            let v_show = VARIANT::from(SW_SHOWNORMAL.0);
-            if unsafe {
-                dispatch
-                    .ShellExecute(&file_bstr, &v_args, &v_dir, &v_verb, &v_show)
-                    .is_ok()
-            } {
-                return;
+        for attempt in 0..2 {
+            if let Ok(dispatch) = resolve_explorer_shell_dispatch() {
+                let file_bstr = BSTR::from(file);
+                let v_args = match params {
+                    Some(p) if !p.is_empty() => VARIANT::from(BSTR::from(p)),
+                    _ => VARIANT::default(),
+                };
+                let v_dir = match dir {
+                    Some(d) if !d.is_empty() => VARIANT::from(BSTR::from(d)),
+                    _ => VARIANT::default(),
+                };
+                let v_verb = VARIANT::from(BSTR::from("open"));
+                let v_show = VARIANT::from(SW_SHOWNORMAL.0);
+                if unsafe {
+                    dispatch
+                        .ShellExecute(&file_bstr, &v_args, &v_dir, &v_verb, &v_show)
+                        .is_ok()
+                } {
+                    return;
+                }
+            }
+            if attempt == 0 {
+                thread::sleep(Duration::from_millis(45));
             }
         }
+        // Secondary Medium-IL de-elevation fallback via Explorer's token — NEVER silently fall
+        // through to elevated `ShellExecuteW` when `as_admin == false`!
+        let _ = de_elevate_via_explorer_token(file, params, dir);
+        return;
     }
 
     let verb = if as_admin { w!("runas") } else { w!("open") };
@@ -783,6 +924,11 @@ pub fn spawn_desktop_watchers(notify_hwnd: HWND, stop_flag: Arc<AtomicBool>) {
 }
 
 fn watch_directory_loop(dir: &Path, watch_subtree: bool, notify_hwnd: HWND, stop: Arc<AtomicBool>) {
+    use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
+    use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+    use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
+
     let wide = to_wide(dir.as_os_str());
     let handle: HANDLE = unsafe {
         match CreateFileW(
@@ -791,11 +937,20 @@ fn watch_directory_loop(dir: &Path, watch_subtree: bool, notify_hwnd: HWND, stop
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             None,
             OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
             None,
         ) {
             Ok(h) => h,
             Err(_) => return,
+        }
+    };
+    let event = unsafe {
+        match CreateEventW(None, true, false, PCWSTR::null()) {
+            Ok(e) => e,
+            Err(_) => {
+                let _ = CloseHandle(handle);
+                return;
+            }
         }
     };
 
@@ -803,8 +958,12 @@ fn watch_directory_loop(dir: &Path, watch_subtree: bool, notify_hwnd: HWND, stop
     let mut last_notify = Instant::now() - Duration::from_secs(10);
 
     while !stop.load(Ordering::Relaxed) {
-        let mut bytes_returned: u32 = 0;
-        let ok = unsafe {
+        let mut overlapped = OVERLAPPED {
+            hEvent: event,
+            ..Default::default()
+        };
+        let issued = unsafe {
+            let _ = ResetEvent(event);
             ReadDirectoryChangesW(
                 handle,
                 buf.as_mut_ptr() as *mut _,
@@ -813,12 +972,38 @@ fn watch_directory_loop(dir: &Path, watch_subtree: bool, notify_hwnd: HWND, stop
                 FILE_NOTIFY_CHANGE_FILE_NAME
                     | FILE_NOTIFY_CHANGE_LAST_WRITE
                     | FILE_NOTIFY_CHANGE_CREATION,
-                Some(&mut bytes_returned),
                 None,
+                Some(&mut overlapped),
                 None,
             )
+            .is_ok()
         };
-        if ok.is_err() || stop.load(Ordering::Relaxed) {
+        if !issued {
+            break;
+        }
+        let mut completed = false;
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                unsafe {
+                    let _ = CancelIoEx(handle, Some(&overlapped));
+                }
+                break;
+            }
+            let wait = unsafe { WaitForSingleObject(event, 250) };
+            if wait == WAIT_OBJECT_0 {
+                let mut bytes_returned = 0u32;
+                completed = unsafe {
+                    GetOverlappedResult(handle, &overlapped, &mut bytes_returned, false).is_ok()
+                };
+                break;
+            } else if wait != WAIT_TIMEOUT {
+                unsafe {
+                    let _ = CancelIoEx(handle, Some(&overlapped));
+                }
+                break;
+            }
+        }
+        if !completed || stop.load(Ordering::Relaxed) {
             break;
         }
         // Debounce rapid installer bursts
@@ -826,11 +1011,14 @@ fn watch_directory_loop(dir: &Path, watch_subtree: bool, notify_hwnd: HWND, stop
         if now.duration_since(last_notify) >= Duration::from_millis(350) {
             last_notify = now;
             thread::sleep(Duration::from_millis(250));
-            ipc::post_refresh(notify_hwnd);
+            if !stop.load(Ordering::Relaxed) {
+                ipc::post_refresh(notify_hwnd);
+            }
         }
     }
 
     unsafe {
+        let _ = CloseHandle(event);
         let _ = CloseHandle(handle);
     }
 }
@@ -858,10 +1046,7 @@ pub fn launch_app_with_files(app_path: &Path, files: &[PathBuf]) {
         if i > 0 {
             args.push(' ');
         }
-        let s = f.to_string_lossy().replace('"', "\\\"");
-        args.push('"');
-        args.push_str(&s);
-        args.push('"');
+        args.push_str(&quote_windows_arg(&f.to_string_lossy()));
     }
 
     let file = resolved.to_string_lossy();
@@ -872,18 +1057,26 @@ pub fn launch_app_with_files(app_path: &Path, files: &[PathBuf]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+    use crate::win32_util::ComGuard;
 
     #[test]
     fn resolves_explorer_shell_dispatch_for_unelevated_app_launch() {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        }
+        let _com = ComGuard::init_sta();
         let disp = resolve_explorer_shell_dispatch();
         assert!(
             disp.is_ok(),
             "Expected IShellDispatch2 via Explorer desktop view to resolve cleanly: {:?}",
             disp.err()
         );
+    }
+
+    #[test]
+    fn quotes_windows_command_line_arguments_correctly() {
+        assert_eq!(quote_windows_arg(r"C:\My Docs\test.txt"), r#""C:\My Docs\test.txt""#);
+        // Trailing backslash inside quotes must be doubled so it does not escape closing quote!
+        assert_eq!(quote_windows_arg(r"C:\My Dir\"), r#""C:\My Dir\\""#);
+        // Embedded quote preceded by backslashes must double backslashes + escape the quote!
+        assert_eq!(quote_windows_arg(r#"a\"b"#), r#""a\\\"b""#);
+        assert_eq!(quote_windows_arg(r#"hello "world""#), r#""hello \"world\"""#);
     }
 }

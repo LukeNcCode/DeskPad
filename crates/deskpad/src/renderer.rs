@@ -8,30 +8,37 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    CLSID_D2D1GaussianBlur, D2D1CreateFactory, D2D1_ANTIALIAS_MODE_ALIASED,
-    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
-    D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,
-    D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
-    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_INTERPOLATION_MODE_MULTI_SAMPLE_LINEAR,
-    D2D1_PROPERTY_TYPE_ENUM, D2D1_PROPERTY_TYPE_FLOAT, D2D1_ROUNDED_RECT, D2D1_UNIT_MODE_DIPS,
-    ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Effect, ID2D1Factory1,
-    ID2D1SolidColorBrush,
+    CLSID_D2D1GaussianBlur, D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+    D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED,
+    D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION,
+    D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_INTERPOLATION_MODE_MULTI_SAMPLE_LINEAR, D2D1_PROPERTY_TYPE_ENUM,
+    D2D1_PROPERTY_TYPE_FLOAT, D2D1_ROUNDED_RECT, D2D1_UNIT_MODE_DIPS, ID2D1Bitmap1, ID2D1Device,
+    ID2D1DeviceContext, ID2D1Effect, ID2D1Factory1, ID2D1SolidColorBrush,
 };
+#[cfg(test)]
+use windows::Win32::Graphics::Direct2D::{D2D1CreateFactory, D2D1_FACTORY_TYPE_SINGLE_THREADED};
+#[cfg(test)]
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
+use windows::Win32::Graphics::Direct3D11::ID3D11Device;
+#[cfg(test)]
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, ID3D11Device,
+    D3D11CreateDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
 };
+#[cfg(test)]
+use windows::Win32::Graphics::DirectComposition::DCompositionCreateDevice3;
 use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice3, DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR,
-    IDCompositionAnimation, IDCompositionDesktopDevice, IDCompositionScaleTransform,
-    IDCompositionSurface, IDCompositionTarget, IDCompositionVisual2, IDCompositionVisual3,
+    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR, IDCompositionAnimation,
+    IDCompositionDesktopDevice, IDCompositionScaleTransform, IDCompositionSurface,
+    IDCompositionTarget, IDCompositionVisual2, IDCompositionVisual3,
 };
+#[cfg(test)]
+use windows::Win32::Graphics::DirectWrite::{DWriteCreateFactory, DWRITE_FACTORY_TYPE_SHARED};
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
-    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
-    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
     DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
     DWRITE_WORD_WRAPPING_WRAP, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
@@ -39,10 +46,12 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
+#[cfg(test)]
+use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIFactory2};
 use windows::Win32::Graphics::Dxgi::{
     DXGI_PRESENT, DXGI_PRESENT_PARAMETERS, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
     DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
-    IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
+    IDXGISurface, IDXGISwapChain1,
 };
 
 use crate::icon_loader::IconPixels;
@@ -234,6 +243,7 @@ impl Renderer {
         }
     }
 
+    #[cfg(test)]
     pub fn new(hwnd: HWND, width_px: u32, height_px: u32, dpi: f32) -> windows::core::Result<Self> {
         let w = width_px.max(64);
         let h = height_px.max(64);
@@ -419,13 +429,29 @@ impl Renderer {
         unsafe {
             self.ctx.SetTarget(None);
             self.target_bitmap = None;
-            self.swap_chain.ResizeBuffers(
+            if let Ok(d3d_ctx) = self._d3d_device.GetImmediateContext() {
+                d3d_ctx.OMSetRenderTargets(None, None);
+                d3d_ctx.Flush();
+            }
+            if let Err(e) = self.swap_chain.ResizeBuffers(
                 2,
                 w,
                 h,
                 DXGI_FORMAT_B8G8R8A8_UNORM,
                 DXGI_SWAP_CHAIN_FLAG(0),
-            )?;
+            ) {
+                let code = e.code().0 as u32;
+                if matches!(code, 0x8899_000C | 0x887A_0005 | 0x887A_0007 | 0x887A_0006) {
+                    self.width_px = w;
+                    self.height_px = h;
+                    if self.recreate_device() {
+                        return Ok(());
+                    }
+                    return Err(e);
+                }
+                let _ = self.bind_swapchain_target();
+                return Err(e);
+            }
         }
         self.width_px = w;
         self.height_px = h;
@@ -615,70 +641,83 @@ impl Renderer {
             if let Some(ref surf) = self.wallpaper_surface {
                 let mut offset = POINT::default();
                 let dxgi_surf: IDXGISurface = surf.BeginDraw(None, &mut offset)?;
-                let surf_props = D2D1_BITMAP_PROPERTIES1 {
-                    pixelFormat: D2D1_PIXEL_FORMAT {
-                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                    },
-                    dpiX: 96.0,
-                    dpiY: 96.0,
-                    bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-                    ..Default::default()
-                };
-                let surf_bmp = self
-                    .ctx
-                    .CreateBitmapFromDxgiSurface(&dxgi_surf, Some(&surf_props))?;
+                // Always close `BeginDraw` cleanly even if `CreateBitmapFromDxgiSurface` fails,
+                // and unbind `self.ctx` before releasing `dxgi_surf` so the DComp device is NEVER locked!
+                let draw_res: windows::core::Result<()> = (|| {
+                    let surf_props = D2D1_BITMAP_PROPERTIES1 {
+                        pixelFormat: D2D1_PIXEL_FORMAT {
+                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                        },
+                        dpiX: 96.0,
+                        dpiY: 96.0,
+                        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                        ..Default::default()
+                    };
+                    let surf_bmp = self
+                        .ctx
+                        .CreateBitmapFromDxgiSurface(&dxgi_surf, Some(&surf_props))?;
 
-                let ox = offset.x as f32;
-                let oy = offset.y as f32;
-                let dst = rect(ox, oy, ox + w as f32, oy + h as f32);
+                    let ox = offset.x as f32;
+                    let oy = offset.y as f32;
+                    let dst = rect(ox, oy, ox + w as f32, oy + h as f32);
 
-                self.ctx.SetTarget(&surf_bmp);
-                self.ctx.SetDpi(96.0, 96.0);
-                self.ctx.BeginDraw();
-                self.ctx.SetTransform(&mat_identity());
-                self.ctx.PushAxisAlignedClip(&dst, D2D1_ANTIALIAS_MODE_ALIASED);
+                    self.ctx.SetTarget(&surf_bmp);
+                    self.ctx.SetDpi(96.0, 96.0);
+                    self.ctx.BeginDraw();
+                    self.ctx.SetTransform(&mat_identity());
+                    self.ctx.PushAxisAlignedClip(&dst, D2D1_ANTIALIAS_MODE_ALIASED);
 
-                if let Some(ref effect) = self.blur_effect {
-                    effect.SetInput(0, &src_bmp, true);
-                    if let Ok(output) = effect.GetOutput() {
-                        let target_pt = D2D_POINT_2F { x: ox, y: oy };
-                        let src_rect = rect(0.0, 0.0, w as f32, h as f32);
-                        self.ctx.DrawImage(
-                            &output,
-                            Some(&target_pt),
-                            Some(&src_rect),
+                    if let Some(ref effect) = self.blur_effect {
+                        effect.SetInput(0, &src_bmp, true);
+                        if let Ok(output) = effect.GetOutput() {
+                            let target_pt = D2D_POINT_2F { x: ox, y: oy };
+                            let src_rect = rect(0.0, 0.0, w as f32, h as f32);
+                            self.ctx.DrawImage(
+                                &output,
+                                Some(&target_pt),
+                                Some(&src_rect),
+                                D2D1_INTERPOLATION_MODE_LINEAR,
+                                D2D1_COMPOSITE_MODE_SOURCE_OVER,
+                            );
+                        }
+                        effect.SetInput(0, None, true);
+                    } else {
+                        self.ctx.DrawBitmap(
+                            &src_bmp,
+                            Some(&dst),
+                            1.0,
                             D2D1_INTERPOLATION_MODE_LINEAR,
-                            D2D1_COMPOSITE_MODE_SOURCE_OVER,
+                            None,
+                            None,
                         );
                     }
-                    effect.SetInput(0, None, true);
-                } else {
-                    self.ctx.DrawBitmap(
-                        &src_bmp,
-                        Some(&dst),
-                        1.0,
-                        D2D1_INTERPOLATION_MODE_LINEAR,
-                        None,
-                        None,
-                    );
-                }
 
-                // Bake adaptive dark-glass tint ONCE into the wallpaper surface (saves a full 4M-px pass per frame!)
-                self.fill_rect(dst, rgba(0.05, 0.07, 0.12, veil_alpha));
+                    // Bake adaptive dark-glass tint ONCE into the wallpaper surface
+                    self.fill_rect(dst, rgba(0.05, 0.07, 0.12, veil_alpha));
 
-                self.ctx.PopAxisAlignedClip();
-                let _ = self.ctx.EndDraw(None, None);
+                    self.ctx.PopAxisAlignedClip();
+                    let _ = self.ctx.EndDraw(None, None);
 
-                // Restore main UI swapchain target & monitor DPI BEFORE releasing the DComp surface!
+                    self.ctx.SetTransform(&mat_identity());
+                    self.ctx.SetDpi(self.dpi, self.dpi);
+                    self.ctx.SetTarget(None);
+                    drop(surf_bmp);
+                    Ok(())
+                })();
+
+                // Always unbind `ctx` and release `dxgi_surf` BEFORE `surf.EndDraw()`!
                 self.ctx.SetTransform(&mat_identity());
                 self.ctx.SetDpi(self.dpi, self.dpi);
                 if let Some(ref target) = self.target_bitmap {
                     self.ctx.SetTarget(target);
+                } else {
+                    self.ctx.SetTarget(None);
                 }
-                drop(surf_bmp);
                 drop(dxgi_surf);
-                surf.EndDraw()?;
+                let end_res = surf.EndDraw();
+                draw_res?;
+                end_res?;
             }
 
             self.wallpaper_loaded = true;
@@ -740,6 +779,11 @@ impl Renderer {
             }
         }
         self.icon_bitmaps.get(id)
+    }
+
+    pub fn set_icon(&mut self, id: &str, pixels: &IconPixels) -> Option<&ID2D1Bitmap1> {
+        self.icon_bitmaps.remove(id);
+        self.ensure_icon(id, pixels)
     }
 
     pub fn get_icon(&self, id: &str) -> Option<&ID2D1Bitmap1> {
@@ -866,9 +910,19 @@ impl Renderer {
         }
         self.dcomp_device = None;
 
-        if let Ok(fresh) = Self::new(self.hwnd, self.width_px, self.height_px, self.dpi) {
-            *self = fresh;
-            return true;
+        // Use `SharedGpuContext::new()` so recovery pins to the primary display adapter on
+        // Optimus/hybrid laptops instead of falling back to adapter 0!
+        if let Ok(fresh_shared) = SharedGpuContext::new() {
+            if let Ok(fresh) = Self::new_with_shared(
+                &fresh_shared,
+                self.hwnd,
+                self.width_px,
+                self.height_px,
+                self.dpi,
+            ) {
+                *self = fresh;
+                return true;
+            }
         }
         false
     }

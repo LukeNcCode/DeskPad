@@ -24,6 +24,7 @@ mod lyrics;
 mod media_control;
 mod ntfs_index;
 mod perf_monitor;
+mod persistence;
 mod renderer;
 mod screenshot;
 mod search;
@@ -38,13 +39,13 @@ mod top_bar;
 mod tray_proxy;
 mod updater;
 mod wallpaper;
+mod win32_util;
 mod window_tracker;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
@@ -112,11 +113,25 @@ fn parse_mode() -> LaunchMode {
     }
 }
 
+fn install_panic_safety_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        // Under `panic = "abort"`, Drop never runs — always restore the native Windows 11
+        // taskbar and desktop icons before aborting so the user is never stranded!
+        let _ = std::panic::catch_unwind(|| {
+            taskbar_guard::restore_native_taskbar_from_saved_config();
+            desktop_icons::set_desktop_icons_visible(true);
+        });
+        prev(info);
+    }));
+}
+
 fn main() {
+    install_panic_safety_hook();
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
+    let _com_guard = win32_util::ComGuard::init_sta();
 
     let mode = parse_mode();
 
@@ -124,22 +139,19 @@ fn main() {
     match &mode {
         LaunchMode::MoveShortcuts(src, dst) => {
             app_vault::run_move_shortcuts_command(src, dst);
-            unsafe { CoUninitialize() };
             return;
         }
         LaunchMode::MoveDir(src, dst) => {
             app_vault::run_move_dir_command(src, dst);
-            unsafe { CoUninitialize() };
             return;
         }
         LaunchMode::MoveFile(src, dst) => {
             app_vault::run_move_file_command(src, dst);
-            unsafe { CoUninitialize() };
             return;
         }
         LaunchMode::IndexSync(cache, staging) => {
             let code = ntfs_index::run_index_sync_command(cache, staging);
-            unsafe { CoUninitialize() };
+            drop(_com_guard);
             std::process::exit(code);
         }
         LaunchMode::UninstallRestore => {
@@ -147,12 +159,10 @@ fn main() {
             std::thread::sleep(std::time::Duration::from_millis(250));
             taskbar_guard::restore_native_taskbar_from_saved_config();
             app_vault::prepare_uninstall_restore();
-            unsafe { CoUninitialize() };
             return;
         }
         LaunchMode::RestoreTaskbar => {
             taskbar_guard::restore_native_taskbar_from_saved_config();
-            unsafe { CoUninitialize() };
             return;
         }
         _ => {}
@@ -175,7 +185,6 @@ fn main() {
 
     if let Some(msg) = forward_msg {
         if ipc::notify_existing_instance(msg) {
-            unsafe { CoUninitialize() };
             return;
         }
     }
@@ -186,13 +195,11 @@ fn main() {
             if let Some(msg) = forward_msg {
                 let _ = ipc::notify_existing_instance(msg);
             }
-            unsafe { CoUninitialize() };
             return;
         }
     };
 
     if mode == LaunchMode::Quit {
-        unsafe { CoUninitialize() };
         return;
     }
 
@@ -209,7 +216,6 @@ fn main() {
     let mut app = match launchpad::LaunchpadApp::create(defer_launchpad_load) {
         Ok(app) => app,
         Err(_) => {
-            unsafe { CoUninitialize() };
             return;
         }
     };
@@ -241,7 +247,7 @@ fn main() {
 
     unsafe {
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -249,9 +255,7 @@ fn main() {
 
     stop_watchers.store(true, Ordering::Relaxed);
     drop(app);
-    unsafe {
-        CoUninitialize();
-    }
+    anim::shutdown_vsync_hub();
 }
 
 #[cfg(test)]
@@ -262,8 +266,8 @@ mod tests {
     fn verifies_win11_route1_layout_and_gpu_pipeline() {
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
+        let _com_guard = win32_util::ComGuard::init_sta();
 
         assert!(
             desktop_icons::find_desktop_defview().is_some(),
@@ -362,12 +366,13 @@ mod tests {
         );
         assert!(!app.ipc_hwnd.is_invalid());
         assert!(!app.overlay_hwnd.is_invalid());
-        let dock = app
-            .dock
-            .as_ref()
-            .expect("LiquidGlassDock should initialize cleanly (HLSL shader + D3D11 + D2D)");
-        assert!(!dock.dock_hwnd.is_invalid());
-        assert!(!dock.sentinel_hwnd.is_invalid());
+        let (has_flyout, has_top_bar, has_context_menu) = app.with_dock(|dock_opt| {
+            let dock = dock_opt
+                .expect("LiquidGlassDock should initialize cleanly (HLSL shader + D3D11 + D2D)");
+            assert!(!dock.dock_hwnd.is_invalid());
+            assert!(!dock.sentinel_hwnd.is_invalid());
+            (dock.has_flyout(), dock.has_top_bar(), dock.has_context_menu())
+        });
 
         let running = window_tracker::enumerate_running_apps(std::process::id());
         println!("WindowTracker enumerated {} running app groups", running.len());
@@ -391,9 +396,9 @@ mod tests {
         assert!(!power_plans.is_empty(), "Expected at least one Windows power plan");
         println!("Power plans ({}): {:?}", power_plans.len(), power_plans.iter().map(|p| (&p.name, p.active)).collect::<Vec<_>>());
 
-        assert!(dock.flyout.is_some(), "Custom DWM Acrylic StatusFlyout should initialize cleanly");
-        assert!(dock.top_bar.is_some(), "macOS-style DWM Acrylic TopMenuBar should initialize cleanly");
-        assert!(dock.context_menu.is_some(), "Custom DWM Acrylic ContextMenu should initialize cleanly");
+        assert!(has_flyout, "Custom DWM Acrylic StatusFlyout should initialize cleanly");
+        assert!(has_top_bar, "macOS-style DWM Acrylic TopMenuBar should initialize cleanly");
+        assert!(has_context_menu, "Custom DWM Acrylic ContextMenu should initialize cleanly");
         let strip_luma = system_status::sample_screen_strip_luma(
             windows::Win32::Foundation::RECT {
                 left: 0,
@@ -435,9 +440,5 @@ mod tests {
         );
 
         drop(app);
-
-        unsafe {
-            CoUninitialize();
-        }
     }
 }

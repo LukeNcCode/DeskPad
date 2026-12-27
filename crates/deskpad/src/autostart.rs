@@ -13,6 +13,8 @@ use windows::Win32::System::Threading::{INFINITE, WaitForSingleObject};
 use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
+use crate::win32_util;
+
 const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const VALUE_NAME: PCWSTR = w!("DeskPad");
 const TASK_NAME: &str = "DeskPadAutoStart";
@@ -60,7 +62,8 @@ fn set_run_key(enabled: bool) -> bool {
 }
 
 fn is_scheduled_task_enabled() -> bool {
-    let Ok(out) = Command::new("schtasks.exe")
+    let schtasks = win32_util::system32_exe("schtasks.exe");
+    let Ok(out) = Command::new(&schtasks)
         .args(["/Query", "/TN", TASK_NAME, "/FO", "LIST"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -70,12 +73,14 @@ fn is_scheduled_task_enabled() -> bool {
     if !out.status.success() {
         return false;
     }
-    let text = String::from_utf8_lossy(&out.stdout).to_lowercase();
+    // Decode GBK/CP936 or UTF-8 accurately so localized Chinese `"已禁用"` always matches!
+    let text = win32_util::decode_windows_output(&out.stdout).to_lowercase();
     !text.contains("disabled") && !text.contains("已禁用")
 }
 
 fn delete_scheduled_task() -> bool {
-    let ok = Command::new("schtasks.exe")
+    let schtasks = win32_util::system32_exe("schtasks.exe");
+    let ok = Command::new(&schtasks)
         .args(["/Delete", "/TN", TASK_NAME, "/F"])
         .creation_flags(CREATE_NO_WINDOW)
         .status()
@@ -85,6 +90,7 @@ fn delete_scheduled_task() -> bool {
         return true;
     }
     // Task was installed by elevated Setup -> request one-shot UAC elevation only when deleting it
+    let schtasks_w = win32_util::path_to_wide(&schtasks);
     let params = format!("/Delete /TN \"{}\" /F", TASK_NAME);
     let params_w: Vec<u16> = params.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
@@ -92,7 +98,7 @@ fn delete_scheduled_task() -> bool {
             cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
             fMask: SEE_MASK_NOCLOSEPROCESS,
             lpVerb: w!("runas"),
-            lpFile: w!("schtasks.exe"),
+            lpFile: PCWSTR(schtasks_w.as_ptr()),
             lpParameters: PCWSTR(params_w.as_ptr()),
             nShow: SW_HIDE.0,
             ..Default::default()
@@ -122,8 +128,8 @@ pub fn set_autostart_enabled(enabled: bool) -> bool {
         if let Ok(exe_path) = env::current_exe() {
             if let Some(dir) = exe_path.parent() {
                 let script = dir.join("register_autostart.ps1");
-                if script.exists() {
-                    let ok = Command::new("powershell.exe")
+                if script.exists() && !win32_util::is_reparse_point(&script) {
+                    let ok = Command::new(win32_util::system_powershell_exe())
                         .args([
                             "-NoProfile",
                             "-ExecutionPolicy",

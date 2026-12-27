@@ -1,5 +1,8 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -26,7 +29,6 @@ use windows::Win32::Graphics::Gdi::{
     DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint, GetMonitorInfoW, MONITORINFO,
     MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint, PAINTSTRUCT, SRCCOPY, SelectObject, ValidateRect,
 };
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Controls::MARGINS;
@@ -40,17 +42,16 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW,
-    DestroyIcon, DestroyWindow,
-    GetCursorPos, GetWindowLongPtrW, GWLP_USERDATA, HICON, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
-    IMAGE_ICON, IsIconic, KillTimer, LR_DEFAULTCOLOR, LWA_ALPHA, LoadCursorW, LoadImageW,
-    MA_NOACTIVATE, MSGFLT_ALLOW, PostMessageW, RegisterClassW, RegisterWindowMessageW,
-    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, SetCursor,
-    SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_APP, WM_CLOSE, WM_COPYDATA,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_DROPFILES, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    DestroyIcon, DestroyWindow, GetCursorPos, HICON, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IMAGE_ICON,
+    IsIconic, KillTimer, LR_DEFAULTCOLOR, LWA_ALPHA, LoadCursorW, LoadImageW, MA_NOACTIVATE,
+    MSGFLT_ALLOW, PostMessageW, RegisterClassW, RegisterWindowMessageW, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, SetCursor, SetLayeredWindowAttributes, SetTimer,
+    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_APP,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DISPLAYCHANGE, WM_DROPFILES,
+    WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE,
+    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::anim::{self, Spring1D, VsyncSubscription, WM_VSYNC_TICK};
@@ -86,6 +87,7 @@ use crate::tray_proxy::{
     WM_TRAY_ICONS_CHANGED,
 };
 use crate::updater::{self, WM_UPDATE_STATE_CHANGED};
+use crate::win32_util::{self, ComGuard, OwnedHwnd, bind_wnd_rc, clone_wnd_rc, unbind_wnd_rc};
 use crate::window_tracker::{self, RunningAppGroup, TrackedWindow, WM_DOCK_WINDOWS_CHANGED, WindowTracker};
 
 const DOCK_CLASS: PCWSTR = w!("DeskPad_LiquidGlass_Dock_v3");
@@ -106,36 +108,15 @@ const DOCK_UPDATE_CHECK_TIMER: usize = 111;
 const DOCK_TRAY_WAKE_TIMER: usize = 112;
 const DOCK_WIN_DEBOUNCE_TIMER: usize = 113;
 const DOCK_THEME_DEBOUNCE_TIMER: usize = 114;
+const DOCK_HOOK_PROMOTE_TIMER: usize = 115;
 
 const WM_TRASH_UPDATED: u32 = WM_APP + 55;
 const WM_FOLDER_PICKED: u32 = WM_APP + 56;
 const WM_DOCK_ICON_READY: u32 = WM_APP + 70;
+const WM_TRASH_STATUS_READY: u32 = WM_APP + 71;
 const HOTKEY_SPOTLIGHT_ID: i32 = 0x4450;
 const HOTKEY_SCREENSHOT_ID: i32 = 0x4451;
 const HOTKEY_CLIPBOARD_ID: i32 = 0x4452;
-
-#[repr(C)]
-struct PreviewAccentPolicy {
-    accent_state: u32,
-    accent_flags: u32,
-    gradient_color: u32,
-    animation_id: u32,
-}
-
-#[repr(C)]
-struct PreviewWindowCompositionAttribData {
-    attrib: u32,
-    pv_data: *mut std::ffi::c_void,
-    cb_data: usize,
-}
-
-#[link(name = "user32")]
-extern "system" {
-    fn SetWindowCompositionAttribute(
-        hwnd: HWND,
-        data: *mut PreviewWindowCompositionAttribData,
-    ) -> i32;
-}
 
 const WM_POWERBROADCAST: u32 = 0x0218;
 const PBT_APMSUSPEND: usize = 0x0004;
@@ -273,6 +254,7 @@ enum DockDragKind {
 struct DockDrag {
     kind: DockDragKind,
     slot_idx: usize,
+    dragged_key: String,
     start_x: f32,
     start_y: f32,
     cur_x: f32,
@@ -313,18 +295,33 @@ struct AppMessageAlert {
     tray_id: Option<TrayIconId>,
     alerted_at: Instant,
     last_bounced_at: Instant,
+    last_peeked_at: Option<Instant>,
 }
 
 pub struct LiquidGlassDock {
     pub dock_hwnd: HWND,
     pub sentinel_hwnd: HWND,
+    inner: Rc<RefCell<LiquidGlassDockInner>>,
+}
+
+struct LiquidGlassDockInner {
+    self_weak: Weak<RefCell<LiquidGlassDockInner>>,
+    dock_hwnd: HWND,
+    sentinel_hwnd: HWND,
     secondary_sentinels: Vec<HWND>,
     ipc_hwnd: HWND,
     taskbar_created_msg: u32,
 
-    pub config: DockConfig,
-    pub taskbar_guard: TaskbarGuard,
+    config: DockConfig,
+    taskbar_guard: TaskbarGuard,
     tracker: WindowTracker,
+    vsync: Option<VsyncSubscription>,
+    flyout: Option<Box<StatusFlyout>>,
+    top_bar: Option<Box<TopMenuBar>>,
+    secondary_top_bars: Vec<Box<TopMenuBar>>,
+    context_menu: Option<Box<AcrylicContextMenu>>,
+    tray_proxy: Option<Box<TrayProxy>>,
+    win_key_hook: Option<WinKeyHook>,
     shared_gpu: SharedGpuContext,
     renderer: LiquidGlassRenderer,
 
@@ -346,7 +343,6 @@ pub struct LiquidGlassDock {
     anim_timer_fast: bool,
     idle_timer_ms: u32,
     last_bg_change: Instant,
-    vsync: Option<VsyncSubscription>,
     status_tick_count: u8,
     tray_zorder_checks_left: u8,
     menu_open: bool,
@@ -356,9 +352,11 @@ pub struct LiquidGlassDock {
     apps: Vec<DockAppEntry>,
     unpinned_order: Vec<String>,
     icon_cache: HashMap<String, IconPixels>,
-    pending_async_icons: Arc<Mutex<Vec<(String, IconPixels)>>>,
+    placeholder_icon_keys: HashSet<String>,
+    pending_async_icons: Arc<Mutex<Vec<(String, Option<IconPixels>)>>>,
     loading_icon_keys: HashSet<String>,
     win_refresh_pending: bool,
+    deferred_win_refresh_after_drag: bool,
     last_win_refresh_at: Instant,
     theme_sync_pending: bool,
     resolved_icon_paths: HashMap<String, PathBuf>,
@@ -373,6 +371,8 @@ pub struct LiquidGlassDock {
     trash_hover: Spring1D,
     trash_bounce_t: f32,
     trash_status: system_status::RecycleBinStatus,
+    pending_trash_status: Arc<Mutex<Option<system_status::RecycleBinStatus>>>,
+    trash_loading: Arc<AtomicBool>,
     trash_icons_loaded: bool,
     picked_folder_slot: Arc<Mutex<Option<PathBuf>>>,
     mouse_dip: (f32, f32),
@@ -385,15 +385,17 @@ pub struct LiquidGlassDock {
     fs_lifted_since_tap: bool,
 
     // Zero-injection Shell_TrayWnd system tray proxy + pinned Dock tray icons
-    tray_proxy: Option<Box<TrayProxy>>,
     last_tray_auto_recover: Option<Instant>,
     last_auto_update_check: Option<Instant>,
-    win_key_hook: Option<WinKeyHook>,
     tray_icons: Vec<TrayIconItem>,
     pinned_tray_icons: Vec<TrayIconItem>,
     dock_tray_icon_versions: HashMap<String, u64>,
     last_dock_tray_click: Option<(TrayIconId, Instant)>,
     message_alerts: Vec<AppMessageAlert>,
+    /// When set, the auto-hidden Dock is briefly peeking up to show a new-message icon bounce &
+    /// red badge, then auto-retracts cleanly at this deadline (cancelled immediately on hover).
+    alert_peek_until: Option<Instant>,
+    last_alert_peek_at: Option<Instant>,
 
     // Desktop-docked state: Dock stays visibly docked while viewing Desktop!
     docked_on_desktop: bool,
@@ -414,15 +416,20 @@ pub struct LiquidGlassDock {
     pending_launch_focus: Option<PendingLaunchFocus>,
     pending_tray_wake: Option<PendingTrayWake>,
 
-    pub flyout: Option<Box<StatusFlyout>>,
-    pub top_bar: Option<Box<TopMenuBar>>,
-    secondary_top_bars: Vec<Box<TopMenuBar>>,
-    pub context_menu: Option<Box<AcrylicContextMenu>>,
     flyout_closed_at: Option<Instant>,
     preview_suppress_until: Option<Instant>,
     preview: PreviewPopup,
     own_pid: u32,
     wts_registered: bool,
+    seen_fg_pids: HashSet<u32>,
+    last_fg_pid: u32,
+    last_hook_promote_at: Instant,
+    hook_promote_followups_left: u8,
+
+    // Declared LAST so GPU / DComp / child windows / hooks drop strictly before `DestroyWindow`!
+    _owned_preview_hwnd: OwnedHwnd,
+    _owned_sentinel_hwnd: OwnedHwnd,
+    _owned_dock_hwnd: OwnedHwnd,
 }
 
 impl LiquidGlassDock {
@@ -475,7 +482,7 @@ impl LiquidGlassDock {
             let init_x = mon_rect.left + ((mon_rect.right - mon_rect.left) - init_w_px) / 2;
             let init_y = mon_rect.bottom - init_h_px;
 
-            let dock_hwnd = CreateWindowExW(
+            let owned_dock_hwnd = OwnedHwnd::new(CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
                 DOCK_CLASS,
                 w!("DeskPad Liquid Dock"),
@@ -488,7 +495,8 @@ impl LiquidGlassDock {
                 None,
                 hinst,
                 None,
-            )?;
+            )?);
+            let dock_hwnd = owned_dock_hwnd.raw();
 
             // Critical: exclude Dock from DXGI Desktop Duplication & GDI screen capture to prevent mirror feedback!
             let _ = SetWindowDisplayAffinity(dock_hwnd, WDA_EXCLUDEFROMCAPTURE);
@@ -499,7 +507,7 @@ impl LiquidGlassDock {
             let _ = ChangeWindowMessageFilterEx(dock_hwnd, 0x0049, MSGFLT_ALLOW, None); // WM_COPYGLOBALDATA
 
             // 3px invisible bottom-edge sentinel strip: 0% CPU when hidden, zero global hooks (anti-cheat safe!)
-            let sentinel_hwnd = CreateWindowExW(
+            let owned_sentinel_hwnd = OwnedHwnd::new(CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
                 SENTINEL_CLASS,
                 w!("DeskPad Sentinel"),
@@ -512,11 +520,12 @@ impl LiquidGlassDock {
                 None,
                 hinst,
                 None,
-            )?;
+            )?);
+            let sentinel_hwnd = owned_sentinel_hwnd.raw();
             let _ = SetLayeredWindowAttributes(sentinel_hwnd, COLORREF(0), 1, LWA_ALPHA);
 
             // DWM Acrylic live window thumbnail preview popup
-            let preview_hwnd = CreateWindowExW(
+            let owned_preview_hwnd = OwnedHwnd::new(CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 PREVIEW_CLASS,
                 w!("DeskPad Preview"),
@@ -529,7 +538,8 @@ impl LiquidGlassDock {
                 None,
                 hinst,
                 None,
-            )?;
+            )?);
+            let preview_hwnd = owned_preview_hwnd.raw();
             let corner = DWMWCP_ROUND;
             let _ = DwmSetWindowAttribute(
                 preview_hwnd,
@@ -620,136 +630,154 @@ impl LiquidGlassDock {
                 None
             };
 
-            let mut dock = Box::new(Self {
-                dock_hwnd,
-                sentinel_hwnd,
-                secondary_sentinels: Vec::new(),
-                ipc_hwnd,
-                taskbar_created_msg,
-                config,
-                taskbar_guard,
-                tracker,
-                shared_gpu: shared_gpu.clone(),
-                renderer,
-                monitors,
-                mon_rect,
-                dpi,
-                win_left_px: init_x,
-                win_top_px: init_y,
-                vis: DockVisibility::Hidden,
-                slide: Spring1D::new(0.0),
-                shown_at: Instant::now(),
-                arm_since: None,
-                leave_since: None,
-                last_frame: Instant::now(),
-                last_render: Instant::now() - Duration::from_secs(1),
-                needs_render: false,
-                anim_running: false,
-                anim_timer_fast: false,
-                idle_timer_ms: 16,
-                last_bg_change: Instant::now(),
-                vsync: None,
-                status_tick_count: 0,
-                tray_zorder_checks_left: 0,
-                menu_open: false,
-                pending_menu_ctx: PendingContextMenu::None,
-                panel_light_theme: false,
-                apps: Vec::new(),
-                unpinned_order: Vec::new(),
-                icon_cache,
-                pending_async_icons: Arc::new(Mutex::new(Vec::new())),
-                loading_icon_keys: HashSet::new(),
-                win_refresh_pending: false,
-                last_win_refresh_at: Instant::now() - Duration::from_secs(1),
-                theme_sync_pending: false,
-                resolved_icon_paths: HashMap::new(),
-                resolved_aumids: HashMap::new(),
-                status,
-                hover: None,
-                hover_since: None,
-                launchpad_hover: Spring1D::new(0.0),
-                launchpad_div_hover: Spring1D::new(0.0),
-                running_div_hover: Spring1D::new(0.0),
-                trash_div_hover: Spring1D::new(0.0),
-                trash_hover: Spring1D::new(0.0),
-                trash_bounce_t: 0.0,
-                trash_status: system_status::RecycleBinStatus::default(),
-                trash_icons_loaded: false,
-                picked_folder_slot: Arc::new(Mutex::new(None)),
-                mouse_dip: (-1000.0, -1000.0),
-                last_render_mouse_dip: (-1000.0, -1000.0),
-                drag: None,
-                fs_arm_since: None,
-                fs_first_tap_at: None,
-                fs_lifted_since_tap: false,
-                tray_proxy,
-                last_tray_auto_recover: None,
-                last_auto_update_check: None,
-                win_key_hook,
-                tray_icons: Vec::new(),
-                pinned_tray_icons: Vec::new(),
-                dock_tray_icon_versions: HashMap::new(),
-                last_dock_tray_click: None,
-                message_alerts: Vec::new(),
-                docked_on_desktop: false,
-                launchpad_open: false,
-                allow_global_hooks: enable_tray_proxy,
-                spotlight_hotkey_registered: false,
-                screenshot_hotkey_registered: false,
-                clipboard_hotkey_registered: false,
-                screenshot_hotkey_conflict: false,
-                clipboard_hotkey_conflict: false,
-                hotkey_recording_paused: false,
-                keep_awake: false,
-                do_not_disturb: system_status::query_do_not_disturb()
-                    && !system_status::is_auto_fullscreen_quiet_context(&[]),
-                dnd_ext_on_streak: 0,
-                hc_corner: None,
-                hc_since: None,
-                hc_fired: None,
-                pending_launch_focus: None,
-                pending_tray_wake: None,
-                flyout,
-                top_bar,
-                secondary_top_bars: Vec::new(),
-                context_menu,
-                flyout_closed_at: None,
-                preview_suppress_until: None,
-                preview: PreviewPopup {
-                    hwnd: preview_hwnd,
-                    dc_target: preview_dc_target,
-                    fmt_title: preview_fmt_title,
-                    fmt_badge: preview_fmt_badge,
-                    app_key: String::new(),
-                    cards: Vec::new(),
-                    hovered_card: None,
-                    hovered_close: None,
-                    visible: false,
-                    is_light: false,
-                },
-                own_pid,
-                wts_registered: false,
+            let inner = Rc::new_cyclic(|weak| {
+                RefCell::new(LiquidGlassDockInner {
+                    self_weak: weak.clone(),
+                    dock_hwnd,
+                    sentinel_hwnd,
+                    secondary_sentinels: Vec::new(),
+                    ipc_hwnd,
+                    taskbar_created_msg,
+                    config,
+                    taskbar_guard,
+                    tracker,
+                    vsync: None,
+                    flyout,
+                    top_bar,
+                    secondary_top_bars: Vec::new(),
+                    context_menu,
+                    tray_proxy,
+                    win_key_hook,
+                    shared_gpu: shared_gpu.clone(),
+                    renderer,
+                    monitors,
+                    mon_rect,
+                    dpi,
+                    win_left_px: init_x,
+                    win_top_px: init_y,
+                    vis: DockVisibility::Hidden,
+                    slide: Spring1D::new(0.0),
+                    shown_at: Instant::now(),
+                    arm_since: None,
+                    leave_since: None,
+                    last_frame: Instant::now(),
+                    last_render: Instant::now() - Duration::from_secs(1),
+                    needs_render: false,
+                    anim_running: false,
+                    anim_timer_fast: false,
+                    idle_timer_ms: 16,
+                    last_bg_change: Instant::now(),
+                    status_tick_count: 0,
+                    tray_zorder_checks_left: 0,
+                    menu_open: false,
+                    pending_menu_ctx: PendingContextMenu::None,
+                    panel_light_theme: false,
+                    apps: Vec::new(),
+                    unpinned_order: Vec::new(),
+                    icon_cache,
+                    placeholder_icon_keys: HashSet::new(),
+                    pending_async_icons: Arc::new(Mutex::new(Vec::new())),
+                    loading_icon_keys: HashSet::new(),
+                    win_refresh_pending: false,
+                    deferred_win_refresh_after_drag: false,
+                    last_win_refresh_at: Instant::now() - Duration::from_secs(1),
+                    theme_sync_pending: false,
+                    resolved_icon_paths: HashMap::new(),
+                    resolved_aumids: HashMap::new(),
+                    status,
+                    hover: None,
+                    hover_since: None,
+                    launchpad_hover: Spring1D::new(0.0),
+                    launchpad_div_hover: Spring1D::new(0.0),
+                    running_div_hover: Spring1D::new(0.0),
+                    trash_div_hover: Spring1D::new(0.0),
+                    trash_hover: Spring1D::new(0.0),
+                    trash_bounce_t: 0.0,
+                    trash_status: system_status::RecycleBinStatus::default(),
+                    pending_trash_status: Arc::new(Mutex::new(None)),
+                    trash_loading: Arc::new(AtomicBool::new(false)),
+                    trash_icons_loaded: false,
+                    picked_folder_slot: Arc::new(Mutex::new(None)),
+                    mouse_dip: (-1000.0, -1000.0),
+                    last_render_mouse_dip: (-1000.0, -1000.0),
+                    drag: None,
+                    fs_arm_since: None,
+                    fs_first_tap_at: None,
+                    fs_lifted_since_tap: false,
+                    last_tray_auto_recover: None,
+                    last_auto_update_check: None,
+                    tray_icons: Vec::new(),
+                    pinned_tray_icons: Vec::new(),
+                    dock_tray_icon_versions: HashMap::new(),
+                    last_dock_tray_click: None,
+                    message_alerts: Vec::new(),
+                    alert_peek_until: None,
+                    last_alert_peek_at: None,
+                    docked_on_desktop: false,
+                    launchpad_open: false,
+                    allow_global_hooks: enable_tray_proxy,
+                    spotlight_hotkey_registered: false,
+                    screenshot_hotkey_registered: false,
+                    clipboard_hotkey_registered: false,
+                    screenshot_hotkey_conflict: false,
+                    clipboard_hotkey_conflict: false,
+                    hotkey_recording_paused: false,
+                    keep_awake: false,
+                    do_not_disturb: system_status::query_do_not_disturb()
+                        && !system_status::is_auto_fullscreen_quiet_context(&[]),
+                    dnd_ext_on_streak: 0,
+                    hc_corner: None,
+                    hc_since: None,
+                    hc_fired: None,
+                    pending_launch_focus: None,
+                    pending_tray_wake: None,
+                    flyout_closed_at: None,
+                    preview_suppress_until: None,
+                    preview: PreviewPopup {
+                        hwnd: preview_hwnd,
+                        dc_target: preview_dc_target,
+                        fmt_title: preview_fmt_title,
+                        fmt_badge: preview_fmt_badge,
+                        app_key: String::new(),
+                        cards: Vec::new(),
+                        hovered_card: None,
+                        hovered_close: None,
+                        visible: false,
+                        is_light: false,
+                    },
+                    own_pid,
+                    wts_registered: false,
+                    seen_fg_pids: HashSet::new(),
+                    last_fg_pid: 0,
+                    last_hook_promote_at: Instant::now() - Duration::from_secs(10),
+                    hook_promote_followups_left: 0,
+                    _owned_preview_hwnd: owned_preview_hwnd,
+                    _owned_sentinel_hwnd: owned_sentinel_hwnd,
+                    _owned_dock_hwnd: owned_dock_hwnd,
+                })
             });
 
-            let ptr = &mut *dock as *mut LiquidGlassDock as isize;
-            SetWindowLongPtrW(dock_hwnd, GWLP_USERDATA, ptr);
-            SetWindowLongPtrW(sentinel_hwnd, GWLP_USERDATA, ptr);
-            SetWindowLongPtrW(preview_hwnd, GWLP_USERDATA, ptr);
+            bind_wnd_rc(dock_hwnd, &inner);
+            bind_wnd_rc(sentinel_hwnd, &inner);
+            bind_wnd_rc(preview_hwnd, &inner);
 
-            if enable_tray_proxy {
-                dock.wts_registered =
-                    WTSRegisterSessionNotification(dock_hwnd, NOTIFY_FOR_THIS_SESSION) != 0;
+            {
+                let mut dock = inner.borrow_mut();
+                if enable_tray_proxy {
+                    dock.wts_registered =
+                        WTSRegisterSessionNotification(dock_hwnd, NOTIFY_FOR_THIS_SESSION) != 0;
+                }
+
+                dock.refresh_running_apps();
+                dock.sync_power_saver_mode();
+                dock.apply_config_state();
+                dock.sync_spotlight_hotkey();
+                dock.sync_control_states_ui();
+                let init_status = dock.status.clone();
+                dock.for_each_top_bar_mut(|tb| tb.set_status(init_status.clone()));
+                dock.sync_top_bar_live_state();
+                dock.sync_adaptive_theme();
             }
-
-            dock.refresh_running_apps();
-            dock.sync_power_saver_mode();
-            dock.apply_config_state();
-            dock.sync_spotlight_hotkey();
-            dock.sync_control_states_ui();
-            let init_status = dock.status.clone();
-            dock.for_each_top_bar_mut(|tb| tb.set_status(init_status.clone()));
-            dock.sync_top_bar_live_state();
-            dock.sync_adaptive_theme();
 
             // Gentle timers: 1.5s status refresh, 300ms tray-peek check, 80ms passive fullscreen edge check (<0.01% CPU)
             let _ = SetTimer(dock_hwnd, DOCK_STATUS_TIMER, 1500, None);
@@ -764,9 +792,207 @@ impl LiquidGlassDock {
                 let _ = SetTimer(dock_hwnd, DOCK_UPDATE_CHECK_TIMER, 15_000, None);
             }
 
-            Ok(dock)
+            Ok(Box::new(Self {
+                dock_hwnd,
+                sentinel_hwnd,
+                inner,
+            }))
         }
     }
+
+    pub fn config_snapshot(&self) -> DockConfig {
+        self.inner
+            .try_borrow()
+            .map(|d| d.config.clone())
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub fn has_flyout(&self) -> bool {
+        self.inner
+            .try_borrow()
+            .map(|d| d.flyout.is_some())
+            .unwrap_or(false)
+    }
+
+    #[cfg(test)]
+    pub fn has_top_bar(&self) -> bool {
+        self.inner
+            .try_borrow()
+            .map(|d| d.top_bar.is_some())
+            .unwrap_or(false)
+    }
+
+    #[cfg(test)]
+    pub fn has_context_menu(&self) -> bool {
+        self.inner
+            .try_borrow()
+            .map(|d| d.context_menu.is_some())
+            .unwrap_or(false)
+    }
+
+    pub fn is_top_bar_active(&self) -> bool {
+        self.inner
+            .try_borrow()
+            .map(|d| d.is_top_bar_active())
+            .unwrap_or(false)
+    }
+
+    pub fn panel_light_theme(&self) -> bool {
+        self.inner
+            .try_borrow()
+            .map(|d| d.panel_light_theme())
+            .unwrap_or(false)
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) {
+        if let Ok(mut d) = self.inner.try_borrow_mut() {
+            d.set_enabled(enabled);
+        }
+    }
+
+    pub fn set_top_bar_enabled(&mut self, enabled: bool) {
+        if let Ok(mut d) = self.inner.try_borrow_mut() {
+            d.set_top_bar_enabled(enabled);
+        }
+    }
+
+    pub fn set_auto_hide(&mut self, auto_hide: bool) {
+        if let Ok(mut d) = self.inner.try_borrow_mut() {
+            d.set_auto_hide(auto_hide);
+        }
+    }
+
+    pub fn set_always_on_desktop(&mut self, always_on_desktop: bool) {
+        if let Ok(mut d) = self.inner.try_borrow_mut() {
+            d.set_always_on_desktop(always_on_desktop);
+        }
+    }
+
+    pub fn set_win_key_launchpad(&mut self, enabled: bool) {
+        if let Ok(mut d) = self.inner.try_borrow_mut() {
+            d.set_win_key_launchpad(enabled);
+        }
+    }
+
+    pub fn set_hide_native_taskbar(&mut self, hide: bool) {
+        if let Ok(mut d) = self.inner.try_borrow_mut() {
+            d.set_hide_native_taskbar(hide);
+        }
+    }
+
+    pub fn toggle_keep_awake(&mut self) {
+        if let Ok(mut d) = self.inner.try_borrow_mut() {
+            d.toggle_keep_awake();
+        }
+    }
+
+    pub fn toggle_do_not_disturb(&mut self) {
+        if let Ok(mut d) = self.inner.try_borrow_mut() {
+            d.toggle_do_not_disturb();
+        }
+    }
+
+    pub fn empty_trash(&mut self) {
+        if let Ok(mut d) = self.inner.try_borrow_mut() {
+            d.empty_trash();
+        }
+    }
+
+    pub fn open_settings_panel(&mut self) {
+        if let Ok(mut d) = self.inner.try_borrow_mut() {
+            d.open_settings_panel();
+        }
+    }
+
+    pub fn restore_on_exit(&mut self) {
+        if let Ok(mut d) = self.inner.try_borrow_mut() {
+            d.restore_on_exit();
+        }
+    }
+
+    pub fn on_vault_changed(&mut self) {
+        if let Ok(mut d) = self.inner.try_borrow_mut() {
+            d.on_vault_changed();
+        }
+    }
+
+    pub fn is_path_pinned(&self, path: &Path) -> Option<String> {
+        self.inner
+            .try_borrow()
+            .ok()
+            .and_then(|d| d.is_path_pinned(path))
+    }
+
+    pub fn pin_path_from_launchpad(&mut self, path: &Path, display_name: &str) -> bool {
+        self.inner
+            .try_borrow_mut()
+            .map(|mut d| d.pin_path_from_launchpad(path, display_name))
+            .unwrap_or(false)
+    }
+
+    pub fn unpin_by_match_key(&mut self, match_key: &str) {
+        if let Ok(mut d) = self.inner.try_borrow_mut() {
+            d.unpin_by_match_key(match_key);
+        }
+    }
+
+    pub fn on_launchpad_opened(&mut self) {
+        if let Ok(mut d) = self.inner.try_borrow_mut() {
+            d.on_launchpad_opened();
+        }
+    }
+
+    pub fn on_launchpad_closed(&mut self) {
+        if let Ok(mut d) = self.inner.try_borrow_mut() {
+            d.on_launchpad_closed();
+        }
+    }
+}
+
+impl Drop for LiquidGlassDock {
+    fn drop(&mut self) {
+        let preview_hwnd = if let Ok(mut d) = self.inner.try_borrow_mut() {
+            d.restore_on_exit();
+            d.top_bar = None;
+            d.secondary_top_bars.clear();
+            d.flyout = None;
+            d.context_menu = None;
+            d.vsync = None;
+            d.destroy_secondary_sentinels();
+            unsafe {
+                let _ = KillTimer(d.dock_hwnd, DOCK_ANIM_TIMER);
+                let _ = KillTimer(d.dock_hwnd, DOCK_STATUS_TIMER);
+                let _ = KillTimer(d.dock_hwnd, DOCK_PEEK_TIMER);
+                let _ = KillTimer(d.dock_hwnd, DOCK_EDGE_WATCH_TIMER);
+                let _ = KillTimer(d.dock_hwnd, DOCK_TRAY_INIT_TIMER);
+                let _ = KillTimer(d.dock_hwnd, DOCK_TRAY_ZORDER_TIMER);
+                let _ = KillTimer(d.dock_hwnd, DOCK_SERVICES_INIT_TIMER);
+                let _ = KillTimer(d.dock_hwnd, DOCK_WAKE_RECOVERY_TIMER);
+                let _ = KillTimer(d.dock_hwnd, DOCK_LAUNCH_FOCUS_TIMER);
+                let _ = KillTimer(d.dock_hwnd, DOCK_TRAY_RECOVER_TIMER);
+                let _ = KillTimer(d.dock_hwnd, DOCK_UPDATE_CHECK_TIMER);
+                let _ = KillTimer(d.dock_hwnd, DOCK_TRAY_WAKE_TIMER);
+                let _ = KillTimer(d.dock_hwnd, DOCK_WIN_DEBOUNCE_TIMER);
+                let _ = KillTimer(d.dock_hwnd, DOCK_THEME_DEBOUNCE_TIMER);
+                if d.wts_registered && !d.dock_hwnd.is_invalid() {
+                    let _ = WTSUnRegisterSessionNotification(d.dock_hwnd);
+                    d.wts_registered = false;
+                }
+            }
+            d.preview.hwnd
+        } else {
+            HWND::default()
+        };
+        unsafe {
+            unbind_wnd_rc::<LiquidGlassDockInner>(preview_hwnd);
+            unbind_wnd_rc::<LiquidGlassDockInner>(self.sentinel_hwnd);
+            unbind_wnd_rc::<LiquidGlassDockInner>(self.dock_hwnd);
+        }
+    }
+}
+
+impl LiquidGlassDockInner {
 
     fn primary_monitor(&self) -> MonitorDescriptor {
         self.monitors.first().copied().unwrap_or_else(|| {
@@ -849,6 +1075,7 @@ impl LiquidGlassDock {
             &self.tray_icons,
             &self.pinned_tray_icons,
         );
+        let alerted_keys = collect_alerted_tray_keys(&self.message_alerts, &self.tray_icons);
         let conn = connectivity::get_cached_snapshot().summary;
         let bright = brightness::get_cached_snapshot();
         let media = media_control::get_cached_snapshot();
@@ -876,7 +1103,7 @@ impl LiquidGlassDock {
             ) {
                 tb.set_status(status.clone());
                 tb.set_tray_state(tray_len, pinned_trays.clone());
-                tb.set_tray_alert(has_hidden_alert);
+                tb.set_tray_alert(has_hidden_alert, alerted_keys.clone());
                 tb.set_control_states(self.keep_awake, self.do_not_disturb);
                 tb.set_connectivity(conn.clone());
                 tb.set_brightness(bright.available, bright.percent);
@@ -903,7 +1130,7 @@ impl LiquidGlassDock {
         unsafe {
             for hwnd in self.secondary_sentinels.drain(..) {
                 if !hwnd.is_invalid() {
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    unbind_wnd_rc::<LiquidGlassDockInner>(hwnd);
                     let _ = DestroyWindow(hwnd);
                 }
             }
@@ -919,7 +1146,9 @@ impl LiquidGlassDock {
         {
             return;
         }
-        let self_ptr = self as *mut LiquidGlassDock as isize;
+        let Some(rc) = self.self_weak.upgrade() else {
+            return;
+        };
         unsafe {
             let Ok(hinst) = GetModuleHandleW(None) else {
                 return;
@@ -940,7 +1169,7 @@ impl LiquidGlassDock {
                     None,
                 ) {
                     let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 1, LWA_ALPHA);
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, self_ptr);
+                    bind_wnd_rc(hwnd, &rc);
                     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                     self.secondary_sentinels.push(hwnd);
                 }
@@ -1592,6 +1821,10 @@ impl LiquidGlassDock {
             self.clipboard_hotkey_registered = false;
         }
         self.win_key_hook = None;
+        self.hook_promote_followups_left = 0;
+        unsafe {
+            let _ = KillTimer(self.dock_hwnd, DOCK_HOOK_PROMOTE_TIMER);
+        }
         perf_monitor::shutdown();
         if let Some(ref mut tb) = self.top_bar {
             tb.restore_on_exit();
@@ -1775,6 +2008,12 @@ impl LiquidGlassDock {
     }
 
     pub fn hide_immediately(&mut self) {
+        if self.drag.take().is_some() {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            self.deferred_win_refresh_after_drag = true;
+        }
         self.hide_preview();
         if let Some(ref mut f) = self.flyout {
             f.hide_immediately();
@@ -1783,6 +2022,7 @@ impl LiquidGlassDock {
         self.slide.snap(0.0);
         self.arm_since = None;
         self.leave_since = None;
+        self.alert_peek_until = None;
         self.fs_arm_since = None;
         self.fs_first_tap_at = None;
         self.fs_lifted_since_tap = false;
@@ -1826,6 +2066,10 @@ impl LiquidGlassDock {
     }
 
     fn refresh_running_apps(&mut self) {
+        if self.drag.is_some() {
+            self.deferred_win_refresh_after_drag = true;
+            return;
+        }
         let running = window_tracker::enumerate_running_apps(self.own_pid);
         let mut running_map: HashMap<String, RunningAppGroup> = running
             .into_iter()
@@ -1946,6 +2190,29 @@ impl LiquidGlassDock {
             }
         }
 
+        // Pass 2b: unclaimed same-executable fallback for apps whose shortcut carries a sub-feature
+        // or timestamped AUMID (e.g. Quark CloudDrive `QuarkClouddrive_1796461393645` -> runtime
+        // `7.7.0.1113\quark.exe` with AUMID `Quark`). Runs ONLY after Pass 1 & Pass 2 gave exact-AUMID
+        // pins first priority, and strictly refuses to merge PWAs (`_crx_`), browser profiles
+        // (`.UserData.`), or UWP hosts (`ApplicationFrameHost`).
+        if !running_map.is_empty() {
+            for (idx, _p) in self.config.pinned.iter().enumerate() {
+                let (ref effective_launch, ref live_target, ref pinned_aumid, is_folder, is_sep) =
+                    pinned_resolved[idx];
+                if is_sep || is_folder || pinned_runs[idx].is_some() || running_map.is_empty() {
+                    continue;
+                }
+                if let Some(matched_key) = find_unclaimed_same_exe_match(
+                    effective_launch,
+                    live_target.as_deref(),
+                    pinned_aumid.as_deref(),
+                    &running_map,
+                ) {
+                    pinned_runs[idx] = running_map.remove(&matched_key);
+                }
+            }
+        }
+
         // Pass 3: absorb any remaining companion/helper running group belonging to an already-matched
         // pinned app (e.g. a startup splash/launcher process alive alongside the main process).
         if !running_map.is_empty() {
@@ -1961,7 +2228,15 @@ impl LiquidGlassDock {
                     live_target.as_deref(),
                     pinned_aumid.as_deref(),
                     &running_map,
-                ) {
+                )
+                .or_else(|| {
+                    find_unclaimed_same_exe_match(
+                        effective_launch,
+                        live_target.as_deref(),
+                        pinned_aumid.as_deref(),
+                        &running_map,
+                    )
+                }) {
                     if let Some(extra) = running_map.remove(&extra_key) {
                         if let Some(ref mut base) = pinned_runs[idx] {
                             base.is_foreground |= extra.is_foreground;
@@ -2070,6 +2345,7 @@ impl LiquidGlassDock {
                 let placeholder = icon_loader::make_fallback_icon(64);
                 self.renderer.ensure_icon(&g.match_key, &placeholder);
                 self.icon_cache.insert(g.match_key.clone(), placeholder);
+                self.placeholder_icon_keys.insert(g.match_key.clone());
                 if self.loading_icon_keys.insert(g.match_key.clone()) {
                     let key_owned = g.match_key.clone();
                     let exe_owned = g.exe_path.clone();
@@ -2081,22 +2357,51 @@ impl LiquidGlassDock {
                     let slot = Arc::clone(&self.pending_async_icons);
                     let raw_hwnd = self.dock_hwnd.0 as isize;
                     std::thread::spawn(move || {
-                        unsafe {
-                            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                        struct AsyncIconCompletion {
+                            key: Option<String>,
+                            slot: Arc<Mutex<Vec<(String, Option<IconPixels>)>>>,
+                            raw_hwnd: isize,
                         }
+                        impl Drop for AsyncIconCompletion {
+                            fn drop(&mut self) {
+                                if let Some(k) = self.key.take() {
+                                    if let Ok(mut q) = self.slot.lock() {
+                                        q.push((k, None));
+                                    }
+                                    unsafe {
+                                        let h = HWND(self.raw_hwnd as *mut _);
+                                        if !h.is_invalid() {
+                                            let _ = PostMessageW(
+                                                h,
+                                                WM_DOCK_ICON_READY,
+                                                WPARAM(0),
+                                                LPARAM(0),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let mut guard = AsyncIconCompletion {
+                            key: Some(key_owned),
+                            slot: Arc::clone(&slot),
+                            raw_hwnd,
+                        };
+                        let _com = ComGuard::init_sta();
                         let px = window_tracker::load_running_app_icon_by_parts(
                             exe_owned.as_deref(),
                             first_hwnd_raw,
                         );
-                        if let Ok(mut q) = slot.lock() {
-                            q.push((key_owned, px));
-                        }
-                        unsafe {
-                            let h = HWND(raw_hwnd as *mut _);
-                            if !h.is_invalid() {
-                                let _ = PostMessageW(h, WM_DOCK_ICON_READY, WPARAM(0), LPARAM(0));
+                        if let Some(k) = guard.key.take() {
+                            if let Ok(mut q) = slot.lock() {
+                                q.push((k, Some(px)));
                             }
-                            CoUninitialize();
+                            unsafe {
+                                let h = HWND(raw_hwnd as *mut _);
+                                if !h.is_invalid() {
+                                    let _ = PostMessageW(h, WM_DOCK_ICON_READY, WPARAM(0), LPARAM(0));
+                                }
+                            }
                         }
                     });
                 }
@@ -2137,6 +2442,17 @@ impl LiquidGlassDock {
         next_apps.extend(right_pinned);
 
         self.apps = next_apps;
+        // Prune pinned metadata caches so unpinned apps never leak paths or AUMIDs across sessions
+        let pinned_keys: HashSet<&str> = self
+            .config
+            .pinned
+            .iter()
+            .map(|p| p.match_key.as_str())
+            .collect();
+        self.resolved_icon_paths
+            .retain(|k, _| pinned_keys.contains(k.as_str()));
+        self.resolved_aumids
+            .retain(|k, _| pinned_keys.contains(k.as_str()));
         // Periodically GC icon cache & GPU textures for closed unpinned apps so long sessions stay tiny
         if self.icon_cache.len() > self.apps.len() + 26 {
             let live_keys: std::collections::HashSet<String> = self
@@ -2151,13 +2467,14 @@ impl LiquidGlassDock {
                 .chain(self.pinned_tray_icons.iter().map(|t| t.bitmap_key()))
                 .collect();
             self.icon_cache.retain(|k, _| live_keys.contains(k));
+            self.placeholder_icon_keys.retain(|k| live_keys.contains(k));
             self.renderer.retain_icons(|k| live_keys.contains(k));
         }
         self.update_dock_window_geometry();
     }
 
     fn consume_async_icons(&mut self) {
-        let ready: Vec<(String, IconPixels)> = self
+        let ready: Vec<(String, Option<IconPixels>)> = self
             .pending_async_icons
             .lock()
             .map(|mut q| std::mem::take(&mut *q))
@@ -2166,12 +2483,20 @@ impl LiquidGlassDock {
             return;
         }
         let mut updated = false;
-        for (key, px) in ready {
+        for (key, px_opt) in ready {
             self.loading_icon_keys.remove(&key);
-            if self.apps.iter().any(|a| a.key == key) {
-                self.renderer.set_icon(&key, &px);
-                self.icon_cache.insert(key, px);
-                updated = true;
+            let was_placeholder = self.placeholder_icon_keys.remove(&key);
+            if let Some(px) = px_opt {
+                if self.apps.iter().any(|a| a.key == key) {
+                    self.renderer.set_icon(&key, &px);
+                    self.icon_cache.insert(key, px);
+                    updated = true;
+                } else if was_placeholder {
+                    // App exited while its icon decoded: evict placeholder so next launch reloads fresh
+                    self.icon_cache.remove(&key);
+                }
+            } else if was_placeholder {
+                self.icon_cache.remove(&key);
             }
         }
         if updated && self.vis == DockVisibility::Shown {
@@ -2329,11 +2654,41 @@ impl LiquidGlassDock {
             return;
         }
         self.ensure_trash_icons_loaded();
-        let next = system_status::query_recycle_bin();
-        if next != self.trash_status {
-            self.trash_status = next;
-            if self.vis == DockVisibility::Shown {
-                self.request_render();
+        if self.trash_loading.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let slot = Arc::clone(&self.pending_trash_status);
+        let flag = Arc::clone(&self.trash_loading);
+        let raw_hwnd = self.dock_hwnd.0 as isize;
+        let _ = std::thread::Builder::new()
+            .name("deskpad-trash-poll".to_string())
+            .spawn(move || {
+                let next = system_status::query_recycle_bin();
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(next);
+                }
+                flag.store(false, Ordering::Release);
+                unsafe {
+                    let h = HWND(raw_hwnd as *mut _);
+                    if !h.is_invalid() {
+                        let _ = PostMessageW(h, WM_TRASH_STATUS_READY, WPARAM(0), LPARAM(0));
+                    }
+                }
+            });
+    }
+
+    fn consume_async_trash_status(&mut self) {
+        let next = self
+            .pending_trash_status
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some(next) = next {
+            if next != self.trash_status {
+                self.trash_status = next;
+                if self.vis == DockVisibility::Shown {
+                    self.request_render();
+                }
             }
         }
     }
@@ -2832,9 +3187,53 @@ impl LiquidGlassDock {
         });
     }
 
+    /// Keeps DeskPad's `WH_KEYBOARD_LL` hook at Position #1 (head of Windows' LIFO hook chain)
+    /// when newly launched or active third-party apps install their own `WH_KEYBOARD_LL` hooks
+    /// (e.g. Quark, Chromium, screenshot tools). Zero-cost when idle; never runs while Win is held.
+    fn maybe_promote_win_key_hook(&mut self) {
+        let Some(ref hook) = self.win_key_hook else {
+            return;
+        };
+        let fg_pid = unsafe {
+            let fg = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
+            if fg.is_invalid() {
+                0
+            } else {
+                let mut pid = 0u32;
+                windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
+                    fg,
+                    Some(&mut pid),
+                );
+                pid
+            }
+        };
+        if fg_pid == 0 || fg_pid == self.own_pid || fg_pid == self.last_fg_pid {
+            return;
+        }
+        self.last_fg_pid = fg_pid;
+        if self.seen_fg_pids.len() >= 256 {
+            self.seen_fg_pids.clear();
+        }
+        let is_new_pid = self.seen_fg_pids.insert(fg_pid);
+        if is_new_pid {
+            hook.promote_if_idle();
+            self.last_hook_promote_at = Instant::now();
+            // Follow up twice (+600ms, +1800ms) for apps like Quark/Chromium that install their
+            // own WH_KEYBOARD_LL hook ~0.5-1.5s AFTER their first window appears!
+            self.hook_promote_followups_left = 2;
+            unsafe {
+                let _ = SetTimer(self.dock_hwnd, DOCK_HOOK_PROMOTE_TIMER, 600, None);
+            }
+        } else if self.last_hook_promote_at.elapsed() >= Duration::from_secs(5) {
+            hook.promote_if_idle();
+            self.last_hook_promote_at = Instant::now();
+        }
+    }
+
     /// Synchronizes Top Menu Bar visibility/Z-order (independently per connected monitor!),
     /// active foreground app label, and WinKeyHook game state in a single unified pass.
     fn sync_top_bar_live_state(&mut self) {
+        self.maybe_promote_win_key_hook();
         let own = self.own_hwnds();
         let (fg_tier, fg_mon) = system_status::classify_foreground_window_with_monitor(
             &own,
@@ -2924,6 +3323,7 @@ impl LiquidGlassDock {
     fn tick_edge_watch(&mut self) {
         // Keep Shell_TrayWnd proxy pinned at Z-rank #1 (~2µs O(1) check) and auto-recover missed icons!
         self.guard_tray_zorder();
+        self.maybe_promote_win_key_hook();
 
         // Always sync the pure-atomic game flag for WinKeyHook + per-monitor TopBar fullscreen state!
         let own = self.own_hwnds();
@@ -3268,6 +3668,17 @@ impl LiquidGlassDock {
             let in_zone = self.cursor_in_dock_or_preview_cushion();
             if in_zone {
                 self.leave_since = None;
+                // User moved cursor down onto the peeked Dock to click the alert -> hand over
+                // seamlessly to normal interactive Dock behavior!
+                self.alert_peek_until = None;
+            } else if let Some(until) = self.alert_peek_until {
+                if now >= until {
+                    self.alert_peek_until = None;
+                    self.leave_since = None;
+                    self.hide_preview();
+                    self.vis = DockVisibility::Hiding;
+                    self.start_anim_timer();
+                }
             } else {
                 match self.leave_since {
                     None => self.leave_since = Some(now),
@@ -3425,9 +3836,11 @@ impl LiquidGlassDock {
             }
         }
 
-        // 6. Update real-time DXGI Desktop Duplication texture (only attach if Dock remains open >350ms!)
+        // 6. Update real-time DXGI Desktop Duplication texture (only attach if Dock remains open >350ms,
+        //    and skip during short non-interactive new-message peeks to avoid zero-value DXGI churn!)
         if self.vis == DockVisibility::Shown || self.vis == DockVisibility::Hiding {
             if self.vis == DockVisibility::Shown
+                && self.alert_peek_until.is_none()
                 && self.slide.pos >= 0.99
                 && self.shown_at.elapsed() >= Duration::from_millis(350)
             {
@@ -3983,8 +4396,21 @@ impl LiquidGlassDock {
         let cx = (r.left + r.right) * 0.5;
         let cy = (r.top + r.bottom) * 0.5 + (if hovered { -1.2 } else { 0.0 });
         let icon_r = rect(cx - 9.5, cy - 9.5, cx + 9.5, cy + 9.5);
+        let icon_alpha = if item.blink_dimmed { alpha * 0.18 } else { alpha };
         if let Some(bmp) = self.renderer.get_icon(&item.bitmap_key()) {
-            self.renderer.draw_bitmap(bmp, icon_r, alpha);
+            self.renderer.draw_bitmap(bmp, icon_r, icon_alpha);
+        }
+        if self
+            .message_alerts
+            .iter()
+            .any(|a| alert_matches_tray_item(a, item))
+        {
+            let dx = icon_r.right - 1.5;
+            let dy = icon_r.top + 1.5;
+            self.renderer
+                .fill_circle(dx, dy, 3.8, rgba(1.0, 0.30, 0.28, 0.30 * alpha));
+            self.renderer
+                .fill_circle(dx, dy, 2.4, rgba(1.0, 0.26, 0.24, 0.98 * alpha));
         }
     }
 
@@ -4241,6 +4667,11 @@ impl LiquidGlassDock {
                                         if let Some(ref mut d) = self.drag {
                                             d.kind = DockDragKind::PinnedSlot;
                                             d.slot_idx = ins_app;
+                                            d.dragged_key = self
+                                                .apps
+                                                .get(ins_app)
+                                                .map(|a| a.key.clone())
+                                                .unwrap_or_default();
                                             d.start_x += new_cx - old_div_cx;
                                         }
                                     }
@@ -4289,6 +4720,11 @@ impl LiquidGlassDock {
                                         if let Some(ref mut d) = self.drag {
                                             d.kind = DockDragKind::PinnedSlot;
                                             d.slot_idx = last_app;
+                                            d.dragged_key = self
+                                                .apps
+                                                .get(last_app)
+                                                .map(|a| a.key.clone())
+                                                .unwrap_or_default();
                                             d.start_x += new_cx - old_div_cx;
                                         }
                                     }
@@ -4534,6 +4970,29 @@ impl LiquidGlassDock {
         }
     }
 
+    fn cancel_active_drag(&mut self) {
+        if self.drag.take().is_some() {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            self.deferred_win_refresh_after_drag = true;
+            self.flush_deferred_win_refresh();
+            if self.vis == DockVisibility::Shown {
+                self.request_render();
+            }
+        }
+    }
+
+    fn flush_deferred_win_refresh(&mut self) {
+        if self.deferred_win_refresh_after_drag && self.drag.is_none() {
+            self.deferred_win_refresh_after_drag = false;
+            self.refresh_running_apps();
+            if self.vis == DockVisibility::Shown {
+                self.request_render();
+            }
+        }
+    }
+
     fn on_lbutton_down(&mut self, x: f32, y: f32) {
         match self.hit_test(x, y) {
             Some(HitZone::App(idx)) if idx < self.apps.len() => {
@@ -4545,6 +5004,7 @@ impl LiquidGlassDock {
                 self.drag = Some(DockDrag {
                     kind,
                     slot_idx: idx,
+                    dragged_key: self.apps[idx].key.clone(),
                     start_x: x,
                     start_y: y,
                     cur_x: x,
@@ -4561,6 +5021,7 @@ impl LiquidGlassDock {
                 self.drag = Some(DockDrag {
                     kind: DockDragKind::BuiltinDivider { is_launchpad: true },
                     slot_idx: 0,
+                    dragged_key: String::new(),
                     start_x: x,
                     start_y: y,
                     cur_x: x,
@@ -4577,6 +5038,7 @@ impl LiquidGlassDock {
                 self.drag = Some(DockDrag {
                     kind: DockDragKind::BuiltinDivider { is_launchpad: false },
                     slot_idx: 0,
+                    dragged_key: String::new(),
                     start_x: x,
                     start_y: y,
                     cur_x: x,
@@ -4625,20 +5087,39 @@ impl LiquidGlassDock {
                 let _ = ReleaseCapture();
             }
             if drag.active {
+                let mut refreshed = false;
                 match drag.kind {
                     DockDragKind::PinnedSlot => {
                         if drag.detaching {
-                            if let Some(cfg_idx) = self.pinned_cfg_idx_of_app(drag.slot_idx) {
-                                if cfg_idx < self.config.pinned.len() {
-                                    self.config.pinned.remove(cfg_idx);
-                                    self.config.save();
-                                    self.refresh_running_apps();
+                            let target_slot = if self
+                                .apps
+                                .get(drag.slot_idx)
+                                .map(|a| a.key == drag.dragged_key)
+                                .unwrap_or(false)
+                            {
+                                Some(drag.slot_idx)
+                            } else {
+                                self.apps
+                                    .iter()
+                                    .position(|a| a.pinned && a.key == drag.dragged_key)
+                            };
+                            if let Some(slot_idx) = target_slot {
+                                if let Some(cfg_idx) = self.pinned_cfg_idx_of_app(slot_idx) {
+                                    if cfg_idx < self.config.pinned.len() {
+                                        self.config.pinned.remove(cfg_idx);
+                                        self.config.save();
+                                        self.deferred_win_refresh_after_drag = false;
+                                        self.refresh_running_apps();
+                                        refreshed = true;
+                                    }
                                 }
                             }
                         } else {
                             self.config.save();
                             // Re-assemble cleanly if a pinned slot crossed dividers / temp apps
+                            self.deferred_win_refresh_after_drag = false;
                             self.refresh_running_apps();
+                            refreshed = true;
                         }
                     }
                     DockDragKind::BuiltinDivider { is_launchpad } => {
@@ -4649,17 +5130,35 @@ impl LiquidGlassDock {
                                 self.config.show_trash_divider = false;
                             }
                             self.config.save();
+                            self.deferred_win_refresh_after_drag = false;
                             self.refresh_running_apps();
+                            refreshed = true;
                         }
                     }
                     DockDragKind::UnpinnedApp => {
                         let should_pin = self.is_unpinned_drag_pinning(&drag);
                         if should_pin {
-                            let insert_idx = self.pinned_cfg_insert_idx_for_app_pos(drag.slot_idx);
-                            if let Some(app) = self.apps.get(drag.slot_idx).cloned() {
-                                if let Some(pinned_app) = pinned_app_from_dock_entry(&app) {
-                                    self.config.insert_pinned_app_at(insert_idx, pinned_app);
-                                    self.refresh_running_apps();
+                            let target_slot = if self
+                                .apps
+                                .get(drag.slot_idx)
+                                .map(|a| a.key == drag.dragged_key)
+                                .unwrap_or(false)
+                            {
+                                Some(drag.slot_idx)
+                            } else {
+                                self.apps
+                                    .iter()
+                                    .position(|a| !a.pinned && a.key == drag.dragged_key)
+                            };
+                            if let Some(slot_idx) = target_slot {
+                                let insert_idx = self.pinned_cfg_insert_idx_for_app_pos(slot_idx);
+                                if let Some(app) = self.apps.get(slot_idx).cloned() {
+                                    if let Some(pinned_app) = pinned_app_from_dock_entry(&app) {
+                                        self.config.insert_pinned_app_at(insert_idx, pinned_app);
+                                        self.deferred_win_refresh_after_drag = false;
+                                        self.refresh_running_apps();
+                                        refreshed = true;
+                                    }
                                 }
                             }
                         } else {
@@ -4673,9 +5172,13 @@ impl LiquidGlassDock {
                         }
                     }
                 }
+                if !refreshed {
+                    self.flush_deferred_win_refresh();
+                }
                 self.render_frame();
                 return;
             }
+            self.flush_deferred_win_refresh();
         }
 
         let Some(zone) = self.hit_test(x, y) else {
@@ -4964,7 +5467,35 @@ impl LiquidGlassDock {
             let res = proxy.send_mouse_event(item.id, ev, anchor);
             if res == TrayClickResult::DeadWindow {
                 self.refresh_tray_icons();
+            } else if matches!(ev, TrayMouseEvent::LeftUp | TrayMouseEvent::LeftDoubleClick) {
+                self.clear_alert_for_tray_id(item.id);
             }
+        }
+    }
+
+    fn clear_alert_for_tray_id(&mut self, id: TrayIconId) {
+        if let Some(ref proxy) = self.tray_proxy {
+            proxy.clear_blink_for_tray(id);
+        }
+        let target_item = self.tray_icons.iter().find(|t| t.id == id).cloned();
+        let before = self.message_alerts.len();
+        self.message_alerts.retain(|a| {
+            if a.tray_id == Some(id) {
+                return false;
+            }
+            if let Some(ref it) = target_item {
+                if alert_matches_tray_item(a, it) {
+                    return false;
+                }
+            }
+            true
+        });
+        if self.message_alerts.len() != before {
+            self.last_alert_peek_at = None;
+            self.sync_alerts_ui();
+        }
+        if target_item.as_ref().map(|t| t.blink_dimmed).unwrap_or(false) {
+            self.refresh_tray_icons();
         }
     }
 
@@ -4988,7 +5519,11 @@ impl LiquidGlassDock {
                             TrayClickResult::DeadWindow => {
                                 self.refresh_tray_icons();
                             }
-                            TrayClickResult::Sent => {}
+                            TrayClickResult::Sent => {
+                                if matches!(ev, TrayMouseEvent::LeftUp | TrayMouseEvent::LeftDoubleClick) {
+                                    self.clear_alert_for_tray_id(id);
+                                }
+                            }
                         }
                     }
                 }
@@ -5195,6 +5730,8 @@ impl LiquidGlassDock {
                         let res = proxy.send_mouse_event(id, ev, Some(anchor));
                         if res == TrayClickResult::DeadWindow {
                             self.refresh_tray_icons();
+                        } else if matches!(ev, TrayMouseEvent::LeftUp | TrayMouseEvent::LeftDoubleClick) {
+                            self.clear_alert_for_tray_id(id);
                         }
                     }
                 }
@@ -5317,7 +5854,7 @@ impl LiquidGlassDock {
             .as_ref()
             .and_then(|p| p.find_tray_id_for_exe(&app_key));
 
-        self.upsert_message_alert(app_key, Some(hwnd), tray_id);
+        self.upsert_message_alert(app_key, Some(hwnd), tray_id, true);
     }
 
     /// Consumes pending tray-based message alerts (WeChat/QQ blank-icon blink, 2-frame A↔B ping-pong, or NIF_INFO balloon).
@@ -5359,7 +5896,7 @@ impl LiquidGlassDock {
                 .find(|a| alert_key_matches_dock_entry(&app_key, a))
                 .and_then(|a| a.windows.first().map(|w| w.hwnd));
 
-            self.upsert_message_alert(app_key, matched_hwnd, Some(ev.id));
+            self.upsert_message_alert(app_key, matched_hwnd, Some(ev.id), ev.is_fresh_event);
         }
     }
 
@@ -5368,9 +5905,10 @@ impl LiquidGlassDock {
         app_key: String,
         target_hwnd: Option<HWND>,
         tray_id: Option<TrayIconId>,
+        is_fresh_event: bool,
     ) {
         let now = Instant::now();
-        let should_bounce = if let Some(pos) =
+        let (is_brand_new, last_bounced_at, app_last_peeked) = if let Some(pos) =
             self.message_alerts.iter().position(|a| a.app_key == app_key)
         {
             let mut existing = self.message_alerts.remove(pos);
@@ -5381,12 +5919,10 @@ impl LiquidGlassDock {
                 existing.tray_id = tray_id;
             }
             existing.alerted_at = now;
-            let bounce_again = existing.last_bounced_at.elapsed() >= Duration::from_secs(6);
-            if bounce_again {
-                existing.last_bounced_at = now;
-            }
+            let prev_bounce = existing.last_bounced_at;
+            let prev_peek = existing.last_peeked_at;
             self.message_alerts.insert(0, existing);
-            bounce_again
+            (false, prev_bounce, prev_peek)
         } else {
             self.message_alerts.insert(
                 0,
@@ -5396,26 +5932,83 @@ impl LiquidGlassDock {
                     tray_id,
                     alerted_at: now,
                     last_bounced_at: now,
+                    last_peeked_at: None,
                 },
             );
             if self.message_alerts.len() > 12 {
                 self.message_alerts.truncate(12);
             }
-            true
+            (true, now, None)
         };
 
-        // Authentic macOS Dock feedback: gentle single hop on the matching Dock icon!
-        if should_bounce {
-            let mut bounced = false;
+        let has_dock_match = self
+            .apps
+            .iter()
+            .any(|a| !a.is_separator && alert_key_matches_dock_entry(&app_key, a));
+        let is_hidden_or_hiding = matches!(self.vis, DockVisibility::Hidden | DockVisibility::Hiding);
+        let fg_tier = if has_dock_match && is_hidden_or_hiding {
+            system_status::classify_foreground_window(
+                &self.own_hwnds(),
+                &self.config.game_fullscreen_blacklist,
+            )
+        } else {
+            WindowFullscreenTier::Normal
+        };
+        let do_peek = should_trigger_alert_peek(
+            self.config.enabled,
+            self.config.auto_hide,
+            is_hidden_or_hiding,
+            has_dock_match,
+            self.launchpad_open,
+            self.do_not_disturb,
+            self.taskbar_guard.is_tray_peeking(),
+            fg_tier,
+            is_brand_new,
+            is_fresh_event,
+            app_last_peeked,
+            self.last_alert_peek_at,
+            now,
+        );
+
+        // Authentic macOS Dock feedback:
+        // - If Dock is auto-hidden/hiding -> non-activating brief peek-up (~1.65s) with crisp 2-hop
+        //   bounce + red unread badge, then smooth auto-retract!
+        // - If Dock is already visible -> gentle single hop on the matching Dock icon (rate-limited).
+        if do_peek {
+            self.alert_peek_until = Some(now + Duration::from_millis(1650));
+            self.last_alert_peek_at = Some(now);
+            if let Some(a) = self.message_alerts.first_mut() {
+                a.last_peeked_at = Some(now);
+                a.last_bounced_at = now;
+            }
+            self.show_dock();
             for app in &mut self.apps {
                 if !app.is_separator && alert_key_matches_dock_entry(&app_key, app) {
-                    app.bounce_t = 0.85;
-                    app.bounce_launch = false;
-                    bounced = true;
+                    app.bounce_t = 1.0;
+                    app.bounce_launch = true;
                     break;
                 }
             }
-            if bounced && self.vis == DockVisibility::Shown {
+            self.start_anim_timer();
+        } else if self.vis == DockVisibility::Shown && has_dock_match {
+            let bounce_cooldown = if is_fresh_event {
+                Duration::from_millis(1800)
+            } else {
+                Duration::from_secs(6)
+            };
+            let should_in_place_bounce =
+                is_brand_new || now.saturating_duration_since(last_bounced_at) >= bounce_cooldown;
+            if should_in_place_bounce {
+                if let Some(a) = self.message_alerts.first_mut() {
+                    a.last_bounced_at = now;
+                }
+                for app in &mut self.apps {
+                    if !app.is_separator && alert_key_matches_dock_entry(&app_key, app) {
+                        app.bounce_t = 0.85;
+                        app.bounce_launch = false;
+                        break;
+                    }
+                }
                 self.start_anim_timer();
             }
         }
@@ -5437,6 +6030,7 @@ impl LiquidGlassDock {
         self.message_alerts
             .retain(|a| !alert_key_matches_dock_entry(&a.app_key, entry));
         if self.message_alerts.len() != before {
+            self.last_alert_peek_at = None;
             self.sync_alerts_ui();
         }
     }
@@ -5482,21 +6076,31 @@ impl LiquidGlassDock {
         });
 
         if self.message_alerts.len() != before {
+            self.last_alert_peek_at = None;
             self.sync_alerts_ui();
         }
     }
 
     /// Synchronizes macOS Plan A unread alert indicators:
     /// - Dock icons show red badges + single bounce (re-rendered immediately if Dock is shown).
-    /// - TopBar collapsed tray chevron (`v`) shows a subtle red dot ONLY if an alerting app's
-    ///   tray icon is currently hidden inside the collapsed tray (NOT already pinned on TopBar!).
+    /// - Pinned TopBar tray icons show live blink pulses (`blink_dimmed` / native bitmap updates)
+    ///   PLUS a crisp corner red unread dot for instant at-a-glance visibility!
+    /// - TopBar collapsed tray chevron (`v`) shows a subtle red dot whenever an alerting app is NOT
+    ///   already pinned visibly onto the TopBar (covers both collapsed tray apps & non-tray flashes).
+    /// - Tray Flyout grid mirrors live blink + corner unread dots for hidden tray apps.
     fn sync_alerts_ui(&mut self) {
         let has_hidden_tray_alert = has_collapsed_tray_alert(
             &self.message_alerts,
             &self.tray_icons,
             &self.pinned_tray_icons,
         );
-        self.for_each_top_bar_mut(|tb| tb.set_tray_alert(has_hidden_tray_alert));
+        let alerted_keys = collect_alerted_tray_keys(&self.message_alerts, &self.tray_icons);
+        self.for_each_top_bar_mut(|tb| {
+            tb.set_tray_alert(has_hidden_tray_alert, alerted_keys.clone());
+        });
+        if let Some(ref mut flyout) = self.flyout {
+            flyout.set_tray_alerted_keys(alerted_keys);
+        }
         if self.vis == DockVisibility::Shown {
             self.request_render();
         }
@@ -5999,7 +6603,7 @@ impl LiquidGlassDock {
                         let slot = Arc::clone(&self.picked_folder_slot);
                         let raw_hwnd = self.dock_hwnd.0 as isize;
                         std::thread::spawn(move || {
-                            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                            let _com = ComGuard::init_sta();
                             if let Some(folder) = system_status::pick_folder_dialog() {
                                 if let Ok(mut g) = slot.lock() {
                                     *g = Some(folder);
@@ -6011,7 +6615,6 @@ impl LiquidGlassDock {
                                     LPARAM(0),
                                 );
                             }
-                            CoUninitialize();
                         });
                     }
                     219 => {
@@ -6037,6 +6640,10 @@ impl LiquidGlassDock {
                         if from_top_bar {
                             if let Some(ref mut f) = self.flyout {
                                 f.set_settings_config(self.config.clone());
+                                f.set_hotkey_conflicts(
+                                    self.screenshot_hotkey_conflict,
+                                    self.clipboard_hotkey_conflict,
+                                );
                                 f.set_update_snapshot(updater::get_snapshot());
                                 let cx = (ctx_mon.left + ctx_mon.right) / 2;
                                 f.open(
@@ -6684,56 +7291,19 @@ impl LiquidGlassDock {
     }
 }
 
-impl Drop for LiquidGlassDock {
-    fn drop(&mut self) {
-        self.restore_on_exit();
-        self.top_bar = None;
-        self.secondary_top_bars.clear();
-        self.flyout = None;
-        self.destroy_secondary_sentinels();
-        unsafe {
-            let _ = KillTimer(self.dock_hwnd, DOCK_STATUS_TIMER);
-            let _ = KillTimer(self.dock_hwnd, DOCK_PEEK_TIMER);
-            let _ = KillTimer(self.dock_hwnd, DOCK_EDGE_WATCH_TIMER);
-            let _ = KillTimer(self.dock_hwnd, DOCK_TRAY_INIT_TIMER);
-            let _ = KillTimer(self.dock_hwnd, DOCK_TRAY_ZORDER_TIMER);
-            let _ = KillTimer(self.dock_hwnd, DOCK_SERVICES_INIT_TIMER);
-            let _ = KillTimer(self.dock_hwnd, DOCK_WAKE_RECOVERY_TIMER);
-            let _ = KillTimer(self.dock_hwnd, DOCK_LAUNCH_FOCUS_TIMER);
-            let _ = KillTimer(self.dock_hwnd, DOCK_TRAY_RECOVER_TIMER);
-            let _ = KillTimer(self.dock_hwnd, DOCK_UPDATE_CHECK_TIMER);
-            let _ = KillTimer(self.dock_hwnd, DOCK_TRAY_WAKE_TIMER);
-            let _ = KillTimer(self.dock_hwnd, DOCK_WIN_DEBOUNCE_TIMER);
-            if self.wts_registered && !self.dock_hwnd.is_invalid() {
-                let _ = WTSUnRegisterSessionNotification(self.dock_hwnd);
-                self.wts_registered = false;
-            }
-            if !self.preview.hwnd.is_invalid() {
-                SetWindowLongPtrW(self.preview.hwnd, GWLP_USERDATA, 0);
-                let _ = DestroyWindow(self.preview.hwnd);
-            }
-            if !self.sentinel_hwnd.is_invalid() {
-                SetWindowLongPtrW(self.sentinel_hwnd, GWLP_USERDATA, 0);
-                let _ = DestroyWindow(self.sentinel_hwnd);
-            }
-            if !self.dock_hwnd.is_invalid() {
-                SetWindowLongPtrW(self.dock_hwnd, GWLP_USERDATA, 0);
-                let _ = DestroyWindow(self.dock_hwnd);
-            }
-        }
-    }
-}
-
 unsafe extern "system" fn sentinel_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut LiquidGlassDock;
-    if !ptr.is_null() && msg == WM_MOUSEMOVE {
-        (*ptr).on_sentinel_mouse_move(hwnd);
-        return LRESULT(0);
+    if msg == WM_MOUSEMOVE {
+        if let Some(rc) = clone_wnd_rc::<LiquidGlassDockInner>(hwnd) {
+            if let Ok(mut dock) = rc.try_borrow_mut() {
+                dock.on_sentinel_mouse_move(hwnd);
+            }
+            return LRESULT(0);
+        }
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
@@ -6744,456 +7314,476 @@ unsafe extern "system" fn dock_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut LiquidGlassDock;
-    if !ptr.is_null() {
-        let dock = &mut *ptr;
-        if msg == dock.taskbar_created_msg && dock.taskbar_created_msg != 0 {
-            let is_self_broadcast = dock
-                .tray_proxy
-                .as_ref()
-                .map(|p| p.is_self_broadcast_active())
-                .unwrap_or(false);
-            if is_self_broadcast {
-                // This is DeskPad's OWN TaskbarCreated refresh broadcast: NEVER call SHAppBarMessage
-                // (which makes Explorer immediately jump back above our Shell_TrayWnd proxy before
-                // slow/window-recreating apps like Wallpaper Engine finish re-registering!).
-                if let Some(ref proxy) = dock.tray_proxy {
-                    proxy.ensure_topmost();
+    if let Some(rc) = clone_wnd_rc::<LiquidGlassDockInner>(hwnd) {
+        if let Ok(mut dock) = rc.try_borrow_mut() {
+            if msg == dock.taskbar_created_msg && dock.taskbar_created_msg != 0 {
+                let is_self_broadcast = dock
+                    .tray_proxy
+                    .as_ref()
+                    .map(|p| p.is_self_broadcast_active())
+                    .unwrap_or(false);
+                if is_self_broadcast {
+                    // This is DeskPad's OWN TaskbarCreated refresh broadcast: NEVER call SHAppBarMessage
+                    // (which makes Explorer immediately jump back above our Shell_TrayWnd proxy before
+                    // slow/window-recreating apps like Wallpaper Engine finish re-registering!).
+                    if let Some(ref proxy) = dock.tray_proxy {
+                        proxy.ensure_topmost();
+                    }
+                } else {
+                    // Genuine Explorer start/restart: re-apply TaskbarGuard, TopMenuBar AppBars, and TrayProxy!
+                    dock.taskbar_guard.on_explorer_restarted();
+                    dock.for_each_top_bar_mut(|tb| tb.on_explorer_restarted());
+                    if let Some(ref mut proxy) = dock.tray_proxy {
+                        proxy.on_explorer_restarted();
+                        // Follow up 600ms later so any app that re-registered to Explorer before DeskPad
+                        // reclaimed Z-rank #1 is automatically recaptured into DeskPad's tray!
+                        let _ = SetTimer(hwnd, DOCK_TRAY_RECOVER_TIMER, 600, None);
+                    }
+                    dock.position_sentinel();
                 }
-            } else {
-                // Genuine Explorer start/restart: re-apply TaskbarGuard, TopMenuBar AppBars, and TrayProxy!
-                dock.taskbar_guard.on_explorer_restarted();
-                dock.for_each_top_bar_mut(|tb| tb.on_explorer_restarted());
-                if let Some(ref mut proxy) = dock.tray_proxy {
-                    proxy.on_explorer_restarted();
-                    // Follow up 600ms later so any app that re-registered to Explorer before DeskPad
-                    // reclaimed Z-rank #1 is automatically recaptured into DeskPad's tray!
-                    let _ = SetTimer(hwnd, DOCK_TRAY_RECOVER_TIMER, 600, None);
-                }
-                dock.position_sentinel();
-            }
-            return LRESULT(0);
-        }
-        if msg == dock.tracker.shell_hook_msg && dock.tracker.shell_hook_msg != 0 {
-            // HSHELL_FLASH (0x8006 = HSHELL_REDRAW | HSHELL_HIGHBIT): app flashed its taskbar button for a message!
-            const HSHELL_FLASH: usize = 0x8006;
-            if wparam.0 == HSHELL_FLASH {
-                dock.on_window_flashed(HWND(lparam.0 as *mut _));
-            }
-            dock.schedule_window_refresh();
-            return LRESULT(0);
-        }
-
-        match msg {
-            WM_PAINT => {
-                let _ = ValidateRect(hwnd, None);
                 return LRESULT(0);
             }
-            WM_DOCK_WINDOWS_CHANGED => {
-                window_tracker::ack_window_event();
+            if msg == dock.tracker.shell_hook_msg && dock.tracker.shell_hook_msg != 0 {
+                // HSHELL_FLASH (0x8006 = HSHELL_REDRAW | HSHELL_HIGHBIT): app flashed its taskbar button for a message!
+                const HSHELL_FLASH: usize = 0x8006;
+                if wparam.0 == HSHELL_FLASH {
+                    dock.on_window_flashed(HWND(lparam.0 as *mut _));
+                }
                 dock.schedule_window_refresh();
                 return LRESULT(0);
             }
-            WM_DOCK_ICON_READY => {
-                dock.consume_async_icons();
-                return LRESULT(0);
-            }
-            WM_FLYOUT_STATUS_CHANGED => {
-                dock.status = system_status::query_system_status();
-                let st = dock.status.clone();
-                dock.for_each_top_bar_mut(|tb| tb.set_status(st.clone()));
-                if dock.vis == DockVisibility::Shown {
-                    dock.request_render();
+
+            match msg {
+                WM_PAINT => {
+                    let _ = ValidateRect(hwnd, None);
+                    return LRESULT(0);
                 }
-                return LRESULT(0);
-            }
-            WM_TOPBAR_ACTION => {
-                dock.handle_top_bar_actions();
-                return LRESULT(0);
-            }
-            WM_CONNECTIVITY_UPDATED => {
-                let snap = connectivity::get_cached_snapshot();
-                let summary = snap.summary.clone();
-                dock.for_each_top_bar_mut(|tb| tb.set_connectivity(summary.clone()));
-                if let Some(ref mut f) = dock.flyout {
-                    f.set_connectivity(snap);
+                WM_DOCK_WINDOWS_CHANGED => {
+                    window_tracker::ack_window_event();
+                    dock.schedule_window_refresh();
+                    return LRESULT(0);
                 }
-                return LRESULT(0);
-            }
-            WM_BRIGHTNESS_UPDATED => {
-                let snap = brightness::get_cached_snapshot();
-                dock.for_each_top_bar_mut(|tb| tb.set_brightness(snap.available, snap.percent));
-                if let Some(ref mut f) = dock.flyout {
-                    f.set_brightness(snap);
+                WM_DOCK_ICON_READY => {
+                    dock.consume_async_icons();
+                    return LRESULT(0);
                 }
-                return LRESULT(0);
-            }
-            WM_MEDIA_UPDATED => {
-                let snap = media_control::get_cached_snapshot();
-                dock.for_each_top_bar_mut(|tb| tb.set_media(snap.clone()));
-                if let Some(ref mut f) = dock.flyout {
-                    f.set_media(snap);
+                WM_TRASH_STATUS_READY => {
+                    dock.consume_async_trash_status();
+                    return LRESULT(0);
                 }
-                return LRESULT(0);
-            }
-            WM_PERF_UPDATED => {
-                let snap = perf_monitor::get_cached_snapshot();
-                dock.for_each_top_bar_mut(|tb| tb.set_perf(snap));
-                return LRESULT(0);
-            }
-            WM_CONTEXT_MENU_CMD => {
-                dock.handle_context_menu_cmd(wparam.0 as u32);
-                return LRESULT(0);
-            }
-            WM_CONTEXT_MENU_CLOSED => {
-                dock.menu_open = false;
-                dock.flyout_closed_at = Some(Instant::now());
-                dock.leave_since = None;
-                return LRESULT(0);
-            }
-            WM_FLYOUT_SETTINGS_ACTION => {
-                dock.handle_settings_actions();
-                return LRESULT(0);
-            }
-            WM_UPDATE_STATE_CHANGED => {
-                let snap = updater::get_snapshot();
-                if let Some(ref mut f) = dock.flyout {
-                    f.set_update_snapshot(snap);
+                WM_CAPTURECHANGED => {
+                    dock.cancel_active_drag();
+                    return LRESULT(0);
                 }
-                return LRESULT(0);
-            }
-            WM_SETTINGCHANGE => {
-                dock.sync_adaptive_theme();
-                return LRESULT(0);
-            }
-            WM_TRAY_ICONS_CHANGED => {
-                dock.refresh_tray_icons();
-                dock.clear_foreground_and_stale_alerts();
-                return LRESULT(0);
-            }
-            WM_TRAY_ALERT => {
-                dock.handle_tray_alerts();
-                return LRESULT(0);
-            }
-            WM_FLYOUT_TRAY_ACTION => {
-                dock.handle_flyout_tray_actions();
-                return LRESULT(0);
-            }
-            WM_FLYOUT_CLOSED => {
-                dock.flyout_closed_at = Some(Instant::now());
-                dock.leave_since = None;
-                return LRESULT(0);
-            }
-            WM_TRASH_UPDATED => {
-                dock.refresh_trash_status();
-                if dock.vis == DockVisibility::Shown {
-                    dock.request_render();
-                }
-                return LRESULT(0);
-            }
-            WM_FOLDER_PICKED => {
-                let picked = dock
-                    .picked_folder_slot
-                    .lock()
-                    .ok()
-                    .and_then(|mut g| g.take());
-                if let Some(folder) = picked {
-                    let idx = dock.config.pinned.len();
-                    if let Some(key) = dock.config.pin_from_dropped_path(&folder, idx) {
-                        dock.refresh_running_apps();
-                        for app in &mut dock.apps {
-                            if app.key == key {
-                                app.bounce_t = 1.0;
-                                app.bounce_launch = false;
-                            }
-                        }
-                        if dock.vis == DockVisibility::Shown {
-                            dock.start_anim_timer();
-                            dock.render_frame();
-                        }
-                    }
-                }
-                return LRESULT(0);
-            }
-            WM_VSYNC_TICK => {
-                if let Some(ref sub) = dock.vsync {
-                    sub.ack();
-                }
-                dock.tick_animation();
-                return LRESULT(0);
-            }
-            WM_TIMER => {
-                if wparam.0 == DOCK_ANIM_TIMER {
-                    dock.tick_animation();
-                } else if wparam.0 == DOCK_STATUS_TIMER {
-                    dock.guard_tray_zorder();
-                    dock.sync_desktop_docked_state();
-                    dock.sync_top_bar_live_state();
-                    // Skip periodic BitBlt top-strip luma probe while a window animation is active
-                    // (the coalesced DOCK_THEME_DEBOUNCE_TIMER will sample cleanly right after settle!).
-                    if !dock.theme_sync_pending
-                        && dock.last_win_refresh_at.elapsed() >= Duration::from_millis(420)
-                    {
-                        dock.sync_adaptive_theme();
-                    }
-                    dock.clear_foreground_and_stale_alerts();
+                WM_FLYOUT_STATUS_CHANGED => {
                     dock.status = system_status::query_system_status();
                     let st = dock.status.clone();
                     dock.for_each_top_bar_mut(|tb| tb.set_status(st.clone()));
-                    dock.sync_power_saver_mode();
-                    dock.status_tick_count = dock.status_tick_count.wrapping_add(1);
-                    media_control::request_async_refresh(dock.dock_hwnd);
-                    let any_tb_visible_for_perf = dock
-                        .top_bar
-                        .as_ref()
-                        .map(|tb| !tb.is_hidden_for_game())
-                        .unwrap_or(false)
-                        || dock
-                            .secondary_top_bars
-                            .iter()
-                            .any(|tb| !tb.is_hidden_for_game());
-                    if dock.is_top_bar_active()
-                        && dock.config.top_bar_show_perf_monitor
-                        && any_tb_visible_for_perf
-                    {
-                        perf_monitor::request_async_refresh(dock.dock_hwnd);
-                    }
-                    if dock.status_tick_count % 6 == 0 && dock.tray_proxy.is_some() {
-                        brightness::request_async_refresh(dock.dock_hwnd);
-                    }
-                    dock.sync_do_not_disturb_now();
-                    if dock.status_tick_count % 3 == 0 && dock.tray_proxy.is_some() {
-                        let need_devices = dock
-                            .flyout
-                            .as_ref()
-                            .map(|f| {
-                                f.is_open_kind(FlyoutKind::Bluetooth)
-                                    || f.is_open_kind(FlyoutKind::Network)
-                            })
-                            .unwrap_or(false);
-                        connectivity::request_async_refresh(dock.dock_hwnd, need_devices);
-                    }
-                    if dock.status_tick_count % 6 == 0 && dock.vis == DockVisibility::Shown {
-                        dock.refresh_trash_status();
-                    }
-                    if dock.vis == DockVisibility::Shown && dock.shows_inline_status() {
+                    if dock.vis == DockVisibility::Shown {
                         dock.request_render();
                     }
-                } else if wparam.0 == DOCK_PEEK_TIMER {
-                    dock.taskbar_guard.tick_tray_peek();
-                    if let Some(updated) = media_control::tick_live_lyric(hwnd) {
-                        dock.for_each_top_bar_mut(|tb| tb.set_media(updated.clone()));
-                        if let Some(ref mut f) = dock.flyout {
-                            f.set_media(updated);
-                        }
-                    }
-                } else if wparam.0 == DOCK_EDGE_WATCH_TIMER {
-                    dock.tick_edge_watch();
-                } else if wparam.0 == DOCK_TRAY_INIT_TIMER {
-                    let _ = KillTimer(hwnd, DOCK_TRAY_INIT_TIMER);
-                    if let Some(ref mut proxy) = dock.tray_proxy {
-                        proxy.request_refresh();
-                        // Guard Z-rank #1 across the 0..1000ms registration window while slow/window-recreating
-                        // apps like Wallpaper Engine (~300ms) destroy & recreate their tray windows!
-                        dock.tray_zorder_checks_left = 8;
-                        let _ = SetTimer(hwnd, DOCK_TRAY_ZORDER_TIMER, 120, None);
-                    }
-                } else if wparam.0 == DOCK_TRAY_ZORDER_TIMER {
-                    if let Some(ref proxy) = dock.tray_proxy {
-                        proxy.ensure_topmost_if_needed();
-                    }
-                    if dock.tray_zorder_checks_left <= 1 {
-                        dock.tray_zorder_checks_left = 0;
-                        let _ = KillTimer(hwnd, DOCK_TRAY_ZORDER_TIMER);
-                    } else {
-                        dock.tray_zorder_checks_left -= 1;
-                    }
-                } else if wparam.0 == DOCK_SERVICES_INIT_TIMER {
-                    let _ = KillTimer(hwnd, DOCK_SERVICES_INIT_TIMER);
-                    connectivity::request_async_refresh(hwnd, true);
-                    brightness::request_async_refresh(hwnd);
-                    media_control::request_async_refresh(hwnd);
-                    if dock.is_top_bar_active() && dock.config.top_bar_show_perf_monitor {
-                        perf_monitor::request_async_refresh(hwnd);
-                    }
-                } else if wparam.0 == DOCK_WAKE_RECOVERY_TIMER {
-                    let _ = KillTimer(hwnd, DOCK_WAKE_RECOVERY_TIMER);
-                    dock.recover_after_wake();
-                } else if wparam.0 == DOCK_LAUNCH_FOCUS_TIMER {
-                    dock.refresh_running_apps();
-                    dock.check_pending_tray_wake_resolved();
-                    dock.check_pending_launch_focus();
-                } else if wparam.0 == DOCK_TRAY_WAKE_TIMER {
-                    dock.tick_pending_tray_wake();
-                } else if wparam.0 == DOCK_WIN_DEBOUNCE_TIMER {
-                    dock.handle_windows_changed();
-                } else if wparam.0 == DOCK_THEME_DEBOUNCE_TIMER {
-                    let _ = KillTimer(hwnd, DOCK_THEME_DEBOUNCE_TIMER);
-                    dock.theme_sync_pending = false;
-                    dock.sync_adaptive_theme();
-                    // In zero-handle static glass mode (iGPU / battery eco), refresh the glass strip
-                    // ONCE quietly 420ms after window transitions finish so it always matches the
-                    // newly revealed desktop/window without ever stalling DWM mid-animation!
-                    if dock.vis == DockVisibility::Shown && dock.renderer.is_static_backdrop_only() {
-                        dock.renderer
-                            .refresh_static_backdrop(dock.win_left_px, dock.win_top_px);
-                        dock.request_render();
-                    }
-                } else if wparam.0 == DOCK_TRAY_RECOVER_TIMER {
-                    let _ = KillTimer(hwnd, DOCK_TRAY_RECOVER_TIMER);
-                    if !dock.is_flyout_open()
-                        && !dock.is_context_menu_open()
-                        && !dock.taskbar_guard.is_tray_peeking()
-                    {
-                        if let Some(ref mut proxy) = dock.tray_proxy {
-                            proxy.request_refresh();
-                            dock.tray_zorder_checks_left = 8;
-                            let _ = SetTimer(hwnd, DOCK_TRAY_ZORDER_TIMER, 120, None);
-                        }
-                    }
-                } else if wparam.0 == DOCK_UPDATE_CHECK_TIMER {
-                    // Clean up leftover installer temp files once on startup
-                    if dock.last_auto_update_check.is_none() {
-                        std::thread::spawn(updater::cleanup_old_installers);
-                    }
-                    // Reschedule periodic background check every 6 hours
-                    let _ = SetTimer(hwnd, DOCK_UPDATE_CHECK_TIMER, 6 * 3600 * 1000, None);
-                    if dock.config.auto_update_enabled {
-                        dock.last_auto_update_check = Some(Instant::now());
-                        updater::check_for_updates_async(hwnd, true);
-                    }
-                }
-                return LRESULT(0);
-            }
-            WM_HOTKEY => {
-                let id = wparam.0 as i32;
-                // Deduplicate against our WH_KEYBOARD_LL Alt+Space trigger (kept active alongside
-                // RegisterHotKey so elevated Admin windows also work seamlessly via UIPI).
-                if id == HOTKEY_SPOTLIGHT_ID
-                    && hotkey_hook::ms_since_last_spotlight_trigger() < 150
-                {
                     return LRESULT(0);
                 }
-                let msg_to_post = match id {
-                    HOTKEY_SPOTLIGHT_ID => Some(WM_DESKPAD_TOGGLE_SPOTLIGHT),
-                    HOTKEY_SCREENSHOT_ID => Some(WM_DESKPAD_START_SCREENSHOT),
-                    HOTKEY_CLIPBOARD_ID => Some(WM_DESKPAD_TOGGLE_CLIPBOARD),
-                    _ => None,
-                };
-                if let Some(ipc_msg) = msg_to_post {
-                    let own = dock.own_hwnds();
-                    let tier = system_status::classify_foreground_window(
-                        &own,
-                        &dock.config.game_fullscreen_blacklist,
-                    );
-                    if tier != WindowFullscreenTier::GameFullscreen {
-                        // Preserve WM_HOTKEY foreground-activation grant across the PostMessageW handoff.
-                        let _ = AllowSetForegroundWindow(GetCurrentProcessId());
-                        let _ = PostMessageW(dock.ipc_hwnd, ipc_msg, WPARAM(0), LPARAM(0));
-                    }
+                WM_TOPBAR_ACTION => {
+                    dock.handle_top_bar_actions();
+                    return LRESULT(0);
                 }
-                return LRESULT(0);
-            }
-            WM_POWERBROADCAST => {
-                match wparam.0 {
-                    PBT_APMSUSPEND => {
-                        dock.renderer.end_capture_session();
+                WM_CONNECTIVITY_UPDATED => {
+                    let snap = connectivity::get_cached_snapshot();
+                    let summary = snap.summary.clone();
+                    dock.for_each_top_bar_mut(|tb| tb.set_connectivity(summary.clone()));
+                    if let Some(ref mut f) = dock.flyout {
+                        f.set_connectivity(snap);
                     }
-                    PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC => {
-                        dock.schedule_wake_recovery();
+                    return LRESULT(0);
+                }
+                WM_BRIGHTNESS_UPDATED => {
+                    let snap = brightness::get_cached_snapshot();
+                    dock.for_each_top_bar_mut(|tb| tb.set_brightness(snap.available, snap.percent));
+                    if let Some(ref mut f) = dock.flyout {
+                        f.set_brightness(snap);
                     }
-                    PBT_APMPOWERSTATUSCHANGE => {
-                        // Instant AC plug/unplug reaction: immediately toggles exact integer
-                        // VSync battery-saver cadence + zero-VRAM static Liquid Glass backdrop!
+                    return LRESULT(0);
+                }
+                WM_MEDIA_UPDATED => {
+                    let snap = media_control::get_cached_snapshot();
+                    dock.for_each_top_bar_mut(|tb| tb.set_media(snap.clone()));
+                    if let Some(ref mut f) = dock.flyout {
+                        f.set_media(snap);
+                    }
+                    return LRESULT(0);
+                }
+                WM_PERF_UPDATED => {
+                    let snap = perf_monitor::get_cached_snapshot();
+                    dock.for_each_top_bar_mut(|tb| tb.set_perf(snap));
+                    return LRESULT(0);
+                }
+                WM_CONTEXT_MENU_CMD => {
+                    dock.handle_context_menu_cmd(wparam.0 as u32);
+                    return LRESULT(0);
+                }
+                WM_CONTEXT_MENU_CLOSED => {
+                    dock.menu_open = false;
+                    dock.flyout_closed_at = Some(Instant::now());
+                    dock.leave_since = None;
+                    return LRESULT(0);
+                }
+                WM_FLYOUT_SETTINGS_ACTION => {
+                    dock.handle_settings_actions();
+                    return LRESULT(0);
+                }
+                WM_UPDATE_STATE_CHANGED => {
+                    let snap = updater::get_snapshot();
+                    if let Some(ref mut f) = dock.flyout {
+                        f.set_update_snapshot(snap);
+                    }
+                    return LRESULT(0);
+                }
+                WM_SETTINGCHANGE => {
+                    dock.sync_adaptive_theme();
+                    return LRESULT(0);
+                }
+                WM_TRAY_ICONS_CHANGED => {
+                    dock.refresh_tray_icons();
+                    dock.clear_foreground_and_stale_alerts();
+                    return LRESULT(0);
+                }
+                WM_TRAY_ALERT => {
+                    dock.handle_tray_alerts();
+                    return LRESULT(0);
+                }
+                WM_FLYOUT_TRAY_ACTION => {
+                    dock.handle_flyout_tray_actions();
+                    return LRESULT(0);
+                }
+                WM_FLYOUT_CLOSED => {
+                    dock.flyout_closed_at = Some(Instant::now());
+                    dock.leave_since = None;
+                    return LRESULT(0);
+                }
+                WM_TRASH_UPDATED => {
+                    dock.refresh_trash_status();
+                    if dock.vis == DockVisibility::Shown {
+                        dock.request_render();
+                    }
+                    return LRESULT(0);
+                }
+                WM_FOLDER_PICKED => {
+                    let picked = dock
+                        .picked_folder_slot
+                        .lock()
+                        .ok()
+                        .and_then(|mut g| g.take());
+                    if let Some(folder) = picked {
+                        let idx = dock.config.pinned.len();
+                        if let Some(key) = dock.config.pin_from_dropped_path(&folder, idx) {
+                            dock.refresh_running_apps();
+                            for app in &mut dock.apps {
+                                if app.key == key {
+                                    app.bounce_t = 1.0;
+                                    app.bounce_launch = false;
+                                }
+                            }
+                            if dock.vis == DockVisibility::Shown {
+                                dock.start_anim_timer();
+                                dock.render_frame();
+                            }
+                        }
+                    }
+                    return LRESULT(0);
+                }
+                WM_VSYNC_TICK => {
+                    if let Some(ref sub) = dock.vsync {
+                        sub.ack_msg(wparam);
+                    }
+                    dock.tick_animation();
+                    return LRESULT(0);
+                }
+                WM_TIMER => {
+                    if wparam.0 == DOCK_ANIM_TIMER {
+                        dock.tick_animation();
+                    } else if wparam.0 == DOCK_STATUS_TIMER {
+                        dock.guard_tray_zorder();
+                        dock.sync_desktop_docked_state();
+                        dock.sync_top_bar_live_state();
+                        // Skip periodic BitBlt top-strip luma probe while a window animation is active
+                        // (the coalesced DOCK_THEME_DEBOUNCE_TIMER will sample cleanly right after settle!).
+                        if !dock.theme_sync_pending
+                            && dock.last_win_refresh_at.elapsed() >= Duration::from_millis(420)
+                        {
+                            dock.sync_adaptive_theme();
+                        }
+                        dock.clear_foreground_and_stale_alerts();
                         dock.status = system_status::query_system_status();
                         let st = dock.status.clone();
                         dock.for_each_top_bar_mut(|tb| tb.set_status(st.clone()));
                         dock.sync_power_saver_mode();
+                        dock.status_tick_count = dock.status_tick_count.wrapping_add(1);
+                        media_control::request_async_refresh(dock.dock_hwnd);
+                        let any_tb_visible_for_perf = dock
+                            .top_bar
+                            .as_ref()
+                            .map(|tb| !tb.is_hidden_for_game())
+                            .unwrap_or(false)
+                            || dock
+                                .secondary_top_bars
+                                .iter()
+                                .any(|tb| !tb.is_hidden_for_game());
+                        if dock.is_top_bar_active()
+                            && dock.config.top_bar_show_perf_monitor
+                            && any_tb_visible_for_perf
+                        {
+                            perf_monitor::request_async_refresh(dock.dock_hwnd);
+                        }
+                        if dock.status_tick_count % 6 == 0 && dock.tray_proxy.is_some() {
+                            brightness::request_async_refresh(dock.dock_hwnd);
+                        }
+                        dock.sync_do_not_disturb_now();
+                        if dock.status_tick_count % 3 == 0 && dock.tray_proxy.is_some() {
+                            let need_devices = dock
+                                .flyout
+                                .as_ref()
+                                .map(|f| {
+                                    f.is_open_kind(FlyoutKind::Bluetooth)
+                                        || f.is_open_kind(FlyoutKind::Network)
+                                })
+                                .unwrap_or(false);
+                            connectivity::request_async_refresh(dock.dock_hwnd, need_devices);
+                        }
+                        if dock.status_tick_count % 6 == 0 && dock.vis == DockVisibility::Shown {
+                            dock.refresh_trash_status();
+                        }
                         if dock.vis == DockVisibility::Shown && dock.shows_inline_status() {
                             dock.request_render();
                         }
-                    }
-                    _ => {}
-                }
-                return LRESULT(1);
-            }
-            WM_WTSSESSION_CHANGE => {
-                match wparam.0 {
-                    WTS_SESSION_LOCK => {
-                        hotkey_hook::reset_state();
-                        dock.renderer.end_capture_session();
-                    }
-                    WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT => {
-                        // Immediately reset & reinstall WinKeyHook on unlock (0ms delay!) so even
-                        // pressing Win immediately after login never leaks to Windows Start Menu!
-                        hotkey_hook::reset_state();
-                        hotkey_hook::set_game_fullscreen_active(false);
-                        if let Some(ref mut hook) = dock.win_key_hook {
-                            hook.reinstall_if_enabled();
+                    } else if wparam.0 == DOCK_PEEK_TIMER {
+                        dock.taskbar_guard.tick_tray_peek();
+                        if let Some(updated) = media_control::tick_live_lyric(hwnd) {
+                            dock.for_each_top_bar_mut(|tb| tb.set_media(updated.clone()));
+                            if let Some(ref mut f) = dock.flyout {
+                                f.set_media(updated);
+                            }
                         }
-                        dock.schedule_wake_recovery();
+                    } else if wparam.0 == DOCK_EDGE_WATCH_TIMER {
+                        dock.tick_edge_watch();
+                    } else if wparam.0 == DOCK_TRAY_INIT_TIMER {
+                        let _ = KillTimer(hwnd, DOCK_TRAY_INIT_TIMER);
+                        if let Some(ref mut proxy) = dock.tray_proxy {
+                            proxy.request_refresh();
+                            // Guard Z-rank #1 across the 0..1000ms registration window while slow/window-recreating
+                            // apps like Wallpaper Engine (~300ms) destroy & recreate their tray windows!
+                            dock.tray_zorder_checks_left = 8;
+                            let _ = SetTimer(hwnd, DOCK_TRAY_ZORDER_TIMER, 120, None);
+                        }
+                    } else if wparam.0 == DOCK_TRAY_ZORDER_TIMER {
+                        if let Some(ref proxy) = dock.tray_proxy {
+                            proxy.ensure_topmost_if_needed();
+                        }
+                        if dock.tray_zorder_checks_left <= 1 {
+                            dock.tray_zorder_checks_left = 0;
+                            let _ = KillTimer(hwnd, DOCK_TRAY_ZORDER_TIMER);
+                        } else {
+                            dock.tray_zorder_checks_left -= 1;
+                        }
+                    } else if wparam.0 == DOCK_SERVICES_INIT_TIMER {
+                        let _ = KillTimer(hwnd, DOCK_SERVICES_INIT_TIMER);
+                        connectivity::request_async_refresh(hwnd, true);
+                        brightness::request_async_refresh(hwnd);
+                        media_control::request_async_refresh(hwnd);
+                        if dock.is_top_bar_active() && dock.config.top_bar_show_perf_monitor {
+                            perf_monitor::request_async_refresh(hwnd);
+                        }
+                    } else if wparam.0 == DOCK_WAKE_RECOVERY_TIMER {
+                        let _ = KillTimer(hwnd, DOCK_WAKE_RECOVERY_TIMER);
+                        dock.recover_after_wake();
+                    } else if wparam.0 == DOCK_LAUNCH_FOCUS_TIMER {
+                        dock.refresh_running_apps();
+                        dock.check_pending_tray_wake_resolved();
+                        dock.check_pending_launch_focus();
+                    } else if wparam.0 == DOCK_TRAY_WAKE_TIMER {
+                        dock.tick_pending_tray_wake();
+                    } else if wparam.0 == DOCK_WIN_DEBOUNCE_TIMER {
+                        dock.handle_windows_changed();
+                    } else if wparam.0 == DOCK_HOOK_PROMOTE_TIMER {
+                        if let Some(ref hook) = dock.win_key_hook {
+                            hook.promote_if_idle();
+                            dock.last_hook_promote_at = Instant::now();
+                        }
+                        if dock.hook_promote_followups_left > 1 {
+                            dock.hook_promote_followups_left -= 1;
+                            let _ = SetTimer(hwnd, DOCK_HOOK_PROMOTE_TIMER, 1200, None);
+                        } else {
+                            dock.hook_promote_followups_left = 0;
+                            let _ = KillTimer(hwnd, DOCK_HOOK_PROMOTE_TIMER);
+                        }
+                    } else if wparam.0 == DOCK_THEME_DEBOUNCE_TIMER {
+                        let _ = KillTimer(hwnd, DOCK_THEME_DEBOUNCE_TIMER);
+                        dock.theme_sync_pending = false;
+                        dock.sync_adaptive_theme();
+                        // In zero-handle static glass mode (iGPU / battery eco), refresh the glass strip
+                        // ONCE quietly 420ms after window transitions finish so it always matches the
+                        // newly revealed desktop/window without ever stalling DWM mid-animation!
+                        if dock.vis == DockVisibility::Shown && dock.renderer.is_static_backdrop_only() {
+                            let (lx, ly) = (dock.win_left_px, dock.win_top_px);
+                            dock.renderer.refresh_static_backdrop(lx, ly);
+                            dock.request_render();
+                        }
+                    } else if wparam.0 == DOCK_TRAY_RECOVER_TIMER {
+                        let _ = KillTimer(hwnd, DOCK_TRAY_RECOVER_TIMER);
+                        if !dock.is_flyout_open()
+                            && !dock.is_context_menu_open()
+                            && !dock.taskbar_guard.is_tray_peeking()
+                        {
+                            if let Some(ref mut proxy) = dock.tray_proxy {
+                                proxy.request_refresh();
+                                dock.tray_zorder_checks_left = 8;
+                                let _ = SetTimer(hwnd, DOCK_TRAY_ZORDER_TIMER, 120, None);
+                            }
+                        }
+                    } else if wparam.0 == DOCK_UPDATE_CHECK_TIMER {
+                        // Clean up leftover installer temp files once on startup
+                        if dock.last_auto_update_check.is_none() {
+                            std::thread::spawn(updater::cleanup_old_installers);
+                        }
+                        // Reschedule periodic background check every 6 hours
+                        let _ = SetTimer(hwnd, DOCK_UPDATE_CHECK_TIMER, 6 * 3600 * 1000, None);
+                        if dock.config.auto_update_enabled {
+                            dock.last_auto_update_check = Some(Instant::now());
+                            updater::check_for_updates_async(hwnd, true);
+                        }
                     }
-                    _ => {}
+                    return LRESULT(0);
                 }
-                return LRESULT(0);
-            }
-            WM_DISPLAYCHANGE | WM_DPICHANGED => {
-                dock.handle_display_or_dpi_change();
-                return LRESULT(0);
-            }
-            WM_SETCURSOR => {
-                let cur = if dock.hover.is_some() { IDC_HAND } else { IDC_ARROW };
-                if let Ok(h) = LoadCursorW(None, cur) {
-                    SetCursor(h);
+                WM_HOTKEY => {
+                    let id = wparam.0 as i32;
+                    // Deduplicate against our WH_KEYBOARD_LL Alt+Space trigger (kept active alongside
+                    // RegisterHotKey so elevated Admin windows also work seamlessly via UIPI).
+                    if id == HOTKEY_SPOTLIGHT_ID
+                        && hotkey_hook::ms_since_last_spotlight_trigger() < 150
+                    {
+                        return LRESULT(0);
+                    }
+                    let msg_to_post = match id {
+                        HOTKEY_SPOTLIGHT_ID => Some(WM_DESKPAD_TOGGLE_SPOTLIGHT),
+                        HOTKEY_SCREENSHOT_ID => Some(WM_DESKPAD_START_SCREENSHOT),
+                        HOTKEY_CLIPBOARD_ID => Some(WM_DESKPAD_TOGGLE_CLIPBOARD),
+                        _ => None,
+                    };
+                    if let Some(ipc_msg) = msg_to_post {
+                        let own = dock.own_hwnds();
+                        let tier = system_status::classify_foreground_window(
+                            &own,
+                            &dock.config.game_fullscreen_blacklist,
+                        );
+                        if tier != WindowFullscreenTier::GameFullscreen {
+                            // Preserve WM_HOTKEY foreground-activation grant across the PostMessageW handoff.
+                            let _ = AllowSetForegroundWindow(GetCurrentProcessId());
+                            let _ = PostMessageW(dock.ipc_hwnd, ipc_msg, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                    return LRESULT(0);
                 }
-                return LRESULT(1);
+                WM_POWERBROADCAST => {
+                    match wparam.0 {
+                        PBT_APMSUSPEND => {
+                            dock.renderer.end_capture_session();
+                        }
+                        PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC => {
+                            dock.schedule_wake_recovery();
+                        }
+                        PBT_APMPOWERSTATUSCHANGE => {
+                            // Instant AC plug/unplug reaction: immediately toggles exact integer
+                            // VSync battery-saver cadence + zero-VRAM static Liquid Glass backdrop!
+                            dock.status = system_status::query_system_status();
+                            let st = dock.status.clone();
+                            dock.for_each_top_bar_mut(|tb| tb.set_status(st.clone()));
+                            dock.sync_power_saver_mode();
+                            if dock.vis == DockVisibility::Shown && dock.shows_inline_status() {
+                                dock.request_render();
+                            }
+                        }
+                        _ => {}
+                    }
+                    return LRESULT(1);
+                }
+                WM_WTSSESSION_CHANGE => {
+                    match wparam.0 {
+                        WTS_SESSION_LOCK => {
+                            hotkey_hook::reset_state();
+                            dock.renderer.end_capture_session();
+                        }
+                        WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT => {
+                            // Immediately reset & reinstall WinKeyHook on unlock (0ms delay!) so even
+                            // pressing Win immediately after login never leaks to Windows Start Menu!
+                            hotkey_hook::reset_state();
+                            hotkey_hook::set_game_fullscreen_active(false);
+                            if let Some(ref mut hook) = dock.win_key_hook {
+                                hook.reinstall_if_enabled();
+                            }
+                            dock.schedule_wake_recovery();
+                        }
+                        _ => {}
+                    }
+                    return LRESULT(0);
+                }
+                WM_DISPLAYCHANGE | WM_DPICHANGED => {
+                    dock.handle_display_or_dpi_change();
+                    return LRESULT(0);
+                }
+                WM_SETCURSOR => {
+                    let cur = if dock.hover.is_some() { IDC_HAND } else { IDC_ARROW };
+                    if let Ok(h) = LoadCursorW(None, cur) {
+                        SetCursor(h);
+                    }
+                    return LRESULT(1);
+                }
+                WM_DROPFILES => {
+                    dock.on_drop_files(HDROP(wparam.0 as *mut _));
+                    return LRESULT(0);
+                }
+                WM_MOUSEACTIVATE => {
+                    return LRESULT(MA_NOACTIVATE as isize);
+                }
+                WM_MOUSEMOVE => {
+                    let (x, y) = dock.dip_from_lparam(lparam);
+                    dock.on_mouse_move(x, y);
+                    return LRESULT(0);
+                }
+                WM_LBUTTONDOWN => {
+                    let (x, y) = dock.dip_from_lparam(lparam);
+                    dock.on_lbutton_down(x, y);
+                    return LRESULT(0);
+                }
+                WM_LBUTTONUP => {
+                    let (x, y) = dock.dip_from_lparam(lparam);
+                    dock.on_lbutton_up(x, y);
+                    return LRESULT(0);
+                }
+                WM_MBUTTONUP => {
+                    let (x, y) = dock.dip_from_lparam(lparam);
+                    dock.on_mbutton_up(x, y);
+                    return LRESULT(0);
+                }
+                WM_RBUTTONDOWN => {
+                    let (x, y) = dock.dip_from_lparam(lparam);
+                    dock.on_rbutton_down(x, y);
+                    return LRESULT(0);
+                }
+                WM_RBUTTONUP => {
+                    let (x, y) = dock.dip_from_lparam(lparam);
+                    dock.on_rbutton_up(x, y);
+                    return LRESULT(0);
+                }
+                WM_MOUSEWHEEL => {
+                    let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+                    dock.on_mouse_wheel(delta);
+                    return LRESULT(0);
+                }
+                WM_CLOSE | WM_DESTROY => {
+                    return LRESULT(0);
+                }
+                _ => {}
             }
-            WM_DROPFILES => {
-                dock.on_drop_files(HDROP(wparam.0 as *mut _));
-                return LRESULT(0);
-            }
-            WM_MOUSEACTIVATE => {
-                return LRESULT(MA_NOACTIVATE as isize);
-            }
-            WM_MOUSEMOVE => {
-                let (x, y) = dock.dip_from_lparam(lparam);
-                dock.on_mouse_move(x, y);
-                return LRESULT(0);
-            }
-            WM_LBUTTONDOWN => {
-                let (x, y) = dock.dip_from_lparam(lparam);
-                dock.on_lbutton_down(x, y);
-                return LRESULT(0);
-            }
-            WM_LBUTTONUP => {
-                let (x, y) = dock.dip_from_lparam(lparam);
-                dock.on_lbutton_up(x, y);
-                return LRESULT(0);
-            }
-            WM_MBUTTONUP => {
-                let (x, y) = dock.dip_from_lparam(lparam);
-                dock.on_mbutton_up(x, y);
-                return LRESULT(0);
-            }
-            WM_RBUTTONDOWN => {
-                let (x, y) = dock.dip_from_lparam(lparam);
-                dock.on_rbutton_down(x, y);
-                return LRESULT(0);
-            }
-            WM_RBUTTONUP => {
-                let (x, y) = dock.dip_from_lparam(lparam);
-                dock.on_rbutton_up(x, y);
-                return LRESULT(0);
-            }
-            WM_MOUSEWHEEL => {
-                let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
-                dock.on_mouse_wheel(delta);
-                return LRESULT(0);
-            }
-            WM_CLOSE | WM_DESTROY => {
-                return LRESULT(0);
-            }
-            _ => {}
         }
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -7205,105 +7795,107 @@ unsafe extern "system" fn preview_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut LiquidGlassDock;
-    if !ptr.is_null() {
-        let dock = &mut *ptr;
-        match msg {
-            WM_PAINT => {
-                dock.paint_preview();
-                return LRESULT(0);
-            }
-            WM_DROPFILES => {
-                dock.on_drop_files(HDROP(wparam.0 as *mut _));
-                return LRESULT(0);
-            }
-            WM_MOUSEACTIVATE => {
-                return LRESULT(MA_NOACTIVATE as isize);
-            }
-            WM_MOUSEMOVE => {
-                let x = (lparam.0 & 0xFFFF) as i16 as i32;
-                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                let mut hov_card = None;
-                let mut hov_close = None;
-                for (i, c) in dock.preview.cards.iter().enumerate() {
-                    if x >= c.card_rect.left
-                        && x <= c.card_rect.right
-                        && y >= c.card_rect.top
-                        && y <= c.card_rect.bottom
-                    {
-                        hov_card = Some(i);
-                        if x >= c.close_rect.left
-                            && x <= c.close_rect.right
-                            && y >= c.close_rect.top
-                            && y <= c.close_rect.bottom
+    if let Some(rc) = clone_wnd_rc::<LiquidGlassDockInner>(hwnd) {
+        if let Ok(mut dock) = rc.try_borrow_mut() {
+            match msg {
+                WM_PAINT => {
+                    dock.paint_preview();
+                    return LRESULT(0);
+                }
+                WM_DROPFILES => {
+                    dock.on_drop_files(HDROP(wparam.0 as *mut _));
+                    return LRESULT(0);
+                }
+                WM_MOUSEACTIVATE => {
+                    return LRESULT(MA_NOACTIVATE as isize);
+                }
+                WM_MOUSEMOVE => {
+                    let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let mut hov_card = None;
+                    let mut hov_close = None;
+                    for (i, c) in dock.preview.cards.iter().enumerate() {
+                        if x >= c.card_rect.left
+                            && x <= c.card_rect.right
+                            && y >= c.card_rect.top
+                            && y <= c.card_rect.bottom
                         {
-                            hov_close = Some(i);
+                            hov_card = Some(i);
+                            if x >= c.close_rect.left
+                                && x <= c.close_rect.right
+                                && y >= c.close_rect.top
+                                && y <= c.close_rect.bottom
+                            {
+                                hov_close = Some(i);
+                            }
+                            break;
                         }
-                        break;
                     }
-                }
-                if hov_card != dock.preview.hovered_card || hov_close != dock.preview.hovered_close {
-                    dock.preview.hovered_card = hov_card;
-                    dock.preview.hovered_close = hov_close;
-                    let _ = windows::Win32::Graphics::Gdi::InvalidateRect(hwnd, None, false);
-                }
-                return LRESULT(0);
-            }
-            WM_LBUTTONUP => {
-                let x = (lparam.0 & 0xFFFF) as i16 as i32;
-                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                let mut action: Option<(HWND, bool)> = None;
-                for c in &dock.preview.cards {
-                    if x >= c.card_rect.left
-                        && x <= c.card_rect.right
-                        && y >= c.card_rect.top
-                        && y <= c.card_rect.bottom
+                    if hov_card != dock.preview.hovered_card
+                        || hov_close != dock.preview.hovered_close
                     {
-                        let close = x >= c.close_rect.left
-                            && x <= c.close_rect.right
-                            && y >= c.close_rect.top
-                            && y <= c.close_rect.bottom;
-                        action = Some((c.hwnd, close));
-                        break;
+                        dock.preview.hovered_card = hov_card;
+                        dock.preview.hovered_close = hov_close;
+                        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(hwnd, None, false);
                     }
+                    return LRESULT(0);
                 }
-                if let Some((target, close)) = action {
-                    dock.hide_preview();
-                    if close {
-                        window_tracker::close_window(target);
-                    } else {
-                        window_tracker::activate_window(target);
+                WM_LBUTTONUP => {
+                    let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let mut action: Option<(HWND, bool)> = None;
+                    for c in &dock.preview.cards {
+                        if x >= c.card_rect.left
+                            && x <= c.card_rect.right
+                            && y >= c.card_rect.top
+                            && y <= c.card_rect.bottom
+                        {
+                            let close = x >= c.close_rect.left
+                                && x <= c.close_rect.right
+                                && y >= c.close_rect.top
+                                && y <= c.close_rect.bottom;
+                            action = Some((c.hwnd, close));
+                            break;
+                        }
                     }
-                }
-                return LRESULT(0);
-            }
-            WM_MBUTTONUP => {
-                let x = (lparam.0 & 0xFFFF) as i16 as i32;
-                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                let target = dock.preview.cards.iter().find_map(|c| {
-                    if x >= c.card_rect.left
-                        && x <= c.card_rect.right
-                        && y >= c.card_rect.top
-                        && y <= c.card_rect.bottom
-                    {
-                        Some(c.hwnd)
-                    } else {
-                        None
+                    if let Some((target, close)) = action {
+                        dock.hide_preview();
+                        if close {
+                            window_tracker::close_window(target);
+                        } else {
+                            window_tracker::activate_window(target);
+                        }
                     }
-                });
-                if let Some(t) = target {
-                    dock.hide_preview();
-                    window_tracker::close_window(t);
+                    return LRESULT(0);
                 }
-                return LRESULT(0);
-            }
-            WM_SETCURSOR => {
-                if let Ok(h) = LoadCursorW(None, IDC_HAND) {
-                    SetCursor(h);
+                WM_MBUTTONUP => {
+                    let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let target = dock.preview.cards.iter().find_map(|c| {
+                        if x >= c.card_rect.left
+                            && x <= c.card_rect.right
+                            && y >= c.card_rect.top
+                            && y <= c.card_rect.bottom
+                        {
+                            Some(c.hwnd)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(t) = target {
+                        dock.hide_preview();
+                        window_tracker::close_window(t);
+                    }
+                    return LRESULT(0);
                 }
-                return LRESULT(1);
+                WM_SETCURSOR => {
+                    if let Ok(h) = LoadCursorW(None, IDC_HAND) {
+                        SetCursor(h);
+                    }
+                    return LRESULT(1);
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -7327,18 +7919,12 @@ fn apply_preview_acrylic(hwnd: HWND, is_light: bool) {
             std::mem::size_of::<u32>() as u32,
         );
         // ACCENT_ENABLE_ACRYLICBLURBEHIND = 4, AABBGGRR
-        let mut policy = PreviewAccentPolicy {
-            accent_state: 4,
-            accent_flags: 2,
-            gradient_color: if is_light { 0xCCFA_F8F5 } else { 0xBC18_1C28 },
-            animation_id: 0,
-        };
-        let mut data = PreviewWindowCompositionAttribData {
-            attrib: 19,
-            pv_data: &mut policy as *mut PreviewAccentPolicy as *mut std::ffi::c_void,
-            cb_data: std::mem::size_of::<PreviewAccentPolicy>(),
-        };
-        let _ = SetWindowCompositionAttribute(hwnd, &mut data);
+        win32_util::set_window_accent_policy(
+            hwnd,
+            4,
+            2,
+            if is_light { 0xCCFA_F8F5 } else { 0xBC18_1C28 },
+        );
     }
 }
 
@@ -7653,6 +8239,37 @@ fn find_fallback_running_match(
     None
 }
 
+/// Pass 2b / Pass 3 fallback for single-binary apps whose pinned shortcut stamps a sub-feature or
+/// timestamped AUMID (e.g. `QuarkClouddrive_1796461393645` on `夸克网盘.lnk`) while the running
+/// window reports the main app's AUMID (e.g. `Quark` on `7.7.0.1113\quark.exe`).
+/// Strictly preserves isolation for browser PWAs (`_crx_`), multi-profile browsers (`.UserData.`),
+/// and UWP hosts (`ApplicationFrameHost.exe` / `WWAHost.exe`).
+fn find_unclaimed_same_exe_match(
+    effective_launch: &Path,
+    live_target: Option<&Path>,
+    pinned_aumid: Option<&str>,
+    remaining: &HashMap<String, RunningAppGroup>,
+) -> Option<String> {
+    let pinned_exe = live_target.unwrap_or(effective_launch);
+    for (k, g) in remaining {
+        let Some(ref run_exe) = g.exe_path else {
+            continue;
+        };
+        if crate::dock_config::aumids_are_strictly_separate(
+            pinned_exe,
+            pinned_aumid,
+            run_exe,
+            g.aumid.as_deref(),
+        ) {
+            continue;
+        }
+        if crate::dock_config::are_same_app_exes(pinned_exe, None, run_exe, None) {
+            return Some(k.clone());
+        }
+    }
+    None
+}
+
 fn extract_non_generic_exe_stem(key: &str) -> Option<String> {
     let lower = key.trim().to_ascii_lowercase();
     if !lower.ends_with(".exe") {
@@ -7790,33 +8407,104 @@ fn tray_item_matches_dock_entry(tray: &TrayIconItem, entry: &DockAppEntry) -> bo
     false
 }
 
-/// Returns `true` ONLY if at least one unread alert belongs to a live tray icon currently collapsed
-/// inside the TopBar `v` menu (i.e. NOT already pinned visibly onto the TopBar itself!).
+#[allow(clippy::too_many_arguments)]
+fn should_trigger_alert_peek(
+    dock_enabled: bool,
+    auto_hide: bool,
+    is_hidden_or_hiding: bool,
+    has_dock_match: bool,
+    launchpad_open: bool,
+    do_not_disturb: bool,
+    tray_peeking: bool,
+    fg_tier: WindowFullscreenTier,
+    is_brand_new: bool,
+    is_fresh_event: bool,
+    app_last_peeked: Option<Instant>,
+    global_last_peeked: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if !dock_enabled
+        || !auto_hide
+        || !is_hidden_or_hiding
+        || !has_dock_match
+        || launchpad_open
+        || do_not_disturb
+        || tray_peeking
+        || fg_tier != WindowFullscreenTier::Normal
+    {
+        return false;
+    }
+    // Brand-new unread alert for an app: peek immediately (0ms per-app, 1.8s global burst guard).
+    // Genuine new follow-up message (HSHELL_FLASH / balloon / unread count bump / new badge): 2.5s cooldown.
+    // Repetitive 400ms continuous tray blink loop for the same already-unread message: 10s calm interval.
+    let app_cd = if is_brand_new {
+        Duration::ZERO
+    } else if is_fresh_event {
+        Duration::from_millis(2500)
+    } else {
+        Duration::from_secs(10)
+    };
+    let global_cd = if is_brand_new {
+        Duration::from_millis(1800)
+    } else if is_fresh_event {
+        Duration::from_millis(2200)
+    } else {
+        Duration::from_secs(5)
+    };
+    let app_ok = app_last_peeked
+        .map(|t| now.saturating_duration_since(t) >= app_cd)
+        .unwrap_or(true);
+    let global_ok = global_last_peeked
+        .map(|t| now.saturating_duration_since(t) >= global_cd)
+        .unwrap_or(true);
+    app_ok && global_ok
+}
+
+fn alert_matches_tray_item(alert: &AppMessageAlert, it: &TrayIconItem) -> bool {
+    if alert.tray_id == Some(it.id) {
+        return true;
+    }
+    if let Some(ref ep) = it.exe_path {
+        let s = ep.to_string_lossy();
+        if exe_stem_matches(&alert.app_key, &s) {
+            return true;
+        }
+    }
+    it.pin_key.eq_ignore_ascii_case(&alert.app_key)
+}
+
+fn collect_alerted_tray_keys(
+    alerts: &[AppMessageAlert],
+    all_tray_icons: &[TrayIconItem],
+) -> HashSet<String> {
+    let mut keys = HashSet::new();
+    for it in all_tray_icons {
+        if alerts.iter().any(|a| alert_matches_tray_item(a, it)) {
+            keys.insert(it.pin_key.clone());
+        }
+    }
+    keys
+}
+
+/// Returns `true` if at least one unread alert is NOT already displayed on a pinned TopBar tray
+/// icon (i.e. collapsed inside the `v` tray OR a non-tray app flashing via `HSHELL_FLASH`).
 fn has_collapsed_tray_alert(
     alerts: &[AppMessageAlert],
     all_tray_icons: &[TrayIconItem],
     pinned_tray_icons: &[TrayIconItem],
 ) -> bool {
     for alert in alerts {
-        let matched_tray = all_tray_icons.iter().find(|it| {
-            if alert.tray_id == Some(it.id) {
-                return true;
-            }
-            if let Some(ref ep) = it.exe_path {
-                let s = ep.to_string_lossy();
-                if exe_stem_matches(&alert.app_key, &s) {
-                    return true;
-                }
-            }
-            it.pin_key.eq_ignore_ascii_case(&alert.app_key)
-        });
-        if let Some(tray) = matched_tray {
-            let is_pinned = pinned_tray_icons
-                .iter()
-                .any(|p| p.id == tray.id || p.pin_key == tray.pin_key);
-            if !is_pinned {
-                return true;
-            }
+        let matched_pinned = pinned_tray_icons
+            .iter()
+            .any(|p| alert_matches_tray_item(alert, p));
+        if matched_pinned {
+            continue;
+        }
+        let matched_tray = all_tray_icons
+            .iter()
+            .any(|it| alert_matches_tray_item(alert, it));
+        if matched_tray || alert.target_hwnd.is_some() {
+            return true;
         }
     }
     false
@@ -7974,6 +8662,73 @@ mod tests {
 
         // Verify PROPVARIANT::default() (VT_EMPTY) formats as empty string (never fake AUMID)
         assert!(windows::core::PROPVARIANT::default().to_string().trim().is_empty());
+
+        // 5. Sub-feature / timestamped shortcut AUMID fallback (e.g. Quark CloudDrive shortcut
+        //    `QuarkClouddrive_1796461393645` -> running `7.7.0.1113\quark.exe` with AUMID `Quark`):
+        //    matches unclaimed same-exe window while STILL protecting Chrome PWAs & Chrome profiles!
+        let mut remaining = HashMap::new();
+        remaining.insert(
+            r"d:\users\h1586\appdata\local\programs\quark\7.7.0.1113\quark.exe".to_string(),
+            RunningAppGroup {
+                match_key: r"d:\users\h1586\appdata\local\programs\quark\7.7.0.1113\quark.exe"
+                    .to_string(),
+                name: "quark".to_string(),
+                exe_path: Some(PathBuf::from(
+                    r"D:\Users\h1586\AppData\Local\Programs\Quark\7.7.0.1113\quark.exe",
+                )),
+                aumid: Some("quark".to_string()),
+                windows: Vec::new(),
+                is_foreground: true,
+            },
+        );
+        assert_eq!(
+            find_unclaimed_same_exe_match(
+                Path::new(r"C:\Users\h1586\AppData\Local\DeskPad\DockPins\夸克网盘.lnk"),
+                Some(Path::new(r"D:\Users\h1586\AppData\Local\Programs\Quark\quark.exe")),
+                Some("quarkclouddrive_1796461393645"),
+                &remaining,
+            )
+            .as_deref(),
+            Some(r"d:\users\h1586\appdata\local\programs\quark\7.7.0.1113\quark.exe")
+        );
+
+        // Chrome PWA (`_crx_`) & distinct Chrome profile (`.UserData.`) must NEVER cross-merge!
+        let mut chrome_rem = HashMap::new();
+        chrome_rem.insert(
+            "aumid:chrome._crx_douyin123".to_string(),
+            RunningAppGroup {
+                match_key: "aumid:chrome._crx_douyin123".to_string(),
+                name: "抖音".to_string(),
+                exe_path: Some(PathBuf::from(
+                    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                )),
+                aumid: Some("chrome._crx_douyin123".to_string()),
+                windows: Vec::new(),
+                is_foreground: false,
+            },
+        );
+        chrome_rem.insert(
+            "profile2".to_string(),
+            RunningAppGroup {
+                match_key: "profile2".to_string(),
+                name: "Chrome".to_string(),
+                exe_path: Some(PathBuf::from(
+                    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                )),
+                aumid: Some("chrome.userdata.profile1".to_string()),
+                windows: Vec::new(),
+                is_foreground: false,
+            },
+        );
+        assert!(
+            find_unclaimed_same_exe_match(
+                Path::new(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+                Some(Path::new(r"C:\Program Files\Google\Chrome\Application\chrome.exe")),
+                Some("chrome"),
+                &chrome_rem,
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -8241,9 +8996,7 @@ mod tests {
         assert_eq!(loaded.pinned[0].name, "终端");
 
         // 5. Live read-only Windows Taskbar cloner smoke test (must never reference native TaskBar dir)
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        }
+        let _com = ComGuard::init_sta();
         let live_cloned = clone_windows_pinned_taskbar_into(&pins_dir);
         for item in &live_cloned {
             assert!(
@@ -8251,9 +9004,6 @@ mod tests {
                 "cloned taskbar item {:?} must NEVER directly reference native User Pinned\\TaskBar!",
                 item.launch_path
             );
-        }
-        unsafe {
-            CoUninitialize();
         }
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -8301,6 +9051,7 @@ mod tests {
             hidden: false,
             pixels: None,
             last_valid_pixels: None,
+            blink_dimmed: false,
             icon_version: 1,
             order_seq: uid as u64,
         };
@@ -8317,17 +9068,21 @@ mod tests {
         let all_trays = vec![qq_tray.clone(), feishu_tray.clone()];
         let pinned_trays = vec![qq_tray];
 
-        // 1. Pinned QQ alerts -> QQ already blinks visibly on TopBar, so `v` chevron must NOT light up!
+        // 1. Pinned QQ alerts -> QQ itself shows corner red dot + blink on TopBar, so `v` chevron stays clean!
         let qq_only = vec![AppMessageAlert {
             app_key: r"c:\program files\tencent\qqnt\qq.exe".into(),
             target_hwnd: None,
             tray_id: Some(qq_id),
             alerted_at: now,
             last_bounced_at: now,
+            last_peeked_at: None,
         }];
         assert!(!has_collapsed_tray_alert(&qq_only, &all_trays, &pinned_trays));
+        let qq_keys = collect_alerted_tray_keys(&qq_only, &all_trays);
+        assert!(qq_keys.contains("qq.exe#1"));
+        assert!(!qq_keys.contains("feishu.exe#2"));
 
-        // 2. Unpinned Feishu inside `v` alerts -> `v` chevron red dot MUST light up!
+        // 2. Unpinned Feishu inside `v` alerts -> `v` chevron red dot MUST light up AND Feishu key is marked!
         let with_feishu = vec![
             qq_only[0].clone(),
             AppMessageAlert {
@@ -8336,9 +9091,122 @@ mod tests {
                 tray_id: Some(feishu_id),
                 alerted_at: now,
                 last_bounced_at: now,
+                last_peeked_at: None,
             },
         ];
         assert!(has_collapsed_tray_alert(&with_feishu, &all_trays, &pinned_trays));
+        let both_keys = collect_alerted_tray_keys(&with_feishu, &all_trays);
+        assert!(both_keys.contains("qq.exe#1") && both_keys.contains("feishu.exe#2"));
+
+        // 3. Non-activating alert peek guards (normal desktop -> peeks; fullscreen/DND/cooldown -> silent!)
+        assert!(should_trigger_alert_peek(
+            true,
+            true,
+            true,
+            true,
+            false,
+            false,
+            false,
+            WindowFullscreenTier::Normal,
+            true,
+            true,
+            None,
+            None,
+            now
+        ));
+        // Must NEVER interrupt fullscreen videos or games
+        assert!(!should_trigger_alert_peek(
+            true,
+            true,
+            true,
+            true,
+            false,
+            false,
+            false,
+            WindowFullscreenTier::BorderlessFullscreen,
+            true,
+            true,
+            None,
+            None,
+            now
+        ));
+        assert!(!should_trigger_alert_peek(
+            true,
+            true,
+            true,
+            true,
+            false,
+            false,
+            false,
+            WindowFullscreenTier::GameFullscreen,
+            true,
+            true,
+            None,
+            None,
+            now
+        ));
+        // Fresh follow-up message (e.g. HSHELL_FLASH / unread count bump) peeks again cleanly after 2.5s!
+        assert!(!should_trigger_alert_peek(
+            true,
+            true,
+            true,
+            true,
+            false,
+            false,
+            false,
+            WindowFullscreenTier::Normal,
+            false,
+            true,
+            Some(now),
+            Some(now),
+            now + Duration::from_secs(2)
+        ));
+        assert!(should_trigger_alert_peek(
+            true,
+            true,
+            true,
+            true,
+            false,
+            false,
+            false,
+            WindowFullscreenTier::Normal,
+            false,
+            true,
+            Some(now),
+            Some(now),
+            now + Duration::from_secs(3)
+        ));
+        // Continuous repetitive 400ms blink stays calm until 10s (zero 6s/10s deadlock!)
+        assert!(!should_trigger_alert_peek(
+            true,
+            true,
+            true,
+            true,
+            false,
+            false,
+            false,
+            WindowFullscreenTier::Normal,
+            false,
+            false,
+            Some(now),
+            Some(now),
+            now + Duration::from_secs(9)
+        ));
+        assert!(should_trigger_alert_peek(
+            true,
+            true,
+            true,
+            true,
+            false,
+            false,
+            false,
+            WindowFullscreenTier::Normal,
+            false,
+            false,
+            Some(now),
+            Some(now),
+            now + Duration::from_secs(10)
+        ));
 
         // 3. Dock icon exe-stem matching catches QQ even when pinned shortcut resolves to another subfolder
         let dock_qq = DockAppEntry {
@@ -8381,6 +9249,7 @@ mod tests {
             hidden,
             pixels: None,
             last_valid_pixels: None,
+            blink_dimmed: false,
             icon_version: 1,
             order_seq: uid as u64,
         };

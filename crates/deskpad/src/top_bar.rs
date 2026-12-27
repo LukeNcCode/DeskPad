@@ -20,14 +20,13 @@ use windows::Win32::UI::Shell::{
     APPBARDATA, SHAppBarMessage,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW,
-    GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, IDC_HAND, KillTimer, LoadCursorW, MA_NOACTIVATE,
-    PostMessageW, RegisterClassW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
-    SW_SHOWNOACTIVATE, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP,
-    WM_CLOSE, WM_DESTROY, WM_DWMCOMPOSITIONCHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, HWND_TOPMOST, IDC_ARROW,
+    IDC_HAND, KillTimer, LoadCursorW, MA_NOACTIVATE, PostMessageW, RegisterClassW, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, SetCursor, SetTimer,
+    SetWindowPos, ShowWindow, WM_APP, WM_CLOSE, WM_DESTROY, WM_DWMCOMPOSITIONCHANGED,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::anim::{Spring1D, VsyncSubscription, WM_VSYNC_TICK};
@@ -177,12 +176,18 @@ impl TopBarLayout {
 /// - Cleanly hides during 3D/borderless games (`GameFullscreen`) and when fullscreen Launchpad is open.
 pub struct TopMenuBar {
     pub hwnd: HWND,
+    inner: std::rc::Rc<std::cell::RefCell<TopMenuBarInner>>,
+}
+
+struct TopMenuBarInner {
+    hwnd: HWND,
     dock_hwnd: HWND,
     renderer: LiquidGlassRenderer,
 
     mon_rect: RECT,
     dpi: f32,
     bar_height_px: i32,
+    has_upper_monitor: bool,
 
     enabled: bool,
     auto_hide_in_fullscreen: bool,
@@ -215,6 +220,7 @@ pub struct TopMenuBar {
     light_t: Spring1D,
     tray_count: usize,
     tray_has_hidden_alert: bool,
+    alerted_tray_keys: HashSet<String>,
     pinned_tray_icons: Vec<TrayIconItem>,
     tray_icon_versions: HashMap<String, u64>,
 
@@ -230,6 +236,17 @@ pub struct TopMenuBar {
     last_tray_click: Option<(TrayIconId, Instant)>,
     last_render: Instant,
     pending_actions: Arc<Mutex<Vec<TopBarAction>>>,
+}
+
+fn monitor_has_display_above(mon_rect: RECT) -> bool {
+    crate::system_status::enumerate_all_monitors()
+        .iter()
+        .any(|m| {
+            m.rect.bottom <= mon_rect.top
+                && m.rect.bottom >= mon_rect.top - 8
+                && m.rect.right > mon_rect.left
+                && m.rect.left < mon_rect.right
+        })
 }
 
 impl TopMenuBar {
@@ -257,7 +274,7 @@ impl TopMenuBar {
             let bar_w_px = (mon_rect.right - mon_rect.left).max(320);
             let bar_h_px = (TOP_BAR_HEIGHT_DIP * scale).round().max(24.0) as i32;
 
-            let hwnd = CreateWindowExW(
+            let owned_hwnd = crate::win32_util::OwnedHwnd::new(CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
                 TOP_BAR_CLASS,
                 w!("DeskPad 顶部状态栏"),
@@ -270,7 +287,8 @@ impl TopMenuBar {
                 None,
                 hinst,
                 None,
-            )?;
+            )?);
+            let hwnd = owned_hwnd.raw();
 
             apply_dwm_topbar_glass(hwnd, false);
 
@@ -283,13 +301,15 @@ impl TopMenuBar {
                 false,
             )?;
 
-            let mut bar = Box::new(Self {
+            let has_upper_monitor = monitor_has_display_above(mon_rect);
+            let inner = std::rc::Rc::new(std::cell::RefCell::new(TopMenuBarInner {
                 hwnd,
                 dock_hwnd,
                 renderer,
                 mon_rect,
                 dpi,
                 bar_height_px: bar_h_px,
+                has_upper_monitor,
                 enabled,
                 auto_hide_in_fullscreen,
                 show_perf_monitor,
@@ -320,6 +340,7 @@ impl TopMenuBar {
                 light_t: Spring1D::new(0.0),
                 tray_count: 0,
                 tray_has_hidden_alert: false,
+                alerted_tray_keys: HashSet::new(),
                 pinned_tray_icons: Vec::new(),
                 tray_icon_versions: HashMap::new(),
                 hover: None,
@@ -334,17 +355,180 @@ impl TopMenuBar {
                 last_tray_click: None,
                 last_render: Instant::now() - Duration::from_secs(1),
                 pending_actions: Arc::new(Mutex::new(Vec::new())),
-            });
+            }));
 
-            let ptr = &mut *bar as *mut TopMenuBar as isize;
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr);
+            let hwnd = owned_hwnd.disarm();
+            crate::win32_util::bind_wnd_rc(hwnd, &inner);
 
-            bar.apply_enabled_state();
-            Ok(bar)
+            if let Ok(mut b) = inner.try_borrow_mut() {
+                b.apply_enabled_state();
+            }
+            Ok(Box::new(Self { hwnd, inner }))
         }
     }
 
     pub fn bar_bottom_screen_y(&self) -> i32 {
+        self.inner.try_borrow().map(|b| b.bar_bottom_screen_y()).unwrap_or(32)
+    }
+
+    pub fn bar_height_px(&self) -> i32 {
+        self.inner.try_borrow().map(|b| b.bar_height_px()).unwrap_or(32)
+    }
+
+    pub fn is_light_theme(&self) -> bool {
+        self.inner.try_borrow().map(|b| b.is_light_theme()).unwrap_or(false)
+    }
+
+    pub fn set_light_theme(&mut self, light: bool) {
+        if let Ok(mut b) = self.inner.try_borrow_mut() {
+            b.set_light_theme(light);
+        }
+    }
+
+    pub fn set_brightness(&mut self, available: bool, percent: u8) {
+        if let Ok(mut b) = self.inner.try_borrow_mut() {
+            b.set_brightness(available, percent);
+        }
+    }
+
+    pub fn set_media(&mut self, snap: MediaSnapshot) {
+        if let Ok(mut b) = self.inner.try_borrow_mut() {
+            b.set_media(snap);
+        }
+    }
+
+    pub fn set_show_perf_monitor(&mut self, show: bool) {
+        if let Ok(mut b) = self.inner.try_borrow_mut() {
+            b.set_show_perf_monitor(show);
+        }
+    }
+
+    pub fn set_perf(&mut self, snap: PerfSnapshot) {
+        if let Ok(mut b) = self.inner.try_borrow_mut() {
+            b.set_perf(snap);
+        }
+    }
+
+    pub fn is_hidden_for_game(&self) -> bool {
+        self.inner.try_borrow().map(|b| b.is_hidden_for_game()).unwrap_or(false)
+    }
+
+    pub fn mon_rect(&self) -> RECT {
+        self.inner.try_borrow().map(|b| b.mon_rect()).unwrap_or_default()
+    }
+
+    pub fn dpi(&self) -> f32 {
+        self.inner.try_borrow().map(|b| b.dpi()).unwrap_or(96.0)
+    }
+
+    pub fn take_actions(&self) -> Vec<TopBarAction> {
+        self.inner.try_borrow().map(|b| b.take_actions()).unwrap_or_default()
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) {
+        if let Ok(mut b) = self.inner.try_borrow_mut() {
+            b.set_enabled(enabled);
+        }
+    }
+
+    pub fn set_auto_hide_in_fullscreen(&mut self, auto_hide: bool) {
+        if let Ok(mut b) = self.inner.try_borrow_mut() {
+            b.set_auto_hide_in_fullscreen(auto_hide);
+        }
+    }
+
+    pub fn on_explorer_restarted(&mut self) {
+        if let Ok(mut b) = self.inner.try_borrow_mut() {
+            b.on_explorer_restarted();
+        }
+    }
+
+    pub fn update_monitor(&mut self, mon_rect: RECT, dpi: f32) {
+        if let Ok(mut b) = self.inner.try_borrow_mut() {
+            b.update_monitor(mon_rect, dpi);
+        }
+    }
+
+    pub fn set_status(&mut self, status: SystemStatus) {
+        if let Ok(mut b) = self.inner.try_borrow_mut() {
+            b.set_status(status);
+        }
+    }
+
+    pub fn set_connectivity(&mut self, conn: ConnectivitySummary) {
+        if let Ok(mut b) = self.inner.try_borrow_mut() {
+            b.set_connectivity(conn);
+        }
+    }
+
+    pub fn set_active_app(&mut self, label: String, exe_lower: Option<String>) {
+        if let Ok(mut b) = self.inner.try_borrow_mut() {
+            b.set_active_app(label, exe_lower);
+        }
+    }
+
+    pub fn set_tray_state(&mut self, total_count: usize, pinned: Vec<TrayIconItem>) {
+        if let Ok(mut b) = self.inner.try_borrow_mut() {
+            b.set_tray_state(total_count, pinned);
+        }
+    }
+
+    pub fn set_tray_alert(&mut self, has_hidden_alert: bool, alerted_tray_keys: HashSet<String>) {
+        if let Ok(mut b) = self.inner.try_borrow_mut() {
+            b.set_tray_alert(has_hidden_alert, alerted_tray_keys);
+        }
+    }
+
+    pub fn set_fullscreen_state(
+        &mut self,
+        is_game_fullscreen: bool,
+        is_non_game_fullscreen: bool,
+        keep_open_for_ui: bool,
+    ) {
+        if let Ok(mut b) = self.inner.try_borrow_mut() {
+            b.set_fullscreen_state(is_game_fullscreen, is_non_game_fullscreen, keep_open_for_ui);
+        }
+    }
+
+    pub fn set_launchpad_open(&mut self, open: bool) {
+        if let Ok(mut b) = self.inner.try_borrow_mut() {
+            b.set_launchpad_open(open);
+        }
+    }
+
+    pub fn restore_on_exit(&mut self) {
+        if let Ok(mut b) = self.inner.try_borrow_mut() {
+            b.restore_on_exit();
+        }
+    }
+
+    pub fn set_control_states(&mut self, keep_awake: bool, do_not_disturb: bool) {
+        if let Ok(mut b) = self.inner.try_borrow_mut() {
+            b.set_control_states(keep_awake, do_not_disturb);
+        }
+    }
+}
+
+impl Drop for TopMenuBar {
+    fn drop(&mut self) {
+        // CRITICAL: Unbind GWLP_USERDATA FIRST before restore_on_exit/ShowWindow/DestroyWindow!
+        unsafe {
+            crate::win32_util::unbind_wnd_rc::<TopMenuBarInner>(self.hwnd);
+        }
+        if let Ok(mut b) = self.inner.try_borrow_mut() {
+            b.restore_on_exit();
+        }
+        unsafe {
+            if !self.hwnd.is_invalid() {
+                let _ = DestroyWindow(self.hwnd);
+                self.hwnd = HWND::default();
+            }
+        }
+    }
+}
+
+impl TopMenuBarInner {
+    fn bar_bottom_screen_y(&self) -> i32 {
         self.mon_rect.top + self.bar_height_px
     }
 
@@ -517,6 +701,31 @@ impl TopMenuBar {
         if !self.visible {
             return;
         }
+        let t = self.slide.pos.clamp(0.0, 1.0);
+        let offset = ((1.0 - t) * self.bar_height_px as f32).round() as i32;
+        if self.has_upper_monitor {
+            // Vertically stacked multi-monitor: keep HWND anchored at `mon_rect.top` and retract via
+            // DComp slide + GDI clip region so TopMenuBar NEVER bleeds into the display above!
+            let visible_h = (self.bar_height_px - offset).max(1);
+            let bar_w = (self.mon_rect.right - self.mon_rect.left).max(320);
+            let offset_dip = -(offset as f32) * 96.0 / self.dpi.max(96.0);
+            self.renderer.set_visual_slide(offset_dip, 1.0);
+            unsafe {
+                if offset == 0 {
+                    let _ = windows::Win32::Graphics::Gdi::SetWindowRgn(self.hwnd, None, true);
+                } else {
+                    let rgn = windows::Win32::Graphics::Gdi::CreateRectRgn(0, 0, bar_w, visible_h);
+                    if !rgn.is_invalid() {
+                        // On success, the OS takes ownership of `rgn`; delete only if SetWindowRgn fails.
+                        if windows::Win32::Graphics::Gdi::SetWindowRgn(self.hwnd, rgn, true) == 0 {
+                            let _ = windows::Win32::Graphics::Gdi::DeleteObject(rgn);
+                        }
+                    }
+                }
+            }
+            self.last_window_y = self.mon_rect.top;
+            return;
+        }
         let y_px = self.current_slide_y_px();
         if y_px == self.last_window_y {
             return;
@@ -584,24 +793,40 @@ impl TopMenuBar {
     pub fn update_monitor(&mut self, mon_rect: RECT, dpi: f32) {
         self.mon_rect = mon_rect;
         self.dpi = dpi;
+        self.has_upper_monitor = monitor_has_display_above(mon_rect);
         let scale = dpi / 96.0;
         let w_px = (mon_rect.right - mon_rect.left).max(320);
         let h_px = (TOP_BAR_HEIGHT_DIP * scale).round().max(24.0) as i32;
         self.bar_height_px = h_px;
         let _ = self.renderer.resize(w_px as u32, h_px as u32, dpi);
+        let y_px = if self.has_upper_monitor {
+            mon_rect.top
+        } else {
+            self.current_slide_y_px()
+        };
         if self.appbar_registered {
             self.set_appbar_pos();
+            self.last_window_y = mon_rect.top;
         } else {
+            self.last_window_y = y_px;
             unsafe {
                 let _ = SetWindowPos(
                     self.hwnd,
                     HWND_TOPMOST,
                     mon_rect.left,
-                    mon_rect.top,
+                    y_px,
                     w_px,
                     h_px,
                     SWP_NOACTIVATE,
                 );
+            }
+        }
+        if self.has_upper_monitor {
+            self.apply_slide_window_pos();
+        } else {
+            self.renderer.set_visual_slide(0.0, 1.0);
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::SetWindowRgn(self.hwnd, None, true);
             }
         }
         apply_dwm_topbar_glass(self.hwnd, self.light_theme);
@@ -681,11 +906,19 @@ impl TopMenuBar {
         }
     }
 
-    /// Lights up a subtle macOS red dot on the collapsed tray chevron (`v`) ONLY when an app
-    /// hidden inside the tray (not already pinned on the TopBar) has an unread alert.
-    pub fn set_tray_alert(&mut self, has_hidden_alert: bool) {
-        if self.tray_has_hidden_alert != has_hidden_alert {
+    /// Lights up a subtle macOS red dot on the collapsed tray chevron (`v`) when a hidden tray app
+    /// alerts, AND marks individual pinned TopBar tray icons (`alerted_tray_keys`) with a corner
+    /// unread dot + live blink pulse!
+    pub fn set_tray_alert(
+        &mut self,
+        has_hidden_alert: bool,
+        alerted_tray_keys: HashSet<String>,
+    ) {
+        if self.tray_has_hidden_alert != has_hidden_alert
+            || self.alerted_tray_keys != alerted_tray_keys
+        {
             self.tray_has_hidden_alert = has_hidden_alert;
+            self.alerted_tray_keys = alerted_tray_keys;
             if self.visible {
                 if self.suppressed_for_launchpad {
                     self.dirty_while_suppressed = true;
@@ -1391,6 +1624,10 @@ impl TopMenuBar {
     }
 
     pub fn render_frame(&mut self) {
+        self.render_frame_inner(true);
+    }
+
+    fn render_frame_inner(&mut self, allow_recover_retry: bool) {
         if !self.visible {
             return;
         }
@@ -1530,7 +1767,7 @@ impl TopMenuBar {
         // 3. Right: Tray expand chevron (`v`) — shows subtle red dot ONLY when a hidden tray app alerts!
         self.draw_tray_chevron(layout.tray_btn, self.hover == Some(TopHit::TrayToggle));
 
-        // 4. Right: Pinned live tray icons
+        // 4. Right: Pinned live tray icons (with real-time blank/null-HICON blink pulse + unread dot!)
         for (item, &btn_r) in self
             .pinned_tray_icons
             .iter()
@@ -1538,9 +1775,18 @@ impl TopMenuBar {
         {
             let cx = (btn_r.left + btn_r.right) * 0.5;
             let cy = (btn_r.top + btn_r.bottom) * 0.5;
+            let icon_alpha = if item.blink_dimmed { 0.16 } else { 0.98 };
             if let Some(bmp) = self.renderer.get_icon(&item.bitmap_key()) {
                 self.renderer
-                    .draw_bitmap(bmp, rect(cx - 8.0, cy - 8.0, cx + 8.0, cy + 8.0), 0.98);
+                    .draw_bitmap(bmp, rect(cx - 8.0, cy - 8.0, cx + 8.0, cy + 8.0), icon_alpha);
+            }
+            if self.alerted_tray_keys.contains(&item.pin_key) {
+                let dx = cx + 7.2;
+                let dy = cy - 6.0;
+                self.renderer
+                    .fill_circle(dx, dy, 3.6, rgba(1.0, 0.30, 0.28, 0.30));
+                self.renderer
+                    .fill_circle(dx, dy, 2.2, rgba(1.0, 0.26, 0.24, 0.98));
             }
         }
 
@@ -1575,7 +1821,7 @@ impl TopMenuBar {
         // 10. Far right: Show Desktop icon
         self.draw_show_desktop_btn(layout.desktop_btn, self.hover == Some(TopHit::ShowDesktop));
 
-        // GPU device-lost auto-recovery
+        // Bounded GPU device-lost auto-recovery (at most 1 retry — never unbounded recursion!)
         if self.renderer.end_frame() {
             for it in &self.pinned_tray_icons {
                 if let Some(ref px) = it.pixels {
@@ -1583,7 +1829,9 @@ impl TopMenuBar {
                 }
             }
             apply_dwm_topbar_glass(self.hwnd, self.light_theme);
-            self.render_frame();
+            if allow_recover_retry {
+                self.render_frame_inner(false);
+            }
         }
     }
 
@@ -2294,27 +2542,37 @@ impl TopMenuBar {
     }
 }
 
-impl Drop for TopMenuBar {
-    fn drop(&mut self) {
-        self.restore_on_exit();
-        unsafe {
-            if !self.hwnd.is_invalid() {
-                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
-                let _ = DestroyWindow(self.hwnd);
-            }
-        }
-    }
-}
-
 unsafe extern "system" fn top_bar_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TopMenuBar;
-    if !ptr.is_null() {
-        let bar = &mut *ptr;
+    match msg {
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_CLOSE | WM_DESTROY => return LRESULT(0),
+        WM_APPBAR_CALLBACK
+        | WM_DWMCOMPOSITIONCHANGED
+        | 0x02E0
+        | WM_VSYNC_TICK
+        | WM_TIMER
+        | WM_PAINT
+        | WM_MOUSEMOVE
+        | WM_MOUSELEAVE
+        | WM_LBUTTONDOWN
+        | WM_LBUTTONUP
+        | WM_RBUTTONDOWN
+        | WM_RBUTTONUP
+        | WM_MBUTTONUP
+        | WM_MOUSEWHEEL
+        | WM_SETCURSOR => {}
+        _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+
+    if let Some(rc) = crate::win32_util::clone_wnd_rc::<TopMenuBarInner>(hwnd) {
+        let Ok(mut bar) = rc.try_borrow_mut() else {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        };
         match msg {
             WM_APPBAR_CALLBACK => {
                 match wparam.0 as u32 {
@@ -2329,7 +2587,9 @@ unsafe extern "system" fn top_bar_wnd_proc(
                 return LRESULT(0);
             }
             WM_DWMCOMPOSITIONCHANGED => {
-                apply_dwm_topbar_glass(hwnd, bar.light_theme);
+                let light = bar.light_theme;
+                drop(bar);
+                apply_dwm_topbar_glass(hwnd, light);
                 return LRESULT(0);
             }
             0x02E0 /* WM_DPICHANGED */ => {
@@ -2337,10 +2597,14 @@ unsafe extern "system" fn top_bar_wnd_proc(
                 return LRESULT(0);
             }
             WM_VSYNC_TICK => {
-                if let Some(ref sub) = bar.vsync {
-                    sub.ack();
+                let matched = bar
+                    .vsync
+                    .as_ref()
+                    .map(|sub| sub.ack_msg(wparam))
+                    .unwrap_or(false);
+                if matched {
+                    bar.tick_animation();
                 }
-                bar.tick_animation();
                 return LRESULT(0);
             }
             WM_TIMER => {
@@ -2353,9 +2617,6 @@ unsafe extern "system" fn top_bar_wnd_proc(
                 let _ = ValidateRect(hwnd, None);
                 bar.render_frame();
                 return LRESULT(0);
-            }
-            WM_MOUSEACTIVATE => {
-                return LRESULT(MA_NOACTIVATE as isize);
             }
             WM_MOUSEMOVE => {
                 let (x, y) = bar.dip_from_lparam(lparam);
@@ -2406,9 +2667,6 @@ unsafe extern "system" fn top_bar_wnd_proc(
                     SetCursor(h);
                 }
                 return LRESULT(1);
-            }
-            WM_CLOSE | WM_DESTROY => {
-                return LRESULT(0);
             }
             _ => {}
         }
