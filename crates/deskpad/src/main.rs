@@ -343,6 +343,7 @@ mod tests {
             dock_icon_size_dip: 36.0,
             battery_saver_dock_fps: true,
             game_fullscreen_blacklist: Vec::new(),
+            show_dock_finder: true,
             show_dock_trash: true,
             show_launchpad_divider: true,
             show_trash_divider: true,

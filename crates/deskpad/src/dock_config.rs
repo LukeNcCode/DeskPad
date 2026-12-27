@@ -366,6 +366,9 @@ pub struct DockConfig {
     /// so Top Menu Bar & Dock stay 100% hidden/silent during gameplay.
     #[serde(default)]
     pub game_fullscreen_blacklist: Vec<String>,
+    /// Show built-in macOS-style Finder (文件资源管理器) fixed directly to the left of Trash on the Dock.
+    #[serde(default = "default_true")]
+    pub show_dock_finder: bool,
     /// Show macOS-style Recycle Bin on the right end of the Dock (empty/full icon, drop to delete, right-click empty).
     #[serde(default = "default_true")]
     pub show_dock_trash: bool,
@@ -465,6 +468,7 @@ impl Default for DockConfig {
             dock_icon_size_dip: 36.0,
             battery_saver_dock_fps: true,
             game_fullscreen_blacklist: Vec::new(),
+            show_dock_finder: true,
             show_dock_trash: true,
             show_launchpad_divider: true,
             show_trash_divider: true,
@@ -532,8 +536,13 @@ impl DockConfig {
         match crate::persistence::load_json_with_backup::<DockConfig>(&path) {
             crate::persistence::LoadOutcome::Loaded(mut cfg) => {
                 // Upgrade safety: migrate any legacy pins whose `launch_path` still points inside
-                // `%APPDATA%\...\User Pinned\TaskBar` into DeskPad's own isolated `DockPins\` folder.
-                if cfg.isolate_external_taskbar_pins() {
+                // `%APPDATA%\...\User Pinned\TaskBar` into DeskPad's own isolated `DockPins\` folder,
+                // and strip legacy Explorer pins when built-in Finder is fixed to the left of Trash.
+                let mut dirty = cfg.isolate_external_taskbar_pins();
+                if cfg.show_dock_finder && cfg.remove_explorer_pins() {
+                    dirty = true;
+                }
+                if dirty {
                     cfg.save();
                 }
                 return cfg;
@@ -555,8 +564,8 @@ impl DockConfig {
                 "windows_taskbar_clone",
                 &cloned,
             );
-        } else {
-            // Ensure File Explorer is handy when the native Windows taskbar has zero pinned items
+        } else if !cfg.show_dock_finder {
+            // Ensure File Explorer is handy when built-in Finder is off and native taskbar has zero pinned items
             let explorer = PathBuf::from(r"C:\Windows\explorer.exe");
             if explorer.exists() {
                 cloned.push(PinnedDockApp {
@@ -570,8 +579,20 @@ impl DockConfig {
             }
         }
         cfg.pinned = cloned;
+        if cfg.show_dock_finder {
+            let _ = cfg.remove_explorer_pins();
+        }
         cfg.save();
         cfg
+    }
+
+    /// Removes any legacy pinned File Explorer (`explorer.exe` / `Microsoft.Windows.Explorer`)
+    /// entries from `self.pinned` so the built-in Finder slot to the left of Trash never duplicates,
+    /// while strictly preserving all user-pinned folders (e.g. `Downloads`) and custom dividers.
+    pub fn remove_explorer_pins(&mut self) -> bool {
+        let before = self.pinned.len();
+        self.pinned.retain(|p| !is_explorer_pinned_item(p));
+        self.pinned.len() != before
     }
 
     /// Copies any pinned `.lnk`/`.url` still referencing Windows's `User Pinned\TaskBar` directory
@@ -631,7 +652,9 @@ impl DockConfig {
                 continue;
             }
             total_scanned += 1;
-            if self.has_equivalent_pinned_app(&item) {
+            if (self.show_dock_finder && is_explorer_pinned_item(&item))
+                || self.has_equivalent_pinned_app(&item)
+            {
                 skipped += 1;
                 continue;
             }
@@ -761,9 +784,12 @@ impl DockConfig {
         if snap.pinned.is_empty() {
             return Err("备份列表为空".to_string());
         }
-        let count = snap.pinned.len();
         self.pinned = snap.pinned;
         let _ = self.isolate_external_taskbar_pins();
+        if self.show_dock_finder {
+            let _ = self.remove_explorer_pins();
+        }
+        let count = self.pinned.len();
         self.save();
         Ok(count)
     }
@@ -900,6 +926,9 @@ impl DockConfig {
         // Support `shell:AppsFolder\<AUMID>` paths directly (for UWP / Store / MSIX apps)
         if let Some(raw_aumid) = extract_apps_folder_aumid(dropped) {
             let aumid_lower = raw_aumid.to_ascii_lowercase();
+            if self.show_dock_finder && aumid_lower == "microsoft.windows.explorer" {
+                return None;
+            }
             let match_key = if aumid_lower == "microsoft.windows.explorer" {
                 r"c:\windows\explorer.exe".to_string()
             } else {
@@ -1019,6 +1048,9 @@ impl DockConfig {
             aumid,
             is_separator: false,
         };
+        if self.show_dock_finder && is_explorer_pinned_item(&app) {
+            return None;
+        }
         self.insert_pinned_app_at(insert_idx, app);
         Some(match_key)
     }
@@ -1061,6 +1093,49 @@ impl DockConfig {
         let key = exe_name_lower.trim().to_lowercase();
         self.game_fullscreen_blacklist.iter().any(|k| k == &key)
     }
+}
+
+/// Returns `true` if a pinned Dock entry represents Windows File Explorer (`explorer.exe` /
+/// `Microsoft.Windows.Explorer`), strictly excluding custom dividers and user-pinned folders.
+pub fn is_explorer_pinned_item(p: &PinnedDockApp) -> bool {
+    if p.is_divider() || p.launch_path.is_dir() {
+        return false;
+    }
+    if normalize_aumid(p.aumid.as_deref()).as_deref() == Some("microsoft.windows.explorer") {
+        return true;
+    }
+    if let Some(raw_aumid) = extract_apps_folder_aumid(&p.launch_path) {
+        if raw_aumid.eq_ignore_ascii_case("microsoft.windows.explorer") {
+            return true;
+        }
+    }
+    let key_l = p.match_key.trim().to_ascii_lowercase();
+    if key_l == "explorer.exe"
+        || key_l.ends_with("\\explorer.exe")
+        || key_l == "aumid:microsoft.windows.explorer"
+    {
+        return true;
+    }
+    if p.launch_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.eq_ignore_ascii_case("explorer.exe"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if let Some(ref te) = p.target_exe {
+        if te
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| s.eq_ignore_ascii_case("explorer.exe"))
+            .unwrap_or(false)
+            && is_file_explorer_shortcut(&p.name, Some(&p.launch_path), p.aumid.as_deref())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Extracts a lowercase `.exe` basename (e.g. `"firefox.exe"`) for deduplicating stub/portable
@@ -2337,5 +2412,70 @@ mod tests {
         assert_eq!(stats2.added, 0);
         assert_eq!(stats2.skipped, 5);
         assert_eq!(cfg.pinned.len(), 9);
+    }
+
+    #[test]
+    fn builtin_finder_deduplicates_explorer_pins_without_touching_pinned_folders() {
+        let mk = |key: &str, name: &str, path: &str, exe: Option<&str>, aumid: Option<&str>| {
+            PinnedDockApp {
+                match_key: key.to_string(),
+                name: name.to_string(),
+                launch_path: PathBuf::from(path),
+                target_exe: exe.map(PathBuf::from),
+                aumid: aumid.map(String::from),
+                is_separator: false,
+            }
+        };
+
+        let explorer_exe = mk(
+            r"c:\windows\explorer.exe",
+            "文件资源管理器",
+            r"C:\Windows\explorer.exe",
+            Some(r"C:\Windows\explorer.exe"),
+            Some("microsoft.windows.explorer"),
+        );
+        let explorer_uwp = mk(
+            "aumid:microsoft.windows.explorer",
+            "File Explorer",
+            r"shell:AppsFolder\Microsoft.Windows.Explorer",
+            None,
+            Some("microsoft.windows.explorer"),
+        );
+        // Real existing directory (e.g. C:\Windows) MUST NEVER be treated as File Explorer pin
+        let pinned_dir = mk(
+            r"c:\windows",
+            "Windows",
+            r"C:\Windows",
+            None,
+            None,
+        );
+        let sep = PinnedDockApp::new_divider();
+
+        assert!(is_explorer_pinned_item(&explorer_exe));
+        assert!(is_explorer_pinned_item(&explorer_uwp));
+        assert!(!is_explorer_pinned_item(&pinned_dir));
+        assert!(!is_explorer_pinned_item(&sep));
+
+        // When built-in Finder is enabled (default), taskbar merge skips Explorer while keeping other apps
+        let mut cfg = DockConfig::default();
+        assert!(cfg.show_dock_finder);
+        cfg.pinned = vec![pinned_dir.clone(), sep.clone()];
+        let stats = cfg.merge_pinned_apps_in_memory(vec![explorer_exe.clone(), explorer_uwp.clone()]);
+        assert_eq!(stats.added, 0);
+        assert_eq!(stats.skipped, 2);
+        assert_eq!(cfg.pinned.len(), 2);
+
+        // Removing legacy Explorer pins preserves folders & dividers
+        cfg.pinned.push(explorer_exe.clone());
+        assert!(cfg.remove_explorer_pins());
+        assert_eq!(cfg.pinned.len(), 2);
+        assert!(!cfg.remove_explorer_pins());
+
+        // When built-in Finder is disabled, taskbar merge allows pinning Explorer again
+        cfg.show_dock_finder = false;
+        let stats_off = cfg.merge_pinned_apps_in_memory(vec![explorer_exe]);
+        assert_eq!(stats_off.added, 1);
+        assert_eq!(stats_off.skipped, 0);
+        assert_eq!(cfg.pinned.len(), 3);
     }
 }

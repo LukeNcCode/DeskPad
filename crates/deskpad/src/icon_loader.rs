@@ -218,6 +218,22 @@ pub fn pixels_from_hicon(hicon: HICON) -> Option<IconPixels> {
     hicon_to_pixels(hicon)
 }
 
+/// Loads the authentic high-DPI Windows 11 File Explorer (访达) icon (128×128).
+pub fn load_finder_icon() -> IconPixels {
+    let explorer = std::env::var_os("SystemRoot")
+        .map(|s| std::path::PathBuf::from(s).join("explorer.exe"))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows\explorer.exe"));
+    if let Some(px) = extract_via_shell_factory_path(&explorer, TARGET_ICON_SIZE) {
+        return px;
+    }
+    if let Some(px) = extract_from_file_index(&explorer, 0, TARGET_ICON_SIZE) {
+        return px;
+    }
+    extract_via_apps_folder("Microsoft.Windows.Explorer", TARGET_ICON_SIZE)
+        .unwrap_or_else(|| make_fallback_icon(64))
+}
+
 /// Loads the authentic high-DPI Windows 11 Recycle Bin icon (`empty` or `full`, 128×128).
 pub fn load_recycle_bin_icon(full: bool) -> IconPixels {
     let siid = if full {

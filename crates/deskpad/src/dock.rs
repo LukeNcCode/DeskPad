@@ -174,6 +174,7 @@ enum HitZone {
     App(usize),
     RunningDivider,
     TrashDivider,
+    Finder,
     Trash,
     TrayPeek,
     PinnedTray(usize),
@@ -191,6 +192,7 @@ struct DockLayoutRects {
     apps: Vec<D2D_RECT_F>,
     running_divider: Option<D2D_RECT_F>,
     trash_divider: Option<D2D_RECT_F>,
+    finder: Option<D2D_RECT_F>,
     trash: Option<D2D_RECT_F>,
     divider2_x: f32,
     tray_btn: D2D_RECT_F,
@@ -279,6 +281,7 @@ enum PendingContextMenu {
     BuiltinDivider {
         is_launchpad: bool,
     },
+    Finder,
     Trash,
     Global {
         from_top_bar: bool,
@@ -368,6 +371,12 @@ struct LiquidGlassDockInner {
     launchpad_div_hover: Spring1D,
     running_div_hover: Spring1D,
     trash_div_hover: Spring1D,
+    finder_hover: Spring1D,
+    finder_bounce_t: f32,
+    finder_bounce_launch: bool,
+    finder_icon_loaded: bool,
+    finder_windows: Vec<TrackedWindow>,
+    finder_is_foreground: bool,
     trash_hover: Spring1D,
     trash_bounce_t: f32,
     trash_status: system_status::RecycleBinStatus,
@@ -691,6 +700,12 @@ impl LiquidGlassDock {
                     launchpad_div_hover: Spring1D::new(0.0),
                     running_div_hover: Spring1D::new(0.0),
                     trash_div_hover: Spring1D::new(0.0),
+                    finder_hover: Spring1D::new(0.0),
+                    finder_bounce_t: 0.0,
+                    finder_bounce_launch: false,
+                    finder_icon_loaded: false,
+                    finder_windows: Vec::new(),
+                    finder_is_foreground: false,
                     trash_hover: Spring1D::new(0.0),
                     trash_bounce_t: 0.0,
                     trash_status: system_status::RecycleBinStatus::default(),
@@ -1359,6 +1374,9 @@ impl LiquidGlassDockInner {
         title_hint: Option<&str>,
     ) {
         let mut baseline = HashMap::new();
+        for w in &self.finder_windows {
+            baseline.insert(w.hwnd.0 as isize, w.title.clone());
+        }
         for app in &self.apps {
             for w in &app.windows {
                 baseline.insert(w.hwnd.0 as isize, w.title.clone());
@@ -1397,19 +1415,27 @@ impl LiquidGlassDockInner {
         let mut target_hwnd: Option<HWND> = None;
 
         // Pass A: Any brand-new visible top-level window not present before the Dock click
-        // (prefers explorer.exe when launching a folder/Recycle Bin, otherwise any new app window).
+        // (prefers explorer.exe when launching Finder/a folder/Recycle Bin, otherwise any new app window).
         if pending.expect_explorer {
-            for app in &self.apps {
-                if app.key.ends_with("\\explorer.exe") || app.key == "explorer.exe" {
-                    for w in &app.windows {
-                        if !pending.baseline_windows.contains_key(&(w.hwnd.0 as isize)) {
-                            target_hwnd = Some(w.hwnd);
-                            break;
+            for w in &self.finder_windows {
+                if !pending.baseline_windows.contains_key(&(w.hwnd.0 as isize)) {
+                    target_hwnd = Some(w.hwnd);
+                    break;
+                }
+            }
+            if target_hwnd.is_none() {
+                for app in &self.apps {
+                    if app.key.ends_with("\\explorer.exe") || app.key == "explorer.exe" {
+                        for w in &app.windows {
+                            if !pending.baseline_windows.contains_key(&(w.hwnd.0 as isize)) {
+                                target_hwnd = Some(w.hwnd);
+                                break;
+                            }
                         }
                     }
-                }
-                if target_hwnd.is_some() {
-                    break;
+                    if target_hwnd.is_some() {
+                        break;
+                    }
                 }
             }
         } else {
@@ -1424,34 +1450,62 @@ impl LiquidGlassDockInner {
                     break;
                 }
             }
+            if target_hwnd.is_none() {
+                for w in &self.finder_windows {
+                    if !pending.baseline_windows.contains_key(&(w.hwnd.0 as isize)) {
+                        target_hwnd = Some(w.hwnd);
+                        break;
+                    }
+                }
+            }
         }
 
         // Pass B: Windows 11 tabbed Explorer reused an existing window (title changed to opened folder/Recycle Bin,
         // or the requested folder/Recycle Bin was already open in a background Explorer window).
         if target_hwnd.is_none() && pending.expect_explorer {
-            for app in &self.apps {
-                if app.key.ends_with("\\explorer.exe") || app.key == "explorer.exe" {
-                    for w in &app.windows {
-                        if let Some(prev_title) = pending.baseline_windows.get(&(w.hwnd.0 as isize)) {
-                            if prev_title != &w.title {
-                                target_hwnd = Some(w.hwnd);
-                                break;
-                            }
+            for w in &self.finder_windows {
+                if let Some(prev_title) = pending.baseline_windows.get(&(w.hwnd.0 as isize)) {
+                    if prev_title != &w.title {
+                        target_hwnd = Some(w.hwnd);
+                        break;
+                    }
+                }
+            }
+            if target_hwnd.is_none() && elapsed >= Duration::from_millis(280) {
+                if let Some(ref hint) = pending.title_hint_lower {
+                    for w in &self.finder_windows {
+                        if w.title.to_lowercase().contains(hint.as_str()) {
+                            target_hwnd = Some(w.hwnd);
+                            break;
                         }
                     }
-                    if target_hwnd.is_none() && elapsed >= Duration::from_millis(280) {
-                        if let Some(ref hint) = pending.title_hint_lower {
-                            for w in &app.windows {
-                                if w.title.to_lowercase().contains(hint.as_str()) {
+                }
+            }
+            if target_hwnd.is_none() {
+                for app in &self.apps {
+                    if app.key.ends_with("\\explorer.exe") || app.key == "explorer.exe" {
+                        for w in &app.windows {
+                            if let Some(prev_title) = pending.baseline_windows.get(&(w.hwnd.0 as isize)) {
+                                if prev_title != &w.title {
                                     target_hwnd = Some(w.hwnd);
                                     break;
                                 }
                             }
                         }
+                        if target_hwnd.is_none() && elapsed >= Duration::from_millis(280) {
+                            if let Some(ref hint) = pending.title_hint_lower {
+                                for w in &app.windows {
+                                    if w.title.to_lowercase().contains(hint.as_str()) {
+                                        target_hwnd = Some(w.hwnd);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                     }
-                }
-                if target_hwnd.is_some() {
-                    break;
+                    if target_hwnd.is_some() {
+                        break;
+                    }
                 }
             }
         }
@@ -2076,6 +2130,30 @@ impl LiquidGlassDockInner {
             .map(|g| (g.match_key.clone(), g))
             .collect();
 
+        // 0. Built-in Finder (访达 / 文件资源管理器) fixed directly to the left of Trash:
+        //    claim all live Explorer windows here so Explorer NEVER duplicates into the temp zone.
+        if self.config.show_dock_finder {
+            self.ensure_finder_icon_loaded();
+            let explorer_keys: Vec<String> = running_map
+                .iter()
+                .filter(|(_, g)| is_explorer_running_group(g))
+                .map(|(k, _)| k.clone())
+                .collect();
+            let mut finder_wins = Vec::new();
+            let mut finder_fg = false;
+            for k in explorer_keys {
+                if let Some(g) = running_map.remove(&k) {
+                    finder_fg |= g.is_foreground;
+                    finder_wins.extend(g.windows);
+                }
+            }
+            self.finder_windows = finder_wins;
+            self.finder_is_foreground = finder_fg;
+        } else {
+            self.finder_windows.clear();
+            self.finder_is_foreground = false;
+        }
+
         let prev_hover: HashMap<String, (Spring1D, f32, bool)> = self
             .apps
             .iter()
@@ -2461,6 +2539,7 @@ impl LiquidGlassDockInner {
                 .map(|a| a.key.clone())
                 .chain([
                     "sys:launchpad".to_string(),
+                    "sys:finder".to_string(),
                     "sys:trash_empty".to_string(),
                     "sys:trash_full".to_string(),
                 ])
@@ -2634,6 +2713,30 @@ impl LiquidGlassDockInner {
 
     fn pill_radius_dip(&self) -> f32 {
         (self.pill_height_dip() * 0.35).clamp(18.0, 24.0)
+    }
+
+    fn ensure_finder_icon_loaded(&mut self) {
+        if self.finder_icon_loaded || !self.config.show_dock_finder {
+            return;
+        }
+        self.finder_icon_loaded = true;
+        let px = icon_loader::load_finder_icon();
+        self.renderer.ensure_icon("sys:finder", &px);
+        self.icon_cache.insert("sys:finder".to_string(), px);
+    }
+
+    pub fn set_show_dock_finder(&mut self, show: bool) {
+        self.config.show_dock_finder = show;
+        if show {
+            let _ = self.config.remove_explorer_pins();
+            self.ensure_finder_icon_loaded();
+        }
+        self.config.save();
+        self.refresh_running_apps();
+        self.update_dock_window_geometry();
+        if self.vis == DockVisibility::Shown {
+            self.request_render();
+        }
     }
 
     fn ensure_trash_icons_loaded(&mut self) {
@@ -2874,11 +2977,20 @@ impl LiquidGlassDockInner {
         )
         .is_some();
         let run_div_w = if base_has_run_div { div_w } else { 0.0 };
-        let trash_w = if self.config.show_dock_trash {
-            (if self.config.show_trash_divider { div_w } else { 0.0 }) + slot_w
+        let has_right_util = self.config.show_dock_finder || self.config.show_dock_trash;
+        let right_util_w = (if has_right_util && self.config.show_trash_divider {
+            div_w
         } else {
             0.0
-        };
+        }) + (if self.config.show_dock_finder {
+            slot_w
+        } else {
+            0.0
+        }) + (if self.config.show_dock_trash {
+            slot_w
+        } else {
+            0.0
+        });
         let status_w = if self.shows_inline_status() {
             let tray_w = 26.0;
             let pinned_tray_w = self.pinned_tray_icons.len() as f32 * 28.0;
@@ -2890,7 +3002,8 @@ impl LiquidGlassDockInner {
         } else {
             0.0
         };
-        let total = pad_x * 2.0 + launchpad_w + lp_div_w + apps_w + run_div_w + trash_w + status_w;
+        let total =
+            pad_x * 2.0 + launchpad_w + lp_div_w + apps_w + run_div_w + right_util_w + status_w;
         let mon_w_dip = (self.mon_rect.right - self.mon_rect.left) as f32 * 96.0 / self.dpi;
         let min_w = if self.shows_inline_status() { 240.0 } else { 88.0 };
         total.clamp(min_w, (mon_w_dip - 48.0).max(min_w))
@@ -2960,17 +3073,24 @@ impl LiquidGlassDockInner {
         };
 
         let mut apps = Vec::with_capacity(self.apps.len());
-        let trash_div_w = if self.config.show_dock_trash && self.config.show_trash_divider {
+        let has_right_util = self.config.show_dock_finder || self.config.show_dock_trash;
+        let trash_div_w = if has_right_util && self.config.show_trash_divider {
             CUSTOM_SEP_SLOT_W_DIP
         } else {
             0.0
         };
-        let trash_zone_w = if self.config.show_dock_trash {
-            trash_div_w + base_slot_w
-        } else {
-            0.0
-        };
-        let right_zone_w = trash_zone_w
+        let right_util_zone_w = trash_div_w
+            + (if self.config.show_dock_finder {
+                base_slot_w
+            } else {
+                0.0
+            })
+            + (if self.config.show_dock_trash {
+                base_slot_w
+            } else {
+                0.0
+            });
+        let right_zone_w = right_util_zone_w
             + if self.shows_inline_status() {
                 let pinned_tray_w = self.pinned_tray_icons.len() as f32 * 28.0;
                 26.0
@@ -3034,19 +3154,26 @@ impl LiquidGlassDockInner {
             x += w;
         }
 
-        let (trash_divider, trash) = if self.config.show_dock_trash {
-            let td = if self.config.show_trash_divider {
-                let r = rect(x, pill_top + 4.0, x + CUSTOM_SEP_SLOT_W_DIP, pill_bottom - 4.0);
-                x += CUSTOM_SEP_SLOT_W_DIP;
-                Some(r)
-            } else {
-                None
-            };
-            let tr = rect(x, pill_top + 4.0, x + base_slot_w, pill_bottom - 4.0);
-            x += base_slot_w;
-            (td, Some(tr))
+        let trash_divider = if has_right_util && self.config.show_trash_divider {
+            let r = rect(x, pill_top + 4.0, x + CUSTOM_SEP_SLOT_W_DIP, pill_bottom - 4.0);
+            x += CUSTOM_SEP_SLOT_W_DIP;
+            Some(r)
         } else {
-            (None, None)
+            None
+        };
+        let finder = if self.config.show_dock_finder {
+            let r = rect(x, pill_top + 4.0, x + base_slot_w, pill_bottom - 4.0);
+            x += base_slot_w;
+            Some(r)
+        } else {
+            None
+        };
+        let trash = if self.config.show_dock_trash {
+            let r = rect(x, pill_top + 4.0, x + base_slot_w, pill_bottom - 4.0);
+            x += base_slot_w;
+            Some(r)
+        } else {
+            None
         };
 
         let divider2_x = x + 6.5;
@@ -3080,6 +3207,7 @@ impl LiquidGlassDockInner {
             apps,
             running_divider,
             trash_divider,
+            finder,
             trash,
             divider2_x,
             tray_btn,
@@ -3706,27 +3834,66 @@ impl LiquidGlassDockInner {
             && self.drag.is_none()
             && !preview_suppressed
         {
-            if let (Some(HitZone::App(idx)), Some(since)) = (self.hover, self.hover_since) {
-                let threshold = if self.preview.visible {
-                    Duration::from_millis(0)
-                } else {
-                    Duration::from_millis(260)
-                };
-                if since.elapsed() >= threshold {
-                    if let Some(app) = self.apps.get(idx) {
-                        if !app.windows.is_empty() && (!self.preview.visible || self.preview.app_key != app.key) {
-                            let layout = self.compute_layout(0.0);
-                            if let Some(&slot_r) = layout.apps.get(idx) {
-                                let anchor_cx = (slot_r.left + slot_r.right) * 0.5;
-                                self.show_preview_for_app(idx, anchor_cx);
+            match (self.hover, self.hover_since) {
+                (Some(HitZone::App(idx)), Some(since)) => {
+                    let threshold = if self.preview.visible {
+                        Duration::from_millis(0)
+                    } else {
+                        Duration::from_millis(260)
+                    };
+                    if since.elapsed() >= threshold {
+                        if let Some(app) = self.apps.get(idx) {
+                            if !app.windows.is_empty()
+                                && (!self.preview.visible || self.preview.app_key != app.key)
+                            {
+                                let layout = self.compute_layout(0.0);
+                                if let Some(&slot_r) = layout.apps.get(idx) {
+                                    let anchor_cx = (slot_r.left + slot_r.right) * 0.5;
+                                    self.show_preview_for_app(idx, anchor_cx);
+                                }
+                            } else if app.windows.is_empty()
+                                && self.preview.visible
+                                && !self.cursor_in_preview_window()
+                            {
+                                self.hide_preview();
                             }
-                        } else if app.windows.is_empty() && self.preview.visible && !self.cursor_in_preview_window() {
+                        }
+                    }
+                }
+                (Some(HitZone::Finder), Some(since)) => {
+                    let threshold = if self.preview.visible {
+                        Duration::from_millis(0)
+                    } else {
+                        Duration::from_millis(260)
+                    };
+                    if since.elapsed() >= threshold {
+                        if !self.finder_windows.is_empty()
+                            && (!self.preview.visible || self.preview.app_key != "sys:finder")
+                        {
+                            let layout = self.compute_layout(0.0);
+                            if let Some(fr) = layout.finder {
+                                let anchor_cx = (fr.left + fr.right) * 0.5;
+                                let wins = self.finder_windows.clone();
+                                self.show_preview_for_windows(
+                                    "sys:finder".to_string(),
+                                    "访达 · 文件资源管理器",
+                                    &wins,
+                                    anchor_cx,
+                                );
+                            }
+                        } else if self.finder_windows.is_empty()
+                            && self.preview.visible
+                            && !self.cursor_in_preview_window()
+                        {
                             self.hide_preview();
                         }
                     }
                 }
-            } else if self.preview.visible && !self.cursor_in_preview_window() {
-                self.hide_preview();
+                _ => {
+                    if self.preview.visible && !self.cursor_in_preview_window() {
+                        self.hide_preview();
+                    }
+                }
             }
         }
 
@@ -3798,6 +3965,26 @@ impl LiquidGlassDockInner {
             .trash_div_hover
             .step(target_tr_div, dt, 440.0, 34.0, 0.002, 0.01)
         {
+            content_dirty = true;
+        }
+
+        let target_finder = if self.hover == Some(HitZone::Finder) {
+            1.0
+        } else {
+            0.0
+        };
+        if self
+            .finder_hover
+            .step(target_finder, dt, 440.0, 34.0, 0.002, 0.01)
+        {
+            content_dirty = true;
+        }
+        if self.finder_bounce_t > 0.0 {
+            let speed = if self.finder_bounce_launch { 1.18 } else { 2.5 };
+            self.finder_bounce_t = (self.finder_bounce_t - dt * speed).max(0.0);
+            if self.finder_bounce_t == 0.0 {
+                self.finder_bounce_launch = false;
+            }
             content_dirty = true;
         }
 
@@ -4030,6 +4217,20 @@ impl LiquidGlassDockInner {
                 div_alpha,
             );
         }
+        if let Some(fr) = layout.finder {
+            self.draw_dock_icon(
+                "sys:finder",
+                fr,
+                self.finder_hover.pos.clamp(0.0, 1.15),
+                self.finder_bounce_t,
+                self.finder_bounce_launch,
+                !self.finder_windows.is_empty(),
+                self.finder_is_foreground,
+                false,
+                alpha,
+                1.0,
+            );
+        }
         if let Some(tr) = layout.trash {
             let trash_key = if self.trash_status.is_empty() {
                 "sys:trash_empty"
@@ -4152,6 +4353,21 @@ impl LiquidGlassDockInner {
                                 app.name.clone()
                             };
                             ((r.left + r.right) * 0.5, label)
+                        } else {
+                            (0.0, String::new())
+                        }
+                    }
+                    HitZone::Finder => {
+                        if let Some(fr) = layout.finder {
+                            let label = if self.finder_windows.is_empty() {
+                                "访达 · 文件资源管理器".to_string()
+                            } else {
+                                format!(
+                                    "访达 · 文件资源管理器（{} 个窗口）",
+                                    self.finder_windows.len()
+                                )
+                            };
+                            ((fr.left + fr.right) * 0.5, label)
                         } else {
                             (0.0, String::new())
                         }
@@ -4557,6 +4773,11 @@ impl LiquidGlassDockInner {
                 return Some(HitZone::TrashDivider);
             }
         }
+        if let Some(fr) = layout.finder {
+            if point_in_rect(x, y, fr) {
+                return Some(HitZone::Finder);
+            }
+        }
         if let Some(tr) = layout.trash {
             if point_in_rect(x, y, tr) {
                 return Some(HitZone::Trash);
@@ -4957,7 +5178,9 @@ impl LiquidGlassDockInner {
             self.hover = new_hover;
             self.hover_since = new_hover.map(|_| Instant::now());
             self.preview_suppress_until = None;
-            if !matches!(new_hover, Some(HitZone::App(_))) && !self.cursor_in_preview_window() {
+            if !matches!(new_hover, Some(HitZone::App(_) | HitZone::Finder))
+                && !self.cursor_in_preview_window()
+            {
                 self.hide_preview();
             }
             self.start_anim_timer();
@@ -5281,6 +5504,22 @@ impl LiquidGlassDockInner {
                 }
             }
             HitZone::LaunchpadDivider | HitZone::RunningDivider | HitZone::TrashDivider => {}
+            HitZone::Finder => {
+                self.hide_preview();
+                let now = Instant::now();
+                self.preview_suppress_until = Some(now + Duration::from_millis(650));
+                self.hover_since = Some(now);
+                if !self.finder_windows.is_empty() {
+                    let wins = self.finder_windows.clone();
+                    window_tracker::activate_or_toggle_app_group(&wins);
+                } else {
+                    self.finder_bounce_t = 1.0;
+                    self.finder_bounce_launch = true;
+                    self.begin_pending_launch_focus(true, None);
+                    launch_finder_window(None);
+                    self.start_anim_timer();
+                }
+            }
             HitZone::Trash => {
                 self.hide_preview();
                 self.trash_bounce_t = 1.0;
@@ -5346,6 +5585,9 @@ impl LiquidGlassDockInner {
         }
 
         let mut baseline = HashMap::new();
+        for w in &self.finder_windows {
+            baseline.insert(w.hwnd.0 as isize, w.title.clone());
+        }
         for app in &self.apps {
             for w in &app.windows {
                 baseline.insert(w.hwnd.0 as isize, w.title.clone());
@@ -5579,6 +5821,29 @@ impl LiquidGlassDockInner {
                         self.dock_hwnd,
                         WM_TRASH_UPDATED,
                     );
+                    self.start_anim_timer();
+                    self.render_frame();
+                    return;
+                }
+            }
+
+            // 1.5 Dropped onto the built-in Finder (访达) -> open folders or reveal files in Explorer!
+            if let Some(fr) = layout.finder {
+                if drop_x_dip >= fr.left - 4.0
+                    && drop_x_dip <= fr.right + 4.0
+                    && drop_y_dip >= layout.pill.top - 16.0
+                    && drop_y_dip <= layout.pill.bottom + 12.0
+                {
+                    self.finder_bounce_t = 1.0;
+                    self.finder_bounce_launch = false;
+                    self.begin_pending_launch_focus(true, None);
+                    for p in dropped_paths.iter().take(4) {
+                        if p.is_dir() {
+                            launch_dock_entry_path(p);
+                        } else {
+                            system_status::reveal_in_explorer(p);
+                        }
+                    }
                     self.start_anim_timer();
                     self.render_frame();
                     return;
@@ -6173,6 +6438,13 @@ impl LiquidGlassDockInner {
                     self.start_anim_timer();
                 }
             }
+            Some(HitZone::Finder) => {
+                self.finder_bounce_t = 1.0;
+                self.finder_bounce_launch = true;
+                self.begin_pending_launch_focus(true, None);
+                launch_finder_window(None);
+                self.start_anim_timer();
+            }
             Some(HitZone::PinnedTray(idx)) => {
                 if let Some(pin_key) = self.pinned_tray_icons.get(idx).map(|it| it.pin_key.clone()) {
                     self.config.toggle_tray_pin(&pin_key);
@@ -6221,6 +6493,39 @@ impl LiquidGlassDockInner {
             let is_launchpad = zone == Some(HitZone::LaunchpadDivider);
             let items = vec![MenuItem::danger(402, "删除此竖条")];
             self.pending_menu_ctx = PendingContextMenu::BuiltinDivider { is_launchpad };
+            self.menu_open = true;
+            if let Some(ref mut cm) = self.context_menu {
+                cm.show(
+                    items,
+                    pt,
+                    self.mon_rect,
+                    self.dpi,
+                    false,
+                    self.panel_light_theme,
+                );
+            }
+            return;
+        }
+
+        if let Some(HitZone::Finder) = zone {
+            let mut items = vec![
+                MenuItem::action(311, "打开新窗口"),
+                MenuItem::action(312, "打开此电脑"),
+                MenuItem::action(313, "打开下载文件夹"),
+                MenuItem::action(314, "打开桌面文件夹"),
+            ];
+            if !self.finder_windows.is_empty() {
+                items.push(MenuItem::Separator);
+                let close_label = if self.finder_windows.len() > 1 {
+                    format!("关闭全部窗口 ({})", self.finder_windows.len())
+                } else {
+                    "关闭窗口".to_string()
+                };
+                items.push(MenuItem::danger(315, close_label));
+            }
+            items.push(MenuItem::Separator);
+            items.push(MenuItem::action(316, "从软件坞隐藏访达"));
+            self.pending_menu_ctx = PendingContextMenu::Finder;
             self.menu_open = true;
             if let Some(ref mut cm) = self.context_menu {
                 cm.show(
@@ -6534,6 +6839,46 @@ impl LiquidGlassDockInner {
                     }
                 }
             }
+            PendingContextMenu::Finder => match cmd {
+                311 => {
+                    self.finder_bounce_t = 1.0;
+                    self.finder_bounce_launch = true;
+                    self.begin_pending_launch_focus(true, None);
+                    launch_finder_window(None);
+                    self.start_anim_timer();
+                }
+                312 => {
+                    self.finder_bounce_t = 1.0;
+                    self.finder_bounce_launch = true;
+                    self.begin_pending_launch_focus(true, Some("此电脑"));
+                    launch_finder_window(Some("shell:MyComputerFolder"));
+                    self.start_anim_timer();
+                }
+                313 => {
+                    self.finder_bounce_t = 1.0;
+                    self.finder_bounce_launch = true;
+                    self.begin_pending_launch_focus(true, Some("下载"));
+                    launch_finder_window(Some("shell:Downloads"));
+                    self.start_anim_timer();
+                }
+                314 => {
+                    self.finder_bounce_t = 1.0;
+                    self.finder_bounce_launch = true;
+                    self.begin_pending_launch_focus(true, Some("桌面"));
+                    launch_finder_window(Some("shell:Desktop"));
+                    self.start_anim_timer();
+                }
+                315 => {
+                    let wins = self.finder_windows.clone();
+                    for w in wins {
+                        window_tracker::close_window(w.hwnd);
+                    }
+                }
+                316 => {
+                    self.set_show_dock_finder(false);
+                }
+                _ => {}
+            },
             PendingContextMenu::Trash => match cmd {
                 301 => {
                     self.trash_bounce_t = 1.0;
@@ -6754,6 +7099,9 @@ impl LiquidGlassDockInner {
                 SettingsAction::ToggleHideNativeTaskbar => {
                     self.set_hide_native_taskbar(!self.config.hide_native_taskbar);
                 }
+                SettingsAction::ToggleShowDockFinder => {
+                    self.set_show_dock_finder(!self.config.show_dock_finder);
+                }
                 SettingsAction::ToggleShowDockTrash => {
                     self.set_show_dock_trash(!self.config.show_dock_trash);
                 }
@@ -6925,15 +7273,26 @@ impl LiquidGlassDockInner {
     /// Opens real-time GPU DWM Thumbnail preview popup (`DwmRegisterThumbnail`) above a running Dock app!
     /// Uses native Windows 11 Acrylic + Direct2D/DirectWrite card chrome and supports up to 6 live windows.
     fn show_preview_for_app(&mut self, app_idx: usize, anchor_cx_dip: f32) {
-        self.hide_preview();
         let Some(app) = self.apps.get(app_idx).cloned() else {
+            self.hide_preview();
             return;
         };
-        if app.windows.is_empty() {
+        self.show_preview_for_windows(app.key, &app.name, &app.windows, anchor_cx_dip);
+    }
+
+    fn show_preview_for_windows(
+        &mut self,
+        app_key: String,
+        app_name: &str,
+        windows: &[TrackedWindow],
+        anchor_cx_dip: f32,
+    ) {
+        self.hide_preview();
+        if windows.is_empty() {
             return;
         }
         let scale = self.dpi / 96.0;
-        let count = app.windows.len().min(6);
+        let count = windows.len().min(6);
         let mon_w = (self.mon_rect.right - self.mon_rect.left - 32).max(240);
         let pad = (10.0 * scale).round() as i32;
         let max_card_w = ((mon_w - pad * (count as i32 + 1)) / count as i32).max((140.0 * scale) as i32);
@@ -6966,7 +7325,7 @@ impl LiquidGlassDockInner {
             let _ = ShowWindow(self.preview.hwnd, SW_SHOWNOACTIVATE);
 
             let mut cards = Vec::new();
-            for (i, w) in app.windows.iter().take(count).enumerate() {
+            for (i, w) in windows.iter().take(count).enumerate() {
                 let cx = pad + i as i32 * (card_w + pad);
                 let cy = pad;
                 let card_rect = RECT {
@@ -7020,7 +7379,7 @@ impl LiquidGlassDockInner {
                 cards.push(PreviewCard {
                     hwnd: w.hwnd,
                     title: if w.title.trim().is_empty() {
-                        app.name.clone()
+                        app_name.to_string()
                     } else {
                         w.title.clone()
                     },
@@ -7032,7 +7391,7 @@ impl LiquidGlassDockInner {
                 });
             }
 
-            self.preview.app_key = app.key;
+            self.preview.app_key = app_key;
             self.preview.cards = cards;
             self.preview.hovered_card = None;
             self.preview.hovered_close = None;
@@ -8109,6 +8468,41 @@ fn reconcile_do_not_disturb_state(
         (true, next_streak)
     } else {
         (false, next_streak)
+    }
+}
+
+fn is_explorer_running_group(g: &RunningAppGroup) -> bool {
+    if g.aumid
+        .as_deref()
+        .map(|a| a.eq_ignore_ascii_case("microsoft.windows.explorer"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    let key_l = g.match_key.trim().to_ascii_lowercase();
+    if key_l == "explorer.exe"
+        || key_l.ends_with("\\explorer.exe")
+        || key_l == "aumid:microsoft.windows.explorer"
+    {
+        return true;
+    }
+    g.exe_path
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .map(|s| s.eq_ignore_ascii_case("explorer.exe"))
+        .unwrap_or(false)
+}
+
+fn launch_finder_window(target: Option<&str>) {
+    if let Some(uri) = target {
+        shortcuts::launch_shortcut(Path::new(uri), false);
+    } else {
+        let explorer = std::env::var_os("SystemRoot")
+            .map(|s| PathBuf::from(s).join("explorer.exe"))
+            .filter(|p| p.exists())
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\explorer.exe"));
+        shortcuts::launch_shortcut(&explorer, false);
     }
 }
 
@@ -9346,5 +9740,37 @@ mod tests {
             Some("tencentwechatlimited.forwindows10_sdtnhv12ztn7p!wechat"),
         );
         assert!(tray_item_matches_dock_entry(&store_tray, &store_dock));
+    }
+
+    #[test]
+    fn builtin_finder_claims_explorer_running_groups_only() {
+        let mk_group = |key: &str, exe: Option<&str>, aumid: Option<&str>| RunningAppGroup {
+            match_key: key.to_string(),
+            name: "app".to_string(),
+            exe_path: exe.map(PathBuf::from),
+            aumid: aumid.map(String::from),
+            windows: Vec::new(),
+            is_foreground: false,
+        };
+        assert!(is_explorer_running_group(&mk_group(
+            r"c:\windows\explorer.exe",
+            Some(r"C:\Windows\explorer.exe"),
+            Some("microsoft.windows.explorer"),
+        )));
+        assert!(is_explorer_running_group(&mk_group(
+            "aumid:microsoft.windows.explorer",
+            None,
+            Some("microsoft.windows.explorer"),
+        )));
+        assert!(is_explorer_running_group(&mk_group(
+            r"d:\windows\explorer.exe",
+            Some(r"D:\Windows\explorer.exe"),
+            None,
+        )));
+        assert!(!is_explorer_running_group(&mk_group(
+            r"c:\program files\google\chrome\application\chrome.exe",
+            Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            None,
+        )));
     }
 }

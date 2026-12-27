@@ -84,6 +84,55 @@ pub enum HotkeyTarget {
     Clipboard,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    AppearanceDock,
+    TopBarScreen,
+    Shortcuts,
+    System,
+}
+
+impl SettingsTab {
+    const ALL: [SettingsTab; 4] = [
+        SettingsTab::AppearanceDock,
+        SettingsTab::TopBarScreen,
+        SettingsTab::Shortcuts,
+        SettingsTab::System,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            SettingsTab::AppearanceDock => "外观与坞",
+            SettingsTab::TopBarScreen => "顶栏屏幕",
+            SettingsTab::Shortcuts => "快捷效率",
+            SettingsTab::System => "系统更新",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsToggleId {
+    TopBarEnabled,
+    MultiMonitorTopBar,
+    TopBarAutoHideFullscreen,
+    TopBarPerfMonitor,
+    DockAutoHide,
+    DockFollowCursorMonitor,
+    DockAlwaysOnDesktop,
+    BatterySaverFps,
+    WinKeyLaunchpad,
+    HideNativeTaskbar,
+    ShowDockFinder,
+    ShowDockTrash,
+    SpotlightHotkey,
+    ClipboardEnabled,
+    AutoUpdate,
+}
+
+const SETTINGS_PANEL_W_DIP: f32 = 416.0;
+const SETTINGS_PANEL_H_DIP: f32 = 456.0;
+const SETTINGS_HEADER_H_DIP: f32 = 84.0;
+
 #[derive(Debug, Clone)]
 pub enum SettingsAction {
     SetThemeMode(ThemeMode),
@@ -95,6 +144,7 @@ pub enum SettingsAction {
     ToggleBatterySaverFps,
     ToggleWinKeyLaunchpad,
     ToggleHideNativeTaskbar,
+    ToggleShowDockFinder,
     ToggleShowDockTrash,
     ToggleSpotlightHotkey,
     ToggleClipboardEnabled,
@@ -188,9 +238,11 @@ enum FlyoutHit {
     CalNext,
     CalToday,
     DateSettings,
+    SettingsTab(SettingsTab),
+    SettingsVersionBadge,
     SettingsTheme(ThemeMode),
     SettingsIconSlider,
-    SettingsToggle(usize),
+    SettingsToggle(SettingsToggleId),
     SettingsRecordHotkey(HotkeyTarget),
     SettingsCycleClipboardRetention,
     SettingsQuickScreenshot,
@@ -236,6 +288,7 @@ struct StatusFlyoutInner {
     mon_rect: RECT,
     panel_w_dip: f32,
     panel_h_dip: f32,
+    settings_tab: SettingsTab,
     settings_scroll_y: f32,
     dpi: f32,
 
@@ -375,6 +428,7 @@ impl StatusFlyout {
                 mon_rect: RECT::default(),
                 panel_w_dip: 308.0,
                 panel_h_dip: 356.0,
+                settings_tab: SettingsTab::AppearanceDock,
                 settings_scroll_y: 0.0,
                 dpi,
                 mouse_dip: (-1000.0, -1000.0),
@@ -1155,32 +1209,22 @@ impl StatusFlyoutInner {
             }
             FlyoutKind::Clock => (316.0, 366.0),
             FlyoutKind::Settings => {
-                let full_h = self.settings_full_height_dip();
                 let mon_h_dip = if self.mon_rect.bottom > self.mon_rect.top {
                     (self.mon_rect.bottom - self.mon_rect.top) as f32 * 96.0 / self.dpi.max(96.0)
                 } else {
                     900.0
                 };
                 let max_h = (mon_h_dip - 68.0).max(320.0);
-                (360.0, full_h.min(max_h))
+                (SETTINGS_PANEL_W_DIP, SETTINGS_PANEL_H_DIP.min(max_h))
             }
         }
     }
 
     fn settings_full_height_dip(&self) -> f32 {
-        let game_extra = if self.settings_cfg.game_fullscreen_blacklist.is_empty() {
-            0.0
-        } else {
-            let rows = self
-                .settings_cfg
-                .game_fullscreen_blacklist
-                .len()
-                .min(6)
-                .div_ceil(2) as f32;
-            30.0 + rows * 26.0
-        };
-        // 14 compact toggles (24 DIP pitch) + Hotkey & Clipboard Retention Card (102) + Update & Pin Backup + Hot Corners
-        778.0 + game_extra
+        settings_tab_content_height_dip(
+            self.settings_tab,
+            self.settings_cfg.game_fullscreen_blacklist.len(),
+        )
     }
 
     fn settings_max_scroll(&self) -> f32 {
@@ -2408,42 +2452,108 @@ impl StatusFlyoutInner {
 
     // ==================== PREFERENCES / SETTINGS PANEL ====================
 
+    fn settings_version_badge_rect(&self, p: D2D_RECT_F) -> D2D_RECT_F {
+        rect(p.right - 84.0, p.top + 13.0, p.right - 16.0, p.top + 35.0)
+    }
+
+    fn settings_tab_bar_rect(&self, p: D2D_RECT_F) -> D2D_RECT_F {
+        rect(p.left + 16.0, p.top + 42.0, p.right - 16.0, p.top + 72.0)
+    }
+
+    fn settings_tab_rects(&self, p: D2D_RECT_F) -> [(D2D_RECT_F, SettingsTab); 4] {
+        let bar = self.settings_tab_bar_rect(p);
+        let pad = 2.5;
+        let gap = 2.0;
+        let w = (bar.right - bar.left - pad * 2.0 - gap * 3.0) / 4.0;
+        std::array::from_fn(|i| {
+            let x0 = bar.left + pad + i as f32 * (w + gap);
+            (
+                rect(x0, bar.top + pad, x0 + w, bar.bottom - pad),
+                SettingsTab::ALL[i],
+            )
+        })
+    }
+
+    fn settings_appearance_card_rect(&self, p: D2D_RECT_F) -> D2D_RECT_F {
+        rect(p.left + 16.0, p.top + 108.0, p.right - 16.0, p.top + 208.0)
+    }
+
     fn settings_theme_rects(&self, p: D2D_RECT_F) -> [(D2D_RECT_F, ThemeMode, &'static str); 3] {
-        let seg_r = rect(p.left + 16.0, p.top + 66.0, p.right - 16.0, p.top + 94.0);
+        let card = self.settings_appearance_card_rect(p);
+        let seg_r = rect(card.left + 10.0, card.top + 8.0, card.right - 10.0, card.top + 36.0);
         let w = (seg_r.right - seg_r.left - 8.0) / 3.0;
         [
-            (rect(seg_r.left + 2.0, seg_r.top + 2.0, seg_r.left + 2.0 + w, seg_r.bottom - 2.0), ThemeMode::Auto, "自动自适应"),
-            (rect(seg_r.left + 4.0 + w, seg_r.top + 2.0, seg_r.left + 4.0 + w * 2.0, seg_r.bottom - 2.0), ThemeMode::Dark, "深色玻璃"),
-            (rect(seg_r.left + 6.0 + w * 2.0, seg_r.top + 2.0, seg_r.right - 2.0, seg_r.bottom - 2.0), ThemeMode::Light, "浅色珠光"),
+            (
+                rect(seg_r.left + 2.0, seg_r.top + 2.0, seg_r.left + 2.0 + w, seg_r.bottom - 2.0),
+                ThemeMode::Auto,
+                "自动自适应",
+            ),
+            (
+                rect(seg_r.left + 4.0 + w, seg_r.top + 2.0, seg_r.left + 4.0 + w * 2.0, seg_r.bottom - 2.0),
+                ThemeMode::Dark,
+                "深色玻璃",
+            ),
+            (
+                rect(seg_r.left + 6.0 + w * 2.0, seg_r.top + 2.0, seg_r.right - 2.0, seg_r.bottom - 2.0),
+                ThemeMode::Light,
+                "浅色珠光",
+            ),
         ]
     }
 
     fn settings_icon_slider_rect(&self, p: D2D_RECT_F) -> D2D_RECT_F {
-        rect(p.left + 16.0, p.top + 124.0, p.right - 16.0, p.top + 142.0)
+        let card = self.settings_appearance_card_rect(p);
+        rect(card.left + 10.0, card.top + 72.0, card.right - 10.0, card.top + 90.0)
     }
 
-    fn settings_toggles(&self) -> [(&'static str, bool); 14] {
-        let c = &self.settings_cfg;
+    fn settings_dock_card_rect(&self, p: D2D_RECT_F) -> D2D_RECT_F {
+        rect(p.left + 16.0, p.top + 234.0, p.right - 16.0, p.top + 374.0)
+    }
+
+    fn settings_taskbar_clone_rects(&self, p: D2D_RECT_F) -> (D2D_RECT_F, D2D_RECT_F, Option<D2D_RECT_F>) {
+        let card = rect(p.left + 16.0, p.top + 400.0, p.right - 16.0, p.top + 440.0);
+        if DockConfig::has_pre_clone_backup() {
+            let clone_btn = rect(card.right - 78.0, card.top + 6.0, card.right - 8.0, card.bottom - 6.0);
+            let restore_btn = rect(clone_btn.left - 68.0, card.top + 6.0, clone_btn.left - 6.0, card.bottom - 6.0);
+            (card, clone_btn, Some(restore_btn))
+        } else {
+            let clone_btn = rect(card.right - 88.0, card.top + 6.0, card.right - 8.0, card.bottom - 6.0);
+            (card, clone_btn, None)
+        }
+    }
+
+    fn settings_topbar_card_rect(&self, p: D2D_RECT_F) -> D2D_RECT_F {
+        rect(p.left + 16.0, p.top + 108.0, p.right - 16.0, p.top + 198.0)
+    }
+
+    fn settings_multimon_card_rect(&self, p: D2D_RECT_F) -> D2D_RECT_F {
+        rect(p.left + 16.0, p.top + 228.0, p.right - 16.0, p.top + 288.0)
+    }
+
+    fn settings_hot_corner_card_rect(&self, p: D2D_RECT_F) -> D2D_RECT_F {
+        rect(p.left + 16.0, p.top + 318.0, p.right - 16.0, p.top + 402.0)
+    }
+
+    fn settings_hot_corner_rects(&self, p: D2D_RECT_F) -> [(D2D_RECT_F, u8, &'static str, &'static str, bool); 4] {
+        let hc = &self.settings_cfg.hot_corners;
+        let card = self.settings_hot_corner_card_rect(p);
+        let pad = 10.0;
+        let gap = 8.0;
+        let cw = (card.right - card.left - pad * 2.0 - gap) * 0.5;
+        let x0 = card.left + pad;
+        let x1 = x0 + cw + gap;
+        let y0 = card.top + 10.0;
+        let y1 = y0 + 36.0;
         [
-            ("启用顶部 macOS 状态横条", c.top_bar_enabled),
-            ("多屏同步显示顶部状态横条", c.multi_monitor_top_bar),
-            ("全屏视频 / F11 触顶滑出顶栏", c.top_bar_auto_hide_in_fullscreen),
-            ("顶栏显示 CPU / 内存 / GPU 占用", c.top_bar_show_perf_monitor),
-            ("自动隐藏底部软件坞", c.auto_hide),
-            ("多屏时软件坞跟随光标屏幕", c.dock_follow_cursor_monitor),
-            ("回到桌面时常驻底部软件坞", c.dock_always_on_desktop),
-            ("离电省电（降帧 + 免全屏显存镜像）", c.battery_saver_dock_fps),
-            ("Win 键呼出启动台（屏蔽开始菜单）", c.win_key_launchpad),
-            ("屏蔽 Windows 原生任务栏", c.hide_native_taskbar),
-            ("软件坞右侧显示废纸篓", c.show_dock_trash),
-            ("Alt + Space 呼出 Spotlight 搜索", c.spotlight_hotkey_enabled),
-            ("记录剪贴板历史（自动过滤密码）", c.clipboard_enabled),
-            ("自动检查更新（国内加速节点）", c.auto_update_enabled),
+            (rect(x0, y0, x0 + cw, y0 + 28.0), 0, "左上", hc.top_left.label(), hc.top_left != crate::dock_config::HotCornerAction::Off),
+            (rect(x1, y0, x1 + cw, y0 + 28.0), 1, "右上", hc.top_right.label(), hc.top_right != crate::dock_config::HotCornerAction::Off),
+            (rect(x0, y1, x0 + cw, y1 + 28.0), 2, "左下", hc.bottom_left.label(), hc.bottom_left != crate::dock_config::HotCornerAction::Off),
+            (rect(x1, y1, x1 + cw, y1 + 28.0), 3, "右下", hc.bottom_right.label(), hc.bottom_right != crate::dock_config::HotCornerAction::Off),
         ]
     }
 
-    fn settings_toggles_bottom(&self, p: D2D_RECT_F) -> f32 {
-        p.top + 160.0 + 14.0 * 24.0
+    fn settings_quick_toggle_card_rect(&self, p: D2D_RECT_F) -> D2D_RECT_F {
+        rect(p.left + 16.0, p.top + 108.0, p.right - 16.0, p.top + 198.0)
     }
 
     fn settings_hotkey_card_rects(
@@ -2458,156 +2568,538 @@ impl StatusFlyoutInner {
         D2D_RECT_F,
         D2D_RECT_F,
     ) {
-        let top = self.settings_toggles_bottom(p) + 4.0;
-        let card = rect(p.left + 16.0, top, p.right - 16.0, top + 102.0);
-        let row1_y = card.top + 6.0;
-        let row2_y = card.top + 38.0;
-        let row3_y = card.top + 70.0;
-        let btn_h = 26.0;
-        let act_w = 46.0;
-        let rec_w = 136.0;
-        let ss_act = rect(card.right - act_w - 6.0, row1_y, card.right - 6.0, row1_y + btn_h);
+        let card = rect(p.left + 16.0, p.top + 228.0, p.right - 16.0, p.top + 368.0);
+        let row1_y = card.top + 8.0;
+        let row2_y = card.top + 42.0;
+        let row3_y = card.top + 76.0;
+        let btn_h = 28.0;
+        let act_w = 54.0;
+        let rec_w = 158.0;
+        let ss_act = rect(card.right - act_w - 8.0, row1_y, card.right - 8.0, row1_y + btn_h);
         let ss_rec = rect(ss_act.left - rec_w - 6.0, row1_y, ss_act.left - 6.0, row1_y + btn_h);
-        let cb_act = rect(card.right - act_w - 6.0, row2_y, card.right - 6.0, row2_y + btn_h);
+        let cb_act = rect(card.right - act_w - 8.0, row2_y, card.right - 8.0, row2_y + btn_h);
         let cb_rec = rect(cb_act.left - rec_w - 6.0, row2_y, cb_act.left - 6.0, row2_y + btn_h);
-        let ret_note = rect(card.right - act_w - 6.0, row3_y, card.right - 6.0, row3_y + btn_h);
+        let ret_note = rect(card.right - act_w - 8.0, row3_y, card.right - 8.0, row3_y + btn_h);
         let ret_btn = rect(ret_note.left - rec_w - 6.0, row3_y, ret_note.left - 6.0, row3_y + btn_h);
         (card, ss_rec, ss_act, cb_rec, cb_act, ret_btn, ret_note)
     }
 
-    fn settings_update_card_rects(&self, p: D2D_RECT_F) -> (D2D_RECT_F, D2D_RECT_F) {
-        let top = self.settings_toggles_bottom(p) + 112.0;
-        let card = rect(p.left + 16.0, top, p.right - 16.0, top + 34.0);
-        let btn = rect(card.right - 82.0, card.top + 4.0, card.right - 6.0, card.bottom - 4.0);
-        (card, btn)
+    fn settings_update_card_rects(&self, p: D2D_RECT_F) -> (D2D_RECT_F, D2D_RECT_F, D2D_RECT_F) {
+        let card = rect(p.left + 16.0, p.top + 108.0, p.right - 16.0, p.top + 192.0);
+        let toggle_row = rect(card.left, card.top, card.right, card.top + 30.0);
+        let btn = rect(card.right - 92.0, card.top + 42.0, card.right - 10.0, card.top + 70.0);
+        (card, toggle_row, btn)
     }
 
-    fn settings_taskbar_clone_rects(&self, p: D2D_RECT_F) -> (D2D_RECT_F, D2D_RECT_F, Option<D2D_RECT_F>) {
-        let top = self.settings_toggles_bottom(p) + 152.0;
-        let card = rect(p.left + 16.0, top, p.right - 16.0, top + 34.0);
-        if DockConfig::has_pre_clone_backup() {
-            let clone_btn = rect(card.right - 72.0, card.top + 4.0, card.right - 6.0, card.bottom - 4.0);
-            let restore_btn = rect(clone_btn.left - 64.0, card.top + 4.0, clone_btn.left - 5.0, card.bottom - 4.0);
-            (card, clone_btn, Some(restore_btn))
+    fn settings_power_card_rect(&self, p: D2D_RECT_F) -> D2D_RECT_F {
+        rect(p.left + 16.0, p.top + 222.0, p.right - 16.0, p.top + 276.0)
+    }
+
+    fn settings_game_card_rect(&self, p: D2D_RECT_F) -> D2D_RECT_F {
+        let count = self.settings_cfg.game_fullscreen_blacklist.len().min(6);
+        let h = if count == 0 {
+            56.0
         } else {
-            let clone_btn = rect(card.right - 82.0, card.top + 4.0, card.right - 6.0, card.bottom - 4.0);
-            (card, clone_btn, None)
+            30.0 + count.div_ceil(2) as f32 * 28.0 + 8.0
+        };
+        rect(p.left + 16.0, p.top + 306.0, p.right - 16.0, p.top + 306.0 + h)
+    }
+
+    fn settings_game_chip_rects(&self, p: D2D_RECT_F) -> Vec<(D2D_RECT_F, usize)> {
+        let count = self.settings_cfg.game_fullscreen_blacklist.len().min(6);
+        if count == 0 {
+            return Vec::new();
+        }
+        let card = self.settings_game_card_rect(p);
+        let pad = 10.0;
+        let gap = 8.0;
+        let cw = (card.right - card.left - pad * 2.0 - gap) * 0.5;
+        let chip_top = card.top + 28.0;
+        (0..count)
+            .map(|i| {
+                let col = (i % 2) as f32;
+                let row = (i / 2) as f32;
+                let x0 = card.left + pad + col * (cw + gap);
+                let y0 = chip_top + row * 28.0;
+                (rect(x0, y0, x0 + cw, y0 + 24.0), i)
+            })
+            .collect()
+    }
+
+    fn settings_toggle_value(&self, id: SettingsToggleId) -> bool {
+        let c = &self.settings_cfg;
+        match id {
+            SettingsToggleId::TopBarEnabled => c.top_bar_enabled,
+            SettingsToggleId::MultiMonitorTopBar => c.multi_monitor_top_bar,
+            SettingsToggleId::TopBarAutoHideFullscreen => c.top_bar_auto_hide_in_fullscreen,
+            SettingsToggleId::TopBarPerfMonitor => c.top_bar_show_perf_monitor,
+            SettingsToggleId::DockAutoHide => c.auto_hide,
+            SettingsToggleId::DockFollowCursorMonitor => c.dock_follow_cursor_monitor,
+            SettingsToggleId::DockAlwaysOnDesktop => c.dock_always_on_desktop,
+            SettingsToggleId::BatterySaverFps => c.battery_saver_dock_fps,
+            SettingsToggleId::WinKeyLaunchpad => c.win_key_launchpad,
+            SettingsToggleId::HideNativeTaskbar => c.hide_native_taskbar,
+            SettingsToggleId::ShowDockFinder => c.show_dock_finder,
+            SettingsToggleId::ShowDockTrash => c.show_dock_trash,
+            SettingsToggleId::SpotlightHotkey => c.spotlight_hotkey_enabled,
+            SettingsToggleId::ClipboardEnabled => c.clipboard_enabled,
+            SettingsToggleId::AutoUpdate => c.auto_update_enabled,
         }
     }
 
-    fn settings_hot_corner_rects(&self, p: D2D_RECT_F) -> [(D2D_RECT_F, u8, &'static str, &'static str, bool); 4] {
-        let hc = &self.settings_cfg.hot_corners;
-        let top = self.settings_toggles_bottom(p) + 192.0 + 24.0;
-        let gap = 8.0;
-        let cw = (p.right - p.left - 32.0 - gap) * 0.5;
-        let x0 = p.left + 16.0;
-        let x1 = x0 + cw + gap;
-        [
-            (rect(x0, top, x0 + cw, top + 25.0), 0, "左上", hc.top_left.label(), hc.top_left != crate::dock_config::HotCornerAction::Off),
-            (rect(x1, top, x1 + cw, top + 25.0), 1, "右上", hc.top_right.label(), hc.top_right != crate::dock_config::HotCornerAction::Off),
-            (rect(x0, top + 30.0, x0 + cw, top + 55.0), 2, "左下", hc.bottom_left.label(), hc.bottom_left != crate::dock_config::HotCornerAction::Off),
-            (rect(x1, top + 30.0, x1 + cw, top + 55.0), 3, "右下", hc.bottom_right.label(), hc.bottom_right != crate::dock_config::HotCornerAction::Off),
-        ]
+    fn settings_card_toggle_rows(
+        &self,
+        card: D2D_RECT_F,
+        row_h: f32,
+        items: &[(SettingsToggleId, &'static str)],
+    ) -> Vec<(D2D_RECT_F, SettingsToggleId, &'static str)> {
+        items
+            .iter()
+            .enumerate()
+            .map(|(idx, &(id, label))| {
+                let y0 = card.top + idx as f32 * row_h;
+                (rect(card.left, y0, card.right, y0 + row_h), id, label)
+            })
+            .collect()
     }
 
-    fn draw_settings_panel(&self, p: D2D_RECT_F, alpha: f32) {
-        let max_scroll = self.settings_max_scroll();
-        let scroll = self.settings_scroll_y.clamp(0.0, max_scroll);
-        let p_orig = p;
-        self.renderer.push_clip(p_orig);
-        let p = rect(p_orig.left, p_orig.top - scroll, p_orig.right, p_orig.bottom - scroll);
+    fn draw_settings_section_title(&self, p: D2D_RECT_F, y: f32, title: &str, alpha: f32) {
+        self.renderer.draw_text(
+            title,
+            &self.renderer.fmt_small,
+            rect(p.left + 20.0, y, p.right - 20.0, y + 16.0),
+            self.ink(0.56 * alpha),
+        );
+    }
 
+    fn draw_settings_card(&self, r: D2D_RECT_F, alpha: f32) {
+        self.renderer
+            .fill_rr(r, 10.0, self.surface(0.068, 0.048, alpha));
+        self.renderer
+            .stroke_rr(r, 10.0, 1.0, self.surface(0.115, 0.095, alpha));
+    }
+
+    fn draw_settings_toggle_row(
+        &self,
+        rr: D2D_RECT_F,
+        label: &str,
+        id: SettingsToggleId,
+        show_divider: bool,
+        alpha: f32,
+    ) {
+        let hov = self.hovered == Some(FlyoutHit::SettingsToggle(id));
+        if hov {
+            self.renderer.fill_rr(
+                rect(rr.left + 3.0, rr.top + 2.0, rr.right - 3.0, rr.bottom - 2.0),
+                7.0,
+                self.surface(0.09, 0.065, alpha),
+            );
+        }
+        self.renderer.draw_text(
+            label,
+            &self.renderer.fmt_body,
+            rect(rr.left + 12.0, rr.top, rr.right - 56.0, rr.bottom),
+            self.ink(0.90 * alpha),
+        );
+        let sw_h = 17.0;
+        let sw_y = (rr.top + rr.bottom - sw_h) * 0.5;
+        let sw = rect(rr.right - 46.0, sw_y, rr.right - 12.0, sw_y + sw_h);
+        let on = self.settings_toggle_value(id);
+        self.draw_toggle_pill(sw, if on { 1.0 } else { 0.0 }, hov, alpha);
+        if show_divider {
+            self.renderer.draw_line(
+                rr.left + 12.0,
+                rr.bottom,
+                rr.right - 12.0,
+                rr.bottom,
+                1.0,
+                self.surface(0.075, 0.075, alpha),
+            );
+        }
+    }
+
+    fn draw_settings_panel(&self, p_orig: D2D_RECT_F, alpha: f32) {
         let pal = self.pal();
+        let has_update_badge = matches!(
+            self.update_snap.phase,
+            UpdatePhase::Available { .. } | UpdatePhase::ReadyToInstall { .. }
+        );
+        let update_ready = matches!(self.update_snap.phase, UpdatePhase::ReadyToInstall { .. });
+
+        // ==================== STICKY HEADER (NEVER SCROLLS) ====================
         self.renderer.draw_text(
             "DeskPad 偏好设置",
             &self.renderer.fmt_title,
-            rect(p.left + 18.0, p.top + 14.0, p.right - 74.0, p.top + 38.0),
+            rect(p_orig.left + 18.0, p_orig.top + 12.0, p_orig.right - 94.0, p_orig.top + 36.0),
             self.ink(0.96 * alpha),
         );
+
+        let ver_r = self.settings_version_badge_rect(p_orig);
+        let ver_hov = self.hovered == Some(FlyoutHit::SettingsVersionBadge);
+        self.renderer.fill_rr(
+            ver_r,
+            11.0,
+            if has_update_badge {
+                rgba(pal.accent.r, pal.accent.g, pal.accent.b, (if ver_hov { 0.28 } else { 0.18 }) * alpha)
+            } else {
+                self.surface(if ver_hov { 0.15 } else { 0.085 }, if ver_hov { 0.11 } else { 0.065 }, alpha)
+            },
+        );
+        if has_update_badge {
+            let dot_col = if update_ready {
+                rgba(pal.green.r, pal.green.g, pal.green.b, 0.98 * alpha)
+            } else {
+                rgba(pal.accent.r, pal.accent.g, pal.accent.b, 0.98 * alpha)
+            };
+            self.renderer
+                .fill_circle(ver_r.left + 9.5, (ver_r.top + ver_r.bottom) * 0.5, 3.0, dot_col);
+        }
         self.renderer.draw_text(
             &format!("v{}", crate::updater::CURRENT_VERSION),
-            &self.renderer.fmt_body_right,
-            rect(p.right - 74.0, p.top + 14.0, p.right - 18.0, p.top + 38.0),
-            self.accent_col(0.86 * alpha),
+            &self.renderer.fmt_small_center,
+            if has_update_badge {
+                rect(ver_r.left + 8.0, ver_r.top, ver_r.right - 2.0, ver_r.bottom)
+            } else {
+                ver_r
+            },
+            self.accent_col(0.94 * alpha),
         );
 
-        // Theme Mode segmented control
-        self.renderer.draw_text(
-            "外观与顶栏自适应",
-            &self.renderer.fmt_small,
-            rect(p.left + 18.0, p.top + 46.0, p.right - 18.0, p.top + 62.0),
-            self.ink(0.60 * alpha),
+        // 4-Tab Segmented Navigation Pill Bar
+        let tab_bar = self.settings_tab_bar_rect(p_orig);
+        self.renderer
+            .fill_rr(tab_bar, 9.5, self.surface(0.08, 0.06, alpha));
+        self.renderer
+            .stroke_rr(tab_bar, 9.5, 1.0, self.surface(0.10, 0.08, alpha));
+        for (tr, tab) in self.settings_tab_rects(p_orig) {
+            let active = self.settings_tab == tab;
+            let hov = self.hovered == Some(FlyoutHit::SettingsTab(tab));
+            if active {
+                let active_fill = if self.is_light {
+                    rgba(1.0, 1.0, 1.0, 0.90 * alpha)
+                } else {
+                    rgba(1.0, 1.0, 1.0, 0.17 * alpha)
+                };
+                let active_stroke = if self.is_light {
+                    rgba(0.0, 0.0, 0.0, 0.09 * alpha)
+                } else {
+                    rgba(1.0, 1.0, 1.0, 0.22 * alpha)
+                };
+                self.renderer.fill_rr(tr, 7.2, active_fill);
+                self.renderer.stroke_rr(tr, 7.2, 1.0, active_stroke);
+                let cx = (tr.left + tr.right) * 0.5;
+                self.renderer.fill_rr(
+                    rect(cx - 10.0, tr.bottom - 2.8, cx + 10.0, tr.bottom - 0.6),
+                    1.1,
+                    rgba(pal.accent.r, pal.accent.g, pal.accent.b, 0.94 * alpha),
+                );
+            } else if hov {
+                self.renderer
+                    .fill_rr(tr, 7.2, self.surface(0.11, 0.075, alpha));
+            }
+            self.renderer.draw_text(
+                tab.label(),
+                &self.renderer.fmt_small_center,
+                rect(tr.left, tr.top, tr.right, tr.bottom - if active { 1.5 } else { 0.0 }),
+                if active {
+                    self.ink(0.98 * alpha)
+                } else {
+                    self.ink(0.74 * alpha)
+                },
+            );
+            if tab == SettingsTab::System && has_update_badge {
+                let dot_col = if update_ready {
+                    rgba(pal.green.r, pal.green.g, pal.green.b, 0.98 * alpha)
+                } else {
+                    rgba(pal.accent.r, pal.accent.g, pal.accent.b, 0.98 * alpha)
+                };
+                self.renderer
+                    .fill_circle(tr.right - 8.5, tr.top + 7.5, 2.8, dot_col);
+            }
+        }
+
+        // Subtle divider below sticky header
+        self.renderer.draw_line(
+            p_orig.left + 16.0,
+            p_orig.top + 81.0,
+            p_orig.right - 16.0,
+            p_orig.top + 81.0,
+            1.0,
+            self.surface(0.11, 0.11, alpha),
         );
-        let seg_bg = rect(p.left + 16.0, p.top + 66.0, p.right - 16.0, p.top + 94.0);
-        self.renderer.fill_rr(seg_bg, 9.0, self.surface(0.08, 0.07, alpha));
+
+        // ==================== TAB BODY VIEWPORT ====================
+        let max_scroll = self.settings_max_scroll();
+        let scroll = self.settings_scroll_y.clamp(0.0, max_scroll);
+        let body_clip = rect(
+            p_orig.left,
+            p_orig.top + SETTINGS_HEADER_H_DIP,
+            p_orig.right,
+            p_orig.bottom - 4.0,
+        );
+        self.renderer.push_clip(body_clip);
+        let p = rect(p_orig.left, p_orig.top - scroll, p_orig.right, p_orig.bottom - scroll);
+
+        match self.settings_tab {
+            SettingsTab::AppearanceDock => self.draw_settings_tab_appearance_dock(p, alpha),
+            SettingsTab::TopBarScreen => self.draw_settings_tab_topbar_screen(p, alpha),
+            SettingsTab::Shortcuts => self.draw_settings_tab_shortcuts(p, alpha),
+            SettingsTab::System => self.draw_settings_tab_system(p, alpha),
+        }
+
+        self.renderer.pop_clip();
+
+        // Compact scrollbar inside body viewport ONLY when monitor height is tiny or content overflows
+        if max_scroll > 1.0 {
+            let track_top = body_clip.top + 4.0;
+            let track_h = (body_clip.bottom - body_clip.top - 8.0).max(24.0);
+            let viewport_h = (self.panel_h_dip - SETTINGS_HEADER_H_DIP).max(1.0);
+            let content_h = (self.settings_full_height_dip() - SETTINGS_HEADER_H_DIP).max(1.0);
+            let thumb_h = (track_h * (viewport_h / content_h)).clamp(24.0, track_h);
+            let thumb_y = track_top + (track_h - thumb_h) * (scroll / max_scroll);
+            self.renderer.fill_rr(
+                rect(
+                    p_orig.right - 6.0,
+                    thumb_y,
+                    p_orig.right - 2.5,
+                    thumb_y + thumb_h,
+                ),
+                1.75,
+                self.ink(0.32 * alpha),
+            );
+        }
+    }
+
+    fn draw_settings_tab_appearance_dock(&self, p: D2D_RECT_F, alpha: f32) {
+        let pal = self.pal();
+
+        // Card 1: Theme + Dock Icon Size
+        self.draw_settings_section_title(p, p.top + 90.0, "外观与图标缩放", alpha);
+        let app_card = self.settings_appearance_card_rect(p);
+        self.draw_settings_card(app_card, alpha);
+
+        let seg_bg = rect(
+            app_card.left + 10.0,
+            app_card.top + 8.0,
+            app_card.right - 10.0,
+            app_card.top + 36.0,
+        );
+        self.renderer
+            .fill_rr(seg_bg, 8.5, self.surface(0.08, 0.065, alpha));
         for (sr, mode, lbl) in self.settings_theme_rects(p) {
             let active = self.settings_cfg.theme_mode == mode;
             let hov = self.hovered == Some(FlyoutHit::SettingsTheme(mode));
             if active {
-                self.renderer.fill_rr(sr, 7.0, rgba(pal.accent.r, pal.accent.g, pal.accent.b, 0.90 * alpha));
+                self.renderer.fill_rr(
+                    sr,
+                    6.8,
+                    rgba(pal.accent.r, pal.accent.g, pal.accent.b, 0.90 * alpha),
+                );
             } else if hov {
-                self.renderer.fill_rr(sr, 7.0, self.surface(0.12, 0.08, alpha));
+                self.renderer
+                    .fill_rr(sr, 6.8, self.surface(0.12, 0.08, alpha));
             }
             self.renderer.draw_text(
                 lbl,
                 &self.renderer.fmt_small_center,
                 sr,
-                if active { rgba(1.0, 1.0, 1.0, 0.98 * alpha) } else { self.ink(0.84 * alpha) },
+                if active {
+                    rgba(1.0, 1.0, 1.0, 0.98 * alpha)
+                } else {
+                    self.ink(0.84 * alpha)
+                },
             );
         }
 
-        // Dock Icon Size slider (30..=50 DIP)
+        self.renderer.draw_line(
+            app_card.left + 12.0,
+            app_card.top + 45.0,
+            app_card.right - 12.0,
+            app_card.top + 45.0,
+            1.0,
+            self.surface(0.08, 0.08, alpha),
+        );
+
         let sz = self.settings_cfg.dock_icon_size_dip.clamp(30.0, 50.0);
         self.renderer.draw_text(
             "底部软件坞图标大小",
             &self.renderer.fmt_small,
-            rect(p.left + 18.0, p.top + 104.0, p.right - 78.0, p.top + 120.0),
-            self.ink(0.64 * alpha),
+            rect(app_card.left + 12.0, app_card.top + 52.0, app_card.right - 72.0, app_card.top + 68.0),
+            self.ink(0.76 * alpha),
         );
         self.renderer.draw_text(
             &format!("{} px", sz.round() as i32),
             &self.renderer.fmt_body_right,
-            rect(p.right - 78.0, p.top + 102.0, p.right - 18.0, p.top + 120.0),
-            self.accent_col(0.94 * alpha),
+            rect(app_card.right - 72.0, app_card.top + 50.0, app_card.right - 12.0, app_card.top + 68.0),
+            self.accent_col(0.95 * alpha),
         );
         self.draw_glass_slider(self.settings_icon_slider_rect(p), (sz - 30.0) / 20.0, alpha);
 
-        // Divider + Feature toggles
-        let div_y = p.top + 154.0;
-        self.renderer.draw_line(
-            p.left + 16.0,
-            div_y,
-            p.right - 16.0,
-            div_y,
-            1.0,
-            self.surface(0.12, 0.12, alpha),
-        );
-
-        let list_top = p.top + 160.0;
-        for (i, (label, on)) in self.settings_toggles().iter().enumerate() {
-            let ry = list_top + i as f32 * 24.0;
-            let rr = rect(p.left + 12.0, ry, p.right - 12.0, ry + 22.0);
-            let hov = self.hovered == Some(FlyoutHit::SettingsToggle(i));
-            if hov {
-                self.renderer.fill_rr(rr, 8.0, self.surface(0.09, 0.07, alpha));
-            }
-            self.renderer.draw_text(
-                label,
-                &self.renderer.fmt_body,
-                rect(rr.left + 8.0, rr.top, rr.right - 52.0, rr.bottom),
-                self.ink(0.90 * alpha),
-            );
-            let sw = rect(rr.right - 44.0, rr.top + 2.5, rr.right - 8.0, rr.bottom - 2.5);
-            self.draw_toggle_pill(sw, if *on { 1.0 } else { 0.0 }, hov, alpha);
+        // Card 2: Dock Behavior & Built-in Slots (5 rows)
+        self.draw_settings_section_title(p, p.top + 216.0, "底部软件坞", alpha);
+        let dock_card = self.settings_dock_card_rect(p);
+        self.draw_settings_card(dock_card, alpha);
+        let rows = self.settings_card_toggle_rows(dock_card, 28.0, SETTINGS_DOCK_TOGGLES);
+        let last = rows.len().saturating_sub(1);
+        for (idx, (rr, id, label)) in rows.into_iter().enumerate() {
+            self.draw_settings_toggle_row(rr, label, id, idx < last, alpha);
         }
 
-        // Interactive Customizable Hotkey Recorder + Clipboard Retention Card
+        // Card 3: Independent Dock Pin Backup & Windows Taskbar Clone
+        self.draw_settings_section_title(p, p.top + 382.0, "任务栏导入与备份", alpha);
+        let (pin_card, clone_btn, restore_btn) = self.settings_taskbar_clone_rects(p);
+        self.draw_settings_card(pin_card, alpha);
+        let text_right = restore_btn
+            .map(|r| r.left - 8.0)
+            .unwrap_or(clone_btn.left - 8.0);
+        let (pin_txt, pin_col) = match &self.pin_clone_notice {
+            Some((msg, true)) => (
+                msg.as_str(),
+                rgba(pal.danger.r, pal.danger.g, pal.danger.b, 0.92 * alpha),
+            ),
+            Some((msg, false)) => (msg.as_str(), self.accent_col(0.96 * alpha)),
+            None => ("独立备份 · 增量导入且保留已有图标", self.ink(0.74 * alpha)),
+        };
+        self.renderer.draw_text(
+            pin_txt,
+            &self.renderer.fmt_small,
+            rect(pin_card.left + 12.0, pin_card.top + 2.0, text_right, pin_card.bottom - 2.0),
+            pin_col,
+        );
+        if let Some(rb) = restore_btn {
+            let r_hov = self.hovered == Some(FlyoutHit::SettingsRestorePinBackup);
+            self.renderer.fill_rr(
+                rb,
+                7.0,
+                self.surface(
+                    if r_hov { 0.18 } else { 0.10 },
+                    if r_hov { 0.13 } else { 0.07 },
+                    alpha,
+                ),
+            );
+            self.renderer.draw_text(
+                "还原备份",
+                &self.renderer.fmt_small_center,
+                rb,
+                self.ink(0.88 * alpha),
+            );
+        }
+        let c_hov = self.hovered == Some(FlyoutHit::SettingsCloneTaskbar);
+        self.renderer.fill_rr(
+            clone_btn,
+            7.0,
+            self.surface(
+                if c_hov { 0.18 } else { 0.10 },
+                if c_hov { 0.13 } else { 0.07 },
+                alpha,
+            ),
+        );
+        self.renderer.draw_text(
+            "克隆任务栏",
+            &self.renderer.fmt_small_center,
+            clone_btn,
+            self.ink(0.92 * alpha),
+        );
+    }
+
+    fn draw_settings_tab_topbar_screen(&self, p: D2D_RECT_F, alpha: f32) {
+        let pal = self.pal();
+
+        // Card 1: Top Menu Bar (3 rows)
+        self.draw_settings_section_title(p, p.top + 90.0, "顶部 macOS 状态横条", alpha);
+        let tb_card = self.settings_topbar_card_rect(p);
+        self.draw_settings_card(tb_card, alpha);
+        let tb_rows = self.settings_card_toggle_rows(tb_card, 30.0, SETTINGS_TOPBAR_TOGGLES);
+        let tb_last = tb_rows.len().saturating_sub(1);
+        for (idx, (rr, id, label)) in tb_rows.into_iter().enumerate() {
+            self.draw_settings_toggle_row(rr, label, id, idx < tb_last, alpha);
+        }
+
+        // Card 2: Multi-Monitor Coordination (2 rows)
+        self.draw_settings_section_title(p, p.top + 210.0, "多显示器协同", alpha);
+        let mm_card = self.settings_multimon_card_rect(p);
+        self.draw_settings_card(mm_card, alpha);
+        let mm_rows = self.settings_card_toggle_rows(mm_card, 30.0, SETTINGS_MULTIMON_TOGGLES);
+        let mm_last = mm_rows.len().saturating_sub(1);
+        for (idx, (rr, id, label)) in mm_rows.into_iter().enumerate() {
+            self.draw_settings_toggle_row(rr, label, id, idx < mm_last, alpha);
+        }
+
+        // Card 3: Hot Corners 2x2 Grid
+        self.draw_settings_section_title(
+            p,
+            p.top + 300.0,
+            "屏幕触发角（点击切换 · 全屏游戏自动静音）",
+            alpha,
+        );
+        let hc_card = self.settings_hot_corner_card_rect(p);
+        self.draw_settings_card(hc_card, alpha);
+        for (cr, corner_id, pos_lbl, act_lbl, active) in self.settings_hot_corner_rects(p) {
+            let hov = self.hovered == Some(FlyoutHit::SettingsHotCorner(corner_id));
+            if active {
+                self.renderer.fill_rr(
+                    cr,
+                    7.5,
+                    rgba(
+                        pal.row_active_bg.r,
+                        pal.row_active_bg.g,
+                        pal.row_active_bg.b,
+                        (pal.row_active_bg.a + if hov { 0.08 } else { 0.0 }) * alpha,
+                    ),
+                );
+                self.renderer.stroke_rr(
+                    cr,
+                    7.5,
+                    1.0,
+                    rgba(
+                        pal.row_active_border.r,
+                        pal.row_active_border.g,
+                        pal.row_active_border.b,
+                        pal.row_active_border.a * alpha,
+                    ),
+                );
+            } else {
+                self.renderer.fill_rr(
+                    cr,
+                    7.5,
+                    self.surface(
+                        if hov { 0.15 } else { 0.085 },
+                        if hov { 0.11 } else { 0.065 },
+                        alpha,
+                    ),
+                );
+            }
+            self.renderer.draw_text(
+                &format!("{}：{}", pos_lbl, act_lbl),
+                &self.renderer.fmt_small_center,
+                cr,
+                if active {
+                    self.accent_col(0.98 * alpha)
+                } else {
+                    self.ink(0.80 * alpha)
+                },
+            );
+        }
+    }
+
+    fn draw_settings_tab_shortcuts(&self, p: D2D_RECT_F, alpha: f32) {
+        let pal = self.pal();
+
+        // Card 1: Launchpad, Spotlight & Clipboard toggles (3 rows)
+        self.draw_settings_section_title(p, p.top + 90.0, "快速唤起与剪贴板", alpha);
+        let qt_card = self.settings_quick_toggle_card_rect(p);
+        self.draw_settings_card(qt_card, alpha);
+        let qt_rows = self.settings_card_toggle_rows(qt_card, 30.0, SETTINGS_SHORTCUT_TOGGLES);
+        let qt_last = qt_rows.len().saturating_sub(1);
+        for (idx, (rr, id, label)) in qt_rows.into_iter().enumerate() {
+            self.draw_settings_toggle_row(rr, label, id, idx < qt_last, alpha);
+        }
+
+        // Card 2: Customizable Hotkey Recorders + Clipboard Retention
+        self.draw_settings_section_title(p, p.top + 210.0, "自定义快捷键与保存周期", alpha);
         let (hk_card, ss_rec, ss_act, cb_rec, cb_act, ret_btn, ret_note) =
             self.settings_hotkey_card_rects(p);
-        self.renderer
-            .fill_rr(hk_card, 9.0, self.surface(0.075, 0.055, alpha));
-        self.renderer
-            .stroke_rr(hk_card, 9.0, 1.0, self.surface(0.13, 0.11, alpha));
+        self.draw_settings_card(hk_card, alpha);
 
         let rows = [
             (
@@ -2634,9 +3126,9 @@ impl StatusFlyoutInner {
         for (target, title, spec, conflict, rec_r, act_r, act_hit, act_lbl) in rows {
             self.renderer.draw_text(
                 title,
-                &self.renderer.fmt_small,
-                rect(hk_card.left + 10.0, rec_r.top, rec_r.left - 4.0, rec_r.bottom),
-                self.ink(0.84 * alpha),
+                &self.renderer.fmt_body,
+                rect(hk_card.left + 12.0, rec_r.top, rec_r.left - 6.0, rec_r.bottom),
+                self.ink(0.88 * alpha),
             );
             let is_rec = self.recording_hotkey == Some(target);
             let rec_hov = self.hovered == Some(FlyoutHit::SettingsRecordHotkey(target));
@@ -2661,8 +3153,16 @@ impl StatusFlyoutInner {
                 )
             } else {
                 (
-                    self.surface(if rec_hov { 0.18 } else { 0.11 }, if rec_hov { 0.13 } else { 0.08 }, alpha),
-                    self.surface(if rec_hov { 0.26 } else { 0.16 }, if rec_hov { 0.20 } else { 0.14 }, alpha),
+                    self.surface(
+                        if rec_hov { 0.18 } else { 0.11 },
+                        if rec_hov { 0.13 } else { 0.08 },
+                        alpha,
+                    ),
+                    self.surface(
+                        if rec_hov { 0.26 } else { 0.16 },
+                        if rec_hov { 0.20 } else { 0.14 },
+                        alpha,
+                    ),
                     self.ink(0.92 * alpha),
                 )
             };
@@ -2675,7 +3175,11 @@ impl StatusFlyoutInner {
             self.renderer.fill_rr(
                 act_r,
                 7.0,
-                self.surface(if act_hov { 0.20 } else { 0.10 }, if act_hov { 0.14 } else { 0.07 }, alpha),
+                self.surface(
+                    if act_hov { 0.20 } else { 0.10 },
+                    if act_hov { 0.14 } else { 0.07 },
+                    alpha,
+                ),
             );
             self.renderer.draw_text(
                 act_lbl,
@@ -2685,12 +3189,12 @@ impl StatusFlyoutInner {
             );
         }
 
-        // Row 3: Clipboard History Retention Duration cycle pill (1天 / 3天 / 7天 / 30天 / 永久)
+        // Row 3: Clipboard History Retention Duration cycle pill
         self.renderer.draw_text(
             "剪贴板保存时间",
-            &self.renderer.fmt_small,
-            rect(hk_card.left + 10.0, ret_btn.top, ret_btn.left - 4.0, ret_btn.bottom),
-            self.ink(0.84 * alpha),
+            &self.renderer.fmt_body,
+            rect(hk_card.left + 12.0, ret_btn.top, ret_btn.left - 6.0, ret_btn.bottom),
+            self.ink(0.88 * alpha),
         );
         let ret_hov = self.hovered == Some(FlyoutHit::SettingsCycleClipboardRetention);
         let ret_days = self.settings_cfg.clipboard_retention_days;
@@ -2732,12 +3236,37 @@ impl StatusFlyoutInner {
             self.ink(0.50 * alpha),
         );
 
-        // Auto-Update status & action bar (built-in China GitHub acceleration nodes)
-        let (upd_card, upd_btn) = self.settings_update_card_rects(p);
-        self.renderer
-            .fill_rr(upd_card, 9.0, self.surface(0.075, 0.055, alpha));
-        self.renderer
-            .stroke_rr(upd_card, 9.0, 1.0, self.surface(0.13, 0.11, alpha));
+        // Footer hint inside card
+        self.renderer.draw_line(
+            hk_card.left + 12.0,
+            hk_card.top + 112.0,
+            hk_card.right - 12.0,
+            hk_card.top + 112.0,
+            1.0,
+            self.surface(0.075, 0.075, alpha),
+        );
+        self.renderer.draw_text(
+            "点击快捷键框后直接按组合键录入 · 按 Backspace / Delete 清除",
+            &self.renderer.fmt_small,
+            rect(hk_card.left + 12.0, hk_card.top + 116.0, hk_card.right - 12.0, hk_card.bottom - 4.0),
+            self.ink(0.48 * alpha),
+        );
+    }
+
+    fn draw_settings_tab_system(&self, p: D2D_RECT_F, alpha: f32) {
+        let pal = self.pal();
+
+        // Card 1: Auto-update toggle + Update status, progress & action
+        self.draw_settings_section_title(p, p.top + 90.0, "软件更新", alpha);
+        let (upd_card, upd_toggle_row, upd_btn) = self.settings_update_card_rects(p);
+        self.draw_settings_card(upd_card, alpha);
+        self.draw_settings_toggle_row(
+            upd_toggle_row,
+            "自动检查更新（国内加速节点）",
+            SettingsToggleId::AutoUpdate,
+            true,
+            alpha,
+        );
 
         let status_txt = self.update_snap.status_text();
         let status_col = match &self.update_snap.phase {
@@ -2750,14 +3279,19 @@ impl StatusFlyoutInner {
         self.renderer.draw_text(
             &status_txt,
             &self.renderer.fmt_small,
-            rect(upd_card.left + 10.0, upd_card.top + 2.0, upd_btn.left - 6.0, upd_card.bottom - 4.0),
+            rect(upd_card.left + 12.0, upd_card.top + 38.0, upd_btn.left - 8.0, upd_card.bottom - 10.0),
             status_col,
         );
 
-        // Live download progress bar along the bottom edge of the update card
         if let Some(frac) = self.update_snap.download_fraction() {
-            let track = rect(upd_card.left + 8.0, upd_card.bottom - 4.5, upd_btn.left - 8.0, upd_card.bottom - 2.0);
-            self.renderer.fill_rr(track, 1.25, self.surface(0.16, 0.14, alpha));
+            let track = rect(
+                upd_card.left + 12.0,
+                upd_card.bottom - 6.5,
+                upd_btn.left - 10.0,
+                upd_card.bottom - 4.0,
+            );
+            self.renderer
+                .fill_rr(track, 1.25, self.surface(0.16, 0.14, alpha));
             let fill_w = ((track.right - track.left) * frac).max(3.0);
             self.renderer.fill_rr(
                 rect(track.left, track.top, track.left + fill_w, track.bottom),
@@ -2781,7 +3315,12 @@ impl StatusFlyoutInner {
             self.renderer.fill_rr(
                 upd_btn,
                 7.0,
-                rgba(pal.accent.r, pal.accent.g, pal.accent.b, (if upd_hov { 0.96 } else { 0.84 }) * alpha),
+                rgba(
+                    pal.accent.r,
+                    pal.accent.g,
+                    pal.accent.b,
+                    (if upd_hov { 0.96 } else { 0.84 }) * alpha,
+                ),
             );
             self.renderer.draw_text(
                 btn_lbl,
@@ -2793,7 +3332,12 @@ impl StatusFlyoutInner {
             self.renderer.fill_rr(
                 upd_btn,
                 7.0,
-                rgba(pal.green.r, pal.green.g, pal.green.b, (if upd_hov { 0.94 } else { 0.82 }) * alpha),
+                rgba(
+                    pal.green.r,
+                    pal.green.g,
+                    pal.green.b,
+                    (if upd_hov { 0.94 } else { 0.82 }) * alpha,
+                ),
             );
             self.renderer.draw_text(
                 btn_lbl,
@@ -2819,186 +3363,78 @@ impl StatusFlyoutInner {
             );
         }
 
-        // Dock Pin Independent Backup & Windows Native Taskbar Clone bar
-        let (pin_card, clone_btn, restore_btn) = self.settings_taskbar_clone_rects(p);
-        self.renderer
-            .fill_rr(pin_card, 9.0, self.surface(0.075, 0.055, alpha));
-        self.renderer
-            .stroke_rr(pin_card, 9.0, 1.0, self.surface(0.13, 0.11, alpha));
-        let text_right = restore_btn.map(|r| r.left - 6.0).unwrap_or(clone_btn.left - 6.0);
-        let (pin_txt, pin_col) = match &self.pin_clone_notice {
-            Some((msg, true)) => (
-                msg.as_str(),
-                rgba(pal.danger.r, pal.danger.g, pal.danger.b, 0.92 * alpha),
-            ),
-            Some((msg, false)) => (msg.as_str(), self.accent_col(0.96 * alpha)),
-            None => ("独立备份 · 与系统任务栏互不影响", self.ink(0.74 * alpha)),
-        };
+        // Card 2: Battery Saver & Rendering
+        self.draw_settings_section_title(p, p.top + 204.0, "节能与渲染", alpha);
+        let pwr_card = self.settings_power_card_rect(p);
+        self.draw_settings_card(pwr_card, alpha);
+        let pwr_row = rect(pwr_card.left, pwr_card.top + 2.0, pwr_card.right, pwr_card.top + 30.0);
+        self.draw_settings_toggle_row(
+            pwr_row,
+            "离电省电（降帧 + 免全屏显存镜像）",
+            SettingsToggleId::BatterySaverFps,
+            false,
+            alpha,
+        );
         self.renderer.draw_text(
-            pin_txt,
+            "使用电池时自动降低待机刷新率，并暂停后台全屏镜像以延长续航",
             &self.renderer.fmt_small,
-            rect(pin_card.left + 10.0, pin_card.top + 1.0, text_right, pin_card.bottom - 1.0),
-            pin_col,
-        );
-        if let Some(rb) = restore_btn {
-            let r_hov = self.hovered == Some(FlyoutHit::SettingsRestorePinBackup);
-            self.renderer.fill_rr(
-                rb,
-                7.0,
-                self.surface(
-                    if r_hov { 0.18 } else { 0.10 },
-                    if r_hov { 0.13 } else { 0.07 },
-                    alpha,
-                ),
-            );
-            self.renderer.draw_text(
-                "还原备份",
-                &self.renderer.fmt_small_center,
-                rb,
-                self.ink(0.88 * alpha),
-            );
-        }
-        let c_hov = self.hovered == Some(FlyoutHit::SettingsCloneTaskbar);
-        self.renderer.fill_rr(
-            clone_btn,
-            7.0,
-            self.surface(
-                if c_hov { 0.18 } else { 0.10 },
-                if c_hov { 0.13 } else { 0.07 },
-                alpha,
-            ),
-        );
-        self.renderer.draw_text(
-            "克隆任务栏",
-            &self.renderer.fmt_small_center,
-            clone_btn,
-            self.ink(0.90 * alpha),
+            rect(pwr_card.left + 12.0, pwr_card.top + 31.0, pwr_card.right - 12.0, pwr_card.bottom - 5.0),
+            self.ink(0.48 * alpha),
         );
 
-        // Hot Corners 2x2 selector
-        let hc_div = self.settings_toggles_bottom(p) + 192.0;
-        self.renderer.draw_line(
-            p.left + 16.0,
-            hc_div,
-            p.right - 16.0,
-            hc_div,
-            1.0,
-            self.surface(0.12, 0.12, alpha),
-        );
-        self.renderer.draw_text(
-            "触发角（点击切换四角动作 · 全屏游戏自动静音）",
-            &self.renderer.fmt_small,
-            rect(p.left + 18.0, hc_div + 6.0, p.right - 18.0, hc_div + 22.0),
-            self.ink(0.58 * alpha),
-        );
-        for (cr, corner_id, pos_lbl, act_lbl, active) in self.settings_hot_corner_rects(p) {
-            let hov = self.hovered == Some(FlyoutHit::SettingsHotCorner(corner_id));
-            if active {
-                self.renderer.fill_rr(
-                    cr,
-                    7.0,
-                    rgba(
-                        pal.row_active_bg.r,
-                        pal.row_active_bg.g,
-                        pal.row_active_bg.b,
-                        (pal.row_active_bg.a + if hov { 0.08 } else { 0.0 }) * alpha,
-                    ),
-                );
-                self.renderer.stroke_rr(
-                    cr,
-                    7.0,
-                    1.0,
-                    rgba(
-                        pal.row_active_border.r,
-                        pal.row_active_border.g,
-                        pal.row_active_border.b,
-                        pal.row_active_border.a * alpha,
-                    ),
-                );
-            } else {
-                self.renderer.fill_rr(
-                    cr,
-                    7.0,
-                    self.surface(if hov { 0.15 } else { 0.08 }, if hov { 0.11 } else { 0.06 }, alpha),
-                );
-            }
+        // Card 3: Fullscreen Game Blacklist (always visible with clear empty state!)
+        self.draw_settings_section_title(p, p.top + 288.0, "全屏游戏免打扰名单", alpha);
+        let game_card = self.settings_game_card_rect(p);
+        self.draw_settings_card(game_card, alpha);
+        if self.settings_cfg.game_fullscreen_blacklist.is_empty() {
             self.renderer.draw_text(
-                &format!("{}：{}", pos_lbl, act_lbl),
-                &self.renderer.fmt_small_center,
-                cr,
-                if active { self.accent_col(0.98 * alpha) } else { self.ink(0.78 * alpha) },
-            );
-        }
-
-        // Game fullscreen blacklist removable chips
-        if !self.settings_cfg.game_fullscreen_blacklist.is_empty() {
-            let g_div = hc_div + 88.0;
-            self.renderer.draw_line(
-                p.left + 16.0,
-                g_div,
-                p.right - 16.0,
-                g_div,
-                1.0,
-                self.surface(0.12, 0.12, alpha),
-            );
-            self.renderer.draw_text(
-                "游戏免打扰名单（点击移出）",
+                "暂无手动添加的游戏程序",
                 &self.renderer.fmt_small,
-                rect(p.left + 18.0, g_div + 5.0, p.right - 18.0, g_div + 21.0),
-                self.ink(0.58 * alpha),
+                rect(game_card.left + 12.0, game_card.top + 10.0, game_card.right - 12.0, game_card.top + 28.0),
+                self.ink(0.70 * alpha),
             );
-            let chip_top = g_div + 24.0;
-            let gap = 8.0;
-            let cw = (p.right - p.left - 32.0 - gap) * 0.5;
-            for (i, exe) in self.settings_cfg.game_fullscreen_blacklist.iter().take(6).enumerate() {
-                let col = (i % 2) as f32;
-                let row = (i / 2) as f32;
-                let cr = rect(
-                    p.left + 16.0 + col * (cw + gap),
-                    chip_top + row * 26.0,
-                    p.left + 16.0 + col * (cw + gap) + cw,
-                    chip_top + row * 26.0 + 22.0,
-                );
-                let hov = self.hovered == Some(FlyoutHit::SettingsRemoveGame(i));
-                self.renderer.fill_rr(
-                    cr,
-                    7.0,
-                    if hov {
-                        rgba(pal.danger_bg.r, pal.danger_bg.g, pal.danger_bg.b, pal.danger_bg.a * alpha)
-                    } else {
-                        self.surface(0.09, 0.07, alpha)
-                    },
-                );
-                self.renderer.draw_text(
-                    &format!("× {}", exe),
-                    &self.renderer.fmt_small_center,
-                    cr,
-                    if hov {
-                        rgba(pal.danger.r, pal.danger.g, pal.danger.b, pal.danger.a * alpha)
-                    } else {
-                        self.ink(0.82 * alpha)
-                    },
-                );
+            self.renderer.draw_text(
+                "游戏全屏运行时右键软件坞或顶栏，可一键将其加入免打扰名单",
+                &self.renderer.fmt_small,
+                rect(game_card.left + 12.0, game_card.top + 29.0, game_card.right - 12.0, game_card.bottom - 8.0),
+                self.ink(0.46 * alpha),
+            );
+        } else {
+            self.renderer.draw_text(
+                "点击下方程序标签可将其移出免打扰名单",
+                &self.renderer.fmt_small,
+                rect(game_card.left + 12.0, game_card.top + 7.0, game_card.right - 12.0, game_card.top + 23.0),
+                self.ink(0.54 * alpha),
+            );
+            for (cr, i) in self.settings_game_chip_rects(p) {
+                if let Some(exe) = self.settings_cfg.game_fullscreen_blacklist.get(i) {
+                    let hov = self.hovered == Some(FlyoutHit::SettingsRemoveGame(i));
+                    self.renderer.fill_rr(
+                        cr,
+                        7.0,
+                        if hov {
+                            rgba(
+                                pal.danger_bg.r,
+                                pal.danger_bg.g,
+                                pal.danger_bg.b,
+                                pal.danger_bg.a * alpha,
+                            )
+                        } else {
+                            self.surface(0.095, 0.075, alpha)
+                        },
+                    );
+                    self.renderer.draw_text(
+                        &format!("× {}", exe),
+                        &self.renderer.fmt_small_center,
+                        cr,
+                        if hov {
+                            rgba(pal.danger.r, pal.danger.g, pal.danger.b, pal.danger.a * alpha)
+                        } else {
+                            self.ink(0.84 * alpha)
+                        },
+                    );
+                }
             }
-        }
-
-        self.renderer.pop_clip();
-        if max_scroll > 1.0 {
-            let track_top = p_orig.top + 10.0;
-            let track_h = (p_orig.bottom - p_orig.top - 20.0).max(24.0);
-            let full_h = self.settings_full_height_dip().max(1.0);
-            let thumb_h = (track_h * (self.panel_h_dip / full_h)).clamp(24.0, track_h);
-            let thumb_y = track_top + (track_h - thumb_h) * (scroll / max_scroll);
-            self.renderer.fill_rr(
-                rect(
-                    p_orig.right - 6.0,
-                    thumb_y,
-                    p_orig.right - 2.5,
-                    thumb_y + thumb_h,
-                ),
-                1.75,
-                self.ink(0.32 * alpha),
-            );
         }
     }
 
@@ -3829,73 +4265,120 @@ impl StatusFlyoutInner {
                 None
             }
             FlyoutKind::Settings => {
-                let y = y + self.settings_scroll_y.clamp(0.0, self.settings_max_scroll());
-                for (sr, mode, _) in self.settings_theme_rects(p) {
-                    if point_in_rect(x, y, sr) {
-                        return Some(FlyoutHit::SettingsTheme(mode));
+                // Sticky header controls (unscrolled coordinates)
+                if point_in_rect(x, y, self.settings_version_badge_rect(p)) {
+                    return Some(FlyoutHit::SettingsVersionBadge);
+                }
+                for (tr, tab) in self.settings_tab_rects(p) {
+                    if point_in_rect(x, y, tr) {
+                        return Some(FlyoutHit::SettingsTab(tab));
                     }
                 }
-                let isr = self.settings_icon_slider_rect(p);
-                if point_in_rect(x, y, rect(isr.left - 4.0, isr.top - 4.0, isr.right + 4.0, isr.bottom + 4.0)) {
-                    return Some(FlyoutHit::SettingsIconSlider);
+                if y < p.top + SETTINGS_HEADER_H_DIP {
+                    return None;
                 }
-                let list_top = p.top + 160.0;
-                for i in 0..14 {
-                    let ry = list_top + i as f32 * 24.0;
-                    if point_in_rect(x, y, rect(p.left + 12.0, ry, p.right - 12.0, ry + 22.0)) {
-                        return Some(FlyoutHit::SettingsToggle(i));
+                let sy = y + self.settings_scroll_y.clamp(0.0, self.settings_max_scroll());
+                match self.settings_tab {
+                    SettingsTab::AppearanceDock => {
+                        for (sr, mode, _) in self.settings_theme_rects(p) {
+                            if point_in_rect(x, sy, sr) {
+                                return Some(FlyoutHit::SettingsTheme(mode));
+                            }
+                        }
+                        let isr = self.settings_icon_slider_rect(p);
+                        if point_in_rect(
+                            x,
+                            sy,
+                            rect(isr.left - 4.0, isr.top - 4.0, isr.right + 4.0, isr.bottom + 4.0),
+                        ) {
+                            return Some(FlyoutHit::SettingsIconSlider);
+                        }
+                        let dock_card = self.settings_dock_card_rect(p);
+                        for (rr, id, _) in
+                            self.settings_card_toggle_rows(dock_card, 28.0, SETTINGS_DOCK_TOGGLES)
+                        {
+                            if point_in_rect(x, sy, rr) {
+                                return Some(FlyoutHit::SettingsToggle(id));
+                            }
+                        }
+                        let (_, clone_btn, restore_btn) = self.settings_taskbar_clone_rects(p);
+                        if point_in_rect(x, sy, clone_btn) {
+                            return Some(FlyoutHit::SettingsCloneTaskbar);
+                        }
+                        if let Some(rb) = restore_btn {
+                            if point_in_rect(x, sy, rb) {
+                                return Some(FlyoutHit::SettingsRestorePinBackup);
+                            }
+                        }
                     }
-                }
-                let (_, ss_rec, ss_act, cb_rec, cb_act, ret_btn, _) =
-                    self.settings_hotkey_card_rects(p);
-                if point_in_rect(x, y, ss_rec) {
-                    return Some(FlyoutHit::SettingsRecordHotkey(HotkeyTarget::Screenshot));
-                }
-                if point_in_rect(x, y, ss_act) {
-                    return Some(FlyoutHit::SettingsQuickScreenshot);
-                }
-                if point_in_rect(x, y, cb_rec) {
-                    return Some(FlyoutHit::SettingsRecordHotkey(HotkeyTarget::Clipboard));
-                }
-                if point_in_rect(x, y, cb_act) {
-                    return Some(FlyoutHit::SettingsQuickClipboard);
-                }
-                if point_in_rect(x, y, ret_btn) {
-                    return Some(FlyoutHit::SettingsCycleClipboardRetention);
-                }
-                let (_, upd_btn) = self.settings_update_card_rects(p);
-                if point_in_rect(x, y, upd_btn) {
-                    return Some(FlyoutHit::SettingsUpdateAction);
-                }
-                let (_, clone_btn, restore_btn) = self.settings_taskbar_clone_rects(p);
-                if point_in_rect(x, y, clone_btn) {
-                    return Some(FlyoutHit::SettingsCloneTaskbar);
-                }
-                if let Some(rb) = restore_btn {
-                    if point_in_rect(x, y, rb) {
-                        return Some(FlyoutHit::SettingsRestorePinBackup);
+                    SettingsTab::TopBarScreen => {
+                        let tb_card = self.settings_topbar_card_rect(p);
+                        for (rr, id, _) in
+                            self.settings_card_toggle_rows(tb_card, 30.0, SETTINGS_TOPBAR_TOGGLES)
+                        {
+                            if point_in_rect(x, sy, rr) {
+                                return Some(FlyoutHit::SettingsToggle(id));
+                            }
+                        }
+                        let mm_card = self.settings_multimon_card_rect(p);
+                        for (rr, id, _) in
+                            self.settings_card_toggle_rows(mm_card, 30.0, SETTINGS_MULTIMON_TOGGLES)
+                        {
+                            if point_in_rect(x, sy, rr) {
+                                return Some(FlyoutHit::SettingsToggle(id));
+                            }
+                        }
+                        for (cr, corner_id, _, _, _) in self.settings_hot_corner_rects(p) {
+                            if point_in_rect(x, sy, cr) {
+                                return Some(FlyoutHit::SettingsHotCorner(corner_id));
+                            }
+                        }
                     }
-                }
-                for (cr, corner_id, _, _, _) in self.settings_hot_corner_rects(p) {
-                    if point_in_rect(x, y, cr) {
-                        return Some(FlyoutHit::SettingsHotCorner(corner_id));
+                    SettingsTab::Shortcuts => {
+                        let qt_card = self.settings_quick_toggle_card_rect(p);
+                        for (rr, id, _) in
+                            self.settings_card_toggle_rows(qt_card, 30.0, SETTINGS_SHORTCUT_TOGGLES)
+                        {
+                            if point_in_rect(x, sy, rr) {
+                                return Some(FlyoutHit::SettingsToggle(id));
+                            }
+                        }
+                        let (_, ss_rec, ss_act, cb_rec, cb_act, ret_btn, _) =
+                            self.settings_hotkey_card_rects(p);
+                        if point_in_rect(x, sy, ss_rec) {
+                            return Some(FlyoutHit::SettingsRecordHotkey(HotkeyTarget::Screenshot));
+                        }
+                        if point_in_rect(x, sy, ss_act) {
+                            return Some(FlyoutHit::SettingsQuickScreenshot);
+                        }
+                        if point_in_rect(x, sy, cb_rec) {
+                            return Some(FlyoutHit::SettingsRecordHotkey(HotkeyTarget::Clipboard));
+                        }
+                        if point_in_rect(x, sy, cb_act) {
+                            return Some(FlyoutHit::SettingsQuickClipboard);
+                        }
+                        if point_in_rect(x, sy, ret_btn) {
+                            return Some(FlyoutHit::SettingsCycleClipboardRetention);
+                        }
                     }
-                }
-                if !self.settings_cfg.game_fullscreen_blacklist.is_empty() {
-                    let chip_top = self.settings_toggles_bottom(p) + 192.0 + 88.0 + 24.0;
-                    let gap = 8.0;
-                    let cw = (p.right - p.left - 32.0 - gap) * 0.5;
-                    for i in 0..self.settings_cfg.game_fullscreen_blacklist.len().min(6) {
-                        let col = (i % 2) as f32;
-                        let row = (i / 2) as f32;
-                        let cr = rect(
-                            p.left + 16.0 + col * (cw + gap),
-                            chip_top + row * 26.0,
-                            p.left + 16.0 + col * (cw + gap) + cw,
-                            chip_top + row * 26.0 + 22.0,
-                        );
-                        if point_in_rect(x, y, cr) {
-                            return Some(FlyoutHit::SettingsRemoveGame(i));
+                    SettingsTab::System => {
+                        let (_, upd_toggle_row, upd_btn) = self.settings_update_card_rects(p);
+                        if point_in_rect(x, sy, upd_toggle_row) {
+                            return Some(FlyoutHit::SettingsToggle(SettingsToggleId::AutoUpdate));
+                        }
+                        if point_in_rect(x, sy, upd_btn) {
+                            return Some(FlyoutHit::SettingsUpdateAction);
+                        }
+                        let pwr_card = self.settings_power_card_rect(p);
+                        let pwr_row =
+                            rect(pwr_card.left, pwr_card.top + 2.0, pwr_card.right, pwr_card.top + 30.0);
+                        if point_in_rect(x, sy, pwr_row) {
+                            return Some(FlyoutHit::SettingsToggle(SettingsToggleId::BatterySaverFps));
+                        }
+                        for (cr, i) in self.settings_game_chip_rects(p) {
+                            if point_in_rect(x, sy, cr) {
+                                return Some(FlyoutHit::SettingsRemoveGame(i));
+                            }
                         }
                     }
                 }
@@ -4308,6 +4791,30 @@ impl StatusFlyoutInner {
             FlyoutHit::MediaNext => {
                 media_control::send_command_async(MediaCommand::Next, self.dock_hwnd);
             }
+            FlyoutHit::SettingsTab(tab) => {
+                if self.settings_tab != tab {
+                    self.settings_tab = tab;
+                    self.settings_scroll_y = 0.0;
+                    if self.recording_hotkey.take().is_some() {
+                        self.set_keyboard_focus_mode(false);
+                        self.push_settings_action(SettingsAction::SetHotkeyRecording(false));
+                    }
+                    self.hovered = self.hit_test(self.mouse_dip.0, self.mouse_dip.1);
+                    self.render_frame();
+                }
+            }
+            FlyoutHit::SettingsVersionBadge => {
+                if self.settings_tab != SettingsTab::System {
+                    self.settings_tab = SettingsTab::System;
+                    self.settings_scroll_y = 0.0;
+                    if self.recording_hotkey.take().is_some() {
+                        self.set_keyboard_focus_mode(false);
+                        self.push_settings_action(SettingsAction::SetHotkeyRecording(false));
+                    }
+                    self.hovered = self.hit_test(self.mouse_dip.0, self.mouse_dip.1);
+                    self.render_frame();
+                }
+            }
             FlyoutHit::SettingsTheme(mode) => {
                 self.settings_cfg.theme_mode = mode;
                 self.push_settings_action(SettingsAction::SetThemeMode(mode));
@@ -4316,69 +4823,73 @@ impl StatusFlyoutInner {
             FlyoutHit::SettingsIconSlider => {
                 self.apply_icon_size_from_x(x);
             }
-            FlyoutHit::SettingsToggle(i) => {
-                let act = match i {
-                    0 => {
+            FlyoutHit::SettingsToggle(id) => {
+                let act = match id {
+                    SettingsToggleId::TopBarEnabled => {
                         self.settings_cfg.top_bar_enabled = !self.settings_cfg.top_bar_enabled;
                         SettingsAction::ToggleTopBar
                     }
-                    1 => {
+                    SettingsToggleId::MultiMonitorTopBar => {
                         self.settings_cfg.multi_monitor_top_bar =
                             !self.settings_cfg.multi_monitor_top_bar;
                         SettingsAction::ToggleMultiMonitorTopBar
                     }
-                    2 => {
+                    SettingsToggleId::TopBarAutoHideFullscreen => {
                         self.settings_cfg.top_bar_auto_hide_in_fullscreen =
                             !self.settings_cfg.top_bar_auto_hide_in_fullscreen;
                         SettingsAction::ToggleTopBarAutoHideFullscreen
                     }
-                    3 => {
+                    SettingsToggleId::TopBarPerfMonitor => {
                         self.settings_cfg.top_bar_show_perf_monitor =
                             !self.settings_cfg.top_bar_show_perf_monitor;
                         SettingsAction::ToggleTopBarPerfMonitor
                     }
-                    4 => {
+                    SettingsToggleId::DockAutoHide => {
                         self.settings_cfg.auto_hide = !self.settings_cfg.auto_hide;
                         SettingsAction::ToggleDockAutoHide
                     }
-                    5 => {
+                    SettingsToggleId::DockFollowCursorMonitor => {
                         self.settings_cfg.dock_follow_cursor_monitor =
                             !self.settings_cfg.dock_follow_cursor_monitor;
                         SettingsAction::ToggleDockFollowCursorMonitor
                     }
-                    6 => {
+                    SettingsToggleId::DockAlwaysOnDesktop => {
                         self.settings_cfg.dock_always_on_desktop =
                             !self.settings_cfg.dock_always_on_desktop;
                         SettingsAction::ToggleDockAlwaysOnDesktop
                     }
-                    7 => {
+                    SettingsToggleId::BatterySaverFps => {
                         self.settings_cfg.battery_saver_dock_fps =
                             !self.settings_cfg.battery_saver_dock_fps;
                         SettingsAction::ToggleBatterySaverFps
                     }
-                    8 => {
+                    SettingsToggleId::WinKeyLaunchpad => {
                         self.settings_cfg.win_key_launchpad = !self.settings_cfg.win_key_launchpad;
                         SettingsAction::ToggleWinKeyLaunchpad
                     }
-                    9 => {
+                    SettingsToggleId::HideNativeTaskbar => {
                         self.settings_cfg.hide_native_taskbar =
                             !self.settings_cfg.hide_native_taskbar;
                         SettingsAction::ToggleHideNativeTaskbar
                     }
-                    10 => {
+                    SettingsToggleId::ShowDockFinder => {
+                        self.settings_cfg.show_dock_finder = !self.settings_cfg.show_dock_finder;
+                        SettingsAction::ToggleShowDockFinder
+                    }
+                    SettingsToggleId::ShowDockTrash => {
                         self.settings_cfg.show_dock_trash = !self.settings_cfg.show_dock_trash;
                         SettingsAction::ToggleShowDockTrash
                     }
-                    11 => {
+                    SettingsToggleId::SpotlightHotkey => {
                         self.settings_cfg.spotlight_hotkey_enabled =
                             !self.settings_cfg.spotlight_hotkey_enabled;
                         SettingsAction::ToggleSpotlightHotkey
                     }
-                    12 => {
+                    SettingsToggleId::ClipboardEnabled => {
                         self.settings_cfg.clipboard_enabled = !self.settings_cfg.clipboard_enabled;
                         SettingsAction::ToggleClipboardEnabled
                     }
-                    _ => {
+                    SettingsToggleId::AutoUpdate => {
                         self.settings_cfg.auto_update_enabled =
                             !self.settings_cfg.auto_update_enabled;
                         SettingsAction::ToggleAutoUpdate
@@ -5195,4 +5706,86 @@ fn format_mm_ss(secs: f64) -> String {
     let m = total / 60;
     let s = total % 60;
     format!("{}:{:02}", m, s)
+}
+
+const SETTINGS_DOCK_TOGGLES: &[(SettingsToggleId, &str)] = &[
+    (SettingsToggleId::DockAutoHide, "自动隐藏底部软件坞"),
+    (SettingsToggleId::DockAlwaysOnDesktop, "回到桌面时常驻底部软件坞"),
+    (SettingsToggleId::HideNativeTaskbar, "屏蔽 Windows 原生任务栏"),
+    (SettingsToggleId::ShowDockFinder, "垃圾桶左侧固定显示访达"),
+    (SettingsToggleId::ShowDockTrash, "软件坞右侧显示废纸篓"),
+];
+
+const SETTINGS_TOPBAR_TOGGLES: &[(SettingsToggleId, &str)] = &[
+    (SettingsToggleId::TopBarEnabled, "启用顶部 macOS 状态横条"),
+    (SettingsToggleId::TopBarAutoHideFullscreen, "全屏视频 / F11 触顶滑出顶栏"),
+    (SettingsToggleId::TopBarPerfMonitor, "顶栏显示 CPU / 内存 / GPU 占用"),
+];
+
+const SETTINGS_MULTIMON_TOGGLES: &[(SettingsToggleId, &str)] = &[
+    (SettingsToggleId::MultiMonitorTopBar, "多屏同步显示顶部状态横条"),
+    (SettingsToggleId::DockFollowCursorMonitor, "多屏时软件坞跟随光标屏幕"),
+];
+
+const SETTINGS_SHORTCUT_TOGGLES: &[(SettingsToggleId, &str)] = &[
+    (SettingsToggleId::WinKeyLaunchpad, "Win 键呼出启动台（屏蔽开始菜单）"),
+    (SettingsToggleId::SpotlightHotkey, "Alt + Space 呼出 Spotlight 搜索"),
+    (SettingsToggleId::ClipboardEnabled, "记录剪贴板历史（自动过滤密码）"),
+];
+
+fn settings_tab_content_height_dip(tab: SettingsTab, game_blacklist_len: usize) -> f32 {
+    match tab {
+        SettingsTab::AppearanceDock => 454.0,
+        SettingsTab::TopBarScreen => 418.0,
+        SettingsTab::Shortcuts => 384.0,
+        SettingsTab::System => {
+            let count = game_blacklist_len.min(6);
+            let game_h = if count == 0 {
+                56.0
+            } else {
+                30.0 + count.div_ceil(2) as f32 * 28.0 + 8.0
+            };
+            306.0 + game_h + 16.0
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_tabs_cover_all_toggles_and_fit_compact_panel_without_scrolling() {
+        // Every single one of the 15 SettingsToggleId options must appear exactly once across the 4 tabs
+        let mut all_ids = Vec::new();
+        all_ids.extend(SETTINGS_DOCK_TOGGLES.iter().map(|&(id, _)| id));
+        all_ids.extend(SETTINGS_TOPBAR_TOGGLES.iter().map(|&(id, _)| id));
+        all_ids.extend(SETTINGS_MULTIMON_TOGGLES.iter().map(|&(id, _)| id));
+        all_ids.extend(SETTINGS_SHORTCUT_TOGGLES.iter().map(|&(id, _)| id));
+        all_ids.push(SettingsToggleId::AutoUpdate);
+        all_ids.push(SettingsToggleId::BatterySaverFps);
+
+        assert_eq!(all_ids.len(), 15, "all 15 toggle preferences must be mapped");
+        for (i, &id) in all_ids.iter().enumerate() {
+            assert!(
+                !all_ids[i + 1..].contains(&id),
+                "duplicate toggle {:?} across settings tabs",
+                id
+            );
+        }
+
+        // All 4 tabs (even with 6 fullscreen game blacklist chips) fit inside the compact fixed panel height!
+        for tab in SettingsTab::ALL {
+            let h_empty = settings_tab_content_height_dip(tab, 0);
+            let h_full = settings_tab_content_height_dip(tab, 6);
+            assert!(
+                h_empty <= SETTINGS_PANEL_H_DIP && h_full <= SETTINGS_PANEL_H_DIP,
+                "tab {:?} height ({} / {}) should fit within compact {} DIP panel",
+                tab,
+                h_empty,
+                h_full,
+                SETTINGS_PANEL_H_DIP
+            );
+        }
+    }
 }
