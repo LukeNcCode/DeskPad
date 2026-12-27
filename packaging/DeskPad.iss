@@ -1,6 +1,6 @@
 ﻿#define MyAppName "DeskPad 启动台"
 #define MyAppShortName "DeskPad"
-#define MyAppVersion "4.9.4"
+#define MyAppVersion "4.9.5"
 #define MyAppPublisher "DeskPad"
 #define MyAppExeName "deskpad.exe"
 

@@ -6878,7 +6878,7 @@ impl LiquidGlassDockInner {
 
     fn clone_windows_taskbar_into_dock(&mut self) {
         let (msg, is_err) = match self.config.clone_from_windows_taskbar() {
-            Ok(n) => {
+            Ok(stats) if stats.added > 0 => {
                 self.resolved_icon_paths.clear();
                 self.resolved_aumids.clear();
                 self.refresh_running_apps();
@@ -6886,8 +6886,14 @@ impl LiquidGlassDockInner {
                 if self.vis == DockVisibility::Shown {
                     self.request_render();
                 }
-                (format!("已克隆 {} 项（已备份原列表）", n), false)
+                let text = if stats.skipped > 0 {
+                    format!("已合并导入 {} 项（保留 {} 项已有）", stats.added, stats.skipped)
+                } else {
+                    format!("已导入 {} 项（已保留原有图标）", stats.added)
+                };
+                (text, false)
             }
+            Ok(_) => ("任务栏固定应用均已在软件坞中".to_string(), false),
             Err(e) => (e, true),
         };
         if let Some(ref mut f) = self.flyout {

@@ -482,6 +482,14 @@ impl Default for DockConfig {
     }
 }
 
+/// Result summary returned by [`DockConfig::clone_from_windows_taskbar`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskbarMergeStats {
+    pub added: usize,
+    pub skipped: usize,
+    pub total_scanned: usize,
+}
+
 impl DockConfig {
     pub fn config_path() -> PathBuf {
         let base = std::env::var_os("LOCALAPPDATA")
@@ -591,31 +599,159 @@ impl DockConfig {
         changed
     }
 
-    /// Clones the current Windows native Taskbar pinned apps (strictly READ-ONLY on Windows)
-    /// into DeskPad's isolated `DockPins\` backup and updates DeskPad's pinned list.
-    /// Automatically backs up DeskPad's previous pinned list to `dock_pins_backup.json` first.
-    pub fn clone_from_windows_taskbar(&mut self) -> Result<usize, String> {
+    /// Computes the index in `self.pinned` where the Right Pinned Zone starts (at the rightmost
+    /// user divider, excluding a leading Launchpad divider at index 0 when `show_launchpad_divider`
+    /// is false). Newly imported taskbar apps are inserted right before this split so right-zone
+    /// folders (e.g. `Downloads`) remain anchored on the right side of the Dock!
+    pub fn right_pinned_split_index(&self) -> usize {
+        let min_sep_idx = if self.show_launchpad_divider { 0 } else { 1 };
+        self.pinned
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|&(i, p)| i >= min_sep_idx && p.is_divider())
+            .map(|(i, _)| i)
+            .unwrap_or(self.pinned.len())
+    }
+
+    /// Merges `incoming` pinned apps into `self.pinned` non-destructively:
+    /// - NEVER removes or reorders apps, folders, or dividers already present in `self.pinned`.
+    /// - Deduplicates against existing pins by exact `match_key`, AUMID, live path, or same-app
+    ///   executable identity (while still keeping distinct browser PWAs / UWP apps separate).
+    /// - Inserts only genuinely new items in their original order at the end of the Left Pinned
+    ///   Zone (immediately before any trailing right-zone divider & pinned folders).
+    pub fn merge_pinned_apps_in_memory(&mut self, incoming: Vec<PinnedDockApp>) -> TaskbarMergeStats {
+        let mut insert_pos = self.right_pinned_split_index().min(self.pinned.len());
+        let mut added = 0usize;
+        let mut skipped = 0usize;
+        let mut total_scanned = 0usize;
+
+        for item in incoming {
+            if item.is_divider() {
+                continue;
+            }
+            total_scanned += 1;
+            if self.has_equivalent_pinned_app(&item) {
+                skipped += 1;
+                continue;
+            }
+            self.pinned.insert(insert_pos, item);
+            insert_pos += 1;
+            added += 1;
+        }
+
+        TaskbarMergeStats {
+            added,
+            skipped,
+            total_scanned,
+        }
+    }
+
+    /// Returns `true` if `self.pinned` already contains an entry representing the same app as `cand`.
+    fn has_equivalent_pinned_app(&self, cand: &PinnedDockApp) -> bool {
+        let cand_eff = cand.target_exe.as_deref().unwrap_or(&cand.launch_path);
+        let cand_live = crate::app_vault::resolve_live_path(cand_eff)
+            .to_string_lossy()
+            .to_lowercase();
+        let cand_aumid = normalize_aumid(cand.aumid.as_deref());
+
+        let cand_is_uwp = extract_apps_folder_aumid(&cand.launch_path).is_some();
+
+        for p in &self.pinned {
+            if p.is_divider() {
+                continue;
+            }
+            if p.match_key == cand.match_key {
+                return true;
+            }
+            let p_eff = p.target_exe.as_deref().unwrap_or(&p.launch_path);
+            let p_aumid = normalize_aumid(p.aumid.as_deref());
+            let p_is_uwp = extract_apps_folder_aumid(&p.launch_path).is_some();
+
+            // 1. Exact AUMID match -> definitely the same app (handles UWP/Store/PWAs cleanly)
+            if let (Some(pa), Some(ca)) = (p_aumid.as_deref(), cand_aumid.as_deref()) {
+                if pa == ca {
+                    return true;
+                }
+                if p_is_uwp
+                    || cand_is_uwp
+                    || aumids_are_strictly_separate(p_eff, Some(pa), cand_eff, Some(ca))
+                {
+                    continue;
+                }
+            } else if p_is_uwp
+                || cand_is_uwp
+                || aumids_are_strictly_separate(
+                    p_eff,
+                    p_aumid.as_deref(),
+                    cand_eff,
+                    cand_aumid.as_deref(),
+                )
+            {
+                // Protect Store/UWP apps (`shell:AppsFolder\`), browser PWAs (`_crx_`), and
+                // UWP hosts (`ApplicationFrameHost`) from falsely matching unrelated pins.
+                continue;
+            }
+
+            // 2. Identical live target path
+            let p_live = crate::app_vault::resolve_live_path(p_eff)
+                .to_string_lossy()
+                .to_lowercase();
+            if p_live == cand_live {
+                return true;
+            }
+
+            // 3. Same-app executable match (versioned subdirs, launcher/stub exes like Firefox/Douyin/Quark)
+            if are_same_app_exes(p_eff, p_aumid.as_deref(), cand_eff, cand_aumid.as_deref()) {
+                return true;
+            }
+            // Also handle apps like Quark where pinned `.lnk` and taskbar `.lnk` carry differing
+            // non-PWA/non-profile AUMIDs while targeting the exact same Win32 executable.
+            if p_aumid.is_some()
+                && cand_aumid.is_some()
+                && !aumids_are_strictly_separate(
+                    p_eff,
+                    p_aumid.as_deref(),
+                    cand_eff,
+                    cand_aumid.as_deref(),
+                )
+                && are_same_app_exes(p_eff, None, cand_eff, None)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Reads the current Windows native Taskbar pinned apps (strictly READ-ONLY on Windows) into
+    /// DeskPad's isolated `DockPins\` backup and **merges** any missing apps into DeskPad's Dock
+    /// WITHOUT removing existing Dock pins, folders, or dividers.
+    /// Automatically backs up DeskPad's previous pinned list to `dock_pins_backup.json` when new
+    /// items are added so the user can still revert with one click.
+    pub fn clone_from_windows_taskbar(&mut self) -> Result<TaskbarMergeStats, String> {
         let pins_dir = Self::dock_pins_dir();
         let cloned = clone_windows_pinned_taskbar_into(&pins_dir);
         if cloned.is_empty() {
             return Err("系统任务栏暂无固定应用，已保留当前列表".to_string());
-        }
-        if !self.pinned.is_empty() {
-            Self::save_snapshot(
-                &Self::pre_clone_backup_path(),
-                "pre_clone_backup",
-                &self.pinned,
-            );
         }
         Self::save_snapshot(
             &Self::taskbar_clone_backup_path(),
             "windows_taskbar_clone",
             &cloned,
         );
-        let count = cloned.len();
-        self.pinned = cloned;
-        self.save();
-        Ok(count)
+        let prev_pinned = self.pinned.clone();
+        let stats = self.merge_pinned_apps_in_memory(cloned);
+        if stats.added > 0 {
+            if !prev_pinned.is_empty() {
+                Self::save_snapshot(
+                    &Self::pre_clone_backup_path(),
+                    "pre_clone_backup",
+                    &prev_pinned,
+                );
+            }
+            self.save();
+        }
+        Ok(stats)
     }
 
     /// Restores DeskPad's independent pinned backup saved prior to the last taskbar re-clone.
@@ -2072,5 +2208,134 @@ mod tests {
         assert_eq!(cfg.hot_corners.top_left, HotCornerAction::Off);
         assert_eq!(cfg.hot_corners.top_right, HotCornerAction::Launchpad);
         assert_eq!(cfg.hot_corners.bottom_right, HotCornerAction::Off);
+    }
+
+    #[test]
+    fn taskbar_clone_merges_without_removing_existing_dock_pins_or_right_folders() {
+        let mk_app = |key: &str, name: &str, path: &str, exe: Option<&str>, aumid: Option<&str>| {
+            PinnedDockApp {
+                match_key: key.to_string(),
+                name: name.to_string(),
+                launch_path: PathBuf::from(path),
+                target_exe: exe.map(PathBuf::from),
+                aumid: aumid.map(String::from),
+                is_separator: false,
+            }
+        };
+        let mk_sep = |id: &str| PinnedDockApp {
+            match_key: format!("sep:{}", id),
+            name: "分类竖条".to_string(),
+            launch_path: PathBuf::new(),
+            target_exe: None,
+            aumid: None,
+            is_separator: true,
+        };
+
+        let mut cfg = DockConfig::default();
+        cfg.show_launchpad_divider = false;
+        cfg.pinned = vec![
+            mk_sep("leading"),
+            mk_app(
+                r"c:\program files\google\chrome\application\chrome.exe",
+                "Google Chrome",
+                r"C:\DockPins\Chrome.lnk",
+                Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+                None,
+            ),
+            // Dock-only app NOT present on Windows taskbar -> MUST stay intact!
+            mk_app(
+                r"d:\users\test\appdata\local\programs\quark\quark.exe",
+                "夸克网盘",
+                r"C:\DockPins\夸克网盘.lnk",
+                Some(r"D:\Users\test\AppData\Local\Programs\Quark\quark.exe"),
+                Some("quarkclouddrive_12345"),
+            ),
+            mk_app(
+                "aumid:microsoft.windowscalculator_8wekyb3d8bbwe!app",
+                "计算器",
+                r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+                None,
+                Some("microsoft.windowscalculator_8wekyb3d8bbwe!app"),
+            ),
+            mk_sep("right"),
+            mk_app(
+                r"c:\users\test\downloads",
+                "Downloads",
+                r"C:\Users\test\Downloads",
+                None,
+                None,
+            ),
+        ];
+
+        // Incoming Windows taskbar pins:
+        // - Chrome (already in Dock -> skip)
+        // - Quark versioned exe with different non-PWA AUMID (already in Dock -> skip)
+        // - Edge (new -> insert BEFORE right divider!)
+        // - Chrome PWA `_crx_` (distinct from plain Chrome -> insert BEFORE right divider!)
+        // - Notepad UWP (distinct from Calculator UWP -> insert BEFORE right divider!)
+        let incoming = vec![
+            mk_app(
+                r"c:\program files\google\chrome\application\chrome.exe",
+                "Chrome",
+                r"C:\DockPins\Chrome_tb.lnk",
+                Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+                None,
+            ),
+            mk_app(
+                r"d:\users\test\appdata\local\programs\quark\7.7.0.1113\quark.exe",
+                "夸克",
+                r"C:\DockPins\Quark_tb.lnk",
+                Some(r"D:\Users\test\AppData\Local\Programs\Quark\7.7.0.1113\quark.exe"),
+                Some("quark"),
+            ),
+            mk_app(
+                r"c:\program files (x86)\microsoft\edge\application\msedge.exe",
+                "Microsoft Edge",
+                r"C:\DockPins\Edge.lnk",
+                Some(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+                None,
+            ),
+            mk_app(
+                "aumid:chrome._crx_abcdef123456",
+                "YouTube PWA",
+                r"C:\DockPins\YouTube.lnk",
+                Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+                Some("chrome._crx_abcdef123456"),
+            ),
+            mk_app(
+                "aumid:microsoft.windowsnotepad_8wekyb3d8bbwe!app",
+                "记事本",
+                r"shell:AppsFolder\Microsoft.WindowsNotepad_8wekyb3d8bbwe!App",
+                None,
+                Some("microsoft.windowsnotepad_8wekyb3d8bbwe!app"),
+            ),
+        ];
+
+        let stats = cfg.merge_pinned_apps_in_memory(incoming.clone());
+        assert_eq!(stats.added, 3);
+        assert_eq!(stats.skipped, 2);
+        assert_eq!(stats.total_scanned, 5);
+
+        let names: Vec<&str> = cfg.pinned.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "分类竖条",
+                "Google Chrome",
+                "夸克网盘",
+                "计算器",
+                "Microsoft Edge",
+                "YouTube PWA",
+                "记事本",
+                "分类竖条",
+                "Downloads",
+            ]
+        );
+
+        // Second merge with same incoming list must be 100% idempotent (0 added, 5 skipped)
+        let stats2 = cfg.merge_pinned_apps_in_memory(incoming);
+        assert_eq!(stats2.added, 0);
+        assert_eq!(stats2.skipped, 5);
+        assert_eq!(cfg.pinned.len(), 9);
     }
 }
