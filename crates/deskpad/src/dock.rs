@@ -802,15 +802,19 @@ impl LiquidGlassDock {
         mon_rect.top + (30.0 * (dpi / 96.0)).round() as i32
     }
 
-    /// Synchronizes deep battery power-saver across BOTH the VSync cadence engine (`anim.rs`)
-    /// and the Liquid Glass backdrop pipeline (`liquid_glass.rs`):
-    /// - Battery + saver ON: exact integer VSync stride (e.g. 240Hz -> 120Hz) + static GDI Liquid
-    ///   Glass refraction (drops ~19 MiB full-screen DXGI mirror, zero VRAM churn on battery!).
-    /// - AC power (or saver OFF): full native refresh rate + real-time DXGI desktop refraction.
+    /// Synchronizes deep battery power-saver & integrated-GPU DWM protection across BOTH the VSync
+    /// cadence engine (`anim.rs`) and the Liquid Glass backdrop pipeline (`liquid_glass.rs`):
+    /// - Battery + saver ON: exact integer VSync stride (e.g. 240Hz -> 120Hz) + zero-handle static
+    ///   Liquid Glass refraction (drops ~19 MiB full-screen DXGI mirror, zero VRAM churn on battery!).
+    /// - Integrated GPU (Optimus / AMD hybrid laptops): automatically uses zero-handle static Liquid
+    ///   Glass so `WDA_EXCLUDEFROMCAPTURE + IDXGIOutputDuplication` NEVER forces iGPU `dwm.exe` to
+    ///   disable MPO or double-render the full 2.5K/4K screen during window minimize/restore!
+    /// - Discrete GPU on AC power: full native refresh rate + real-time 30Hz DXGI desktop refraction.
     fn sync_power_saver_mode(&mut self) {
         let eco = !self.status.plugged_in && self.config.battery_saver_dock_fps;
         anim::set_battery_power_saver(eco);
-        self.renderer.set_static_backdrop_only(eco);
+        let static_glass = eco || self.renderer.is_integrated_gpu();
+        self.renderer.set_static_backdrop_only(static_glass);
         if self.vis == DockVisibility::Shown && !self.anim_timer_fast {
             self.set_anim_timer_idle();
         }
@@ -7027,6 +7031,14 @@ unsafe extern "system" fn dock_wnd_proc(
                     let _ = KillTimer(hwnd, DOCK_THEME_DEBOUNCE_TIMER);
                     dock.theme_sync_pending = false;
                     dock.sync_adaptive_theme();
+                    // In zero-handle static glass mode (iGPU / battery eco), refresh the glass strip
+                    // ONCE quietly 420ms after window transitions finish so it always matches the
+                    // newly revealed desktop/window without ever stalling DWM mid-animation!
+                    if dock.vis == DockVisibility::Shown && dock.renderer.is_static_backdrop_only() {
+                        dock.renderer
+                            .refresh_static_backdrop(dock.win_left_px, dock.win_top_px);
+                        dock.request_render();
+                    }
                 } else if wparam.0 == DOCK_TRAY_RECOVER_TIMER {
                     let _ = KillTimer(hwnd, DOCK_TRAY_RECOVER_TIMER);
                     if !dock.is_flyout_open()

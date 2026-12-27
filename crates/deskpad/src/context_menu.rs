@@ -268,19 +268,19 @@ impl AcrylicContextMenu {
                 label, trailing, ..
             } = it
             {
-                let mut est = 30.0 + if has_any_check { 20.0 } else { 0.0 };
+                let mut est = 32.0 + if has_any_check { 20.0 } else { 0.0 };
                 for ch in label.chars() {
                     est += if ch.is_ascii() { 7.4 } else { 13.4 };
                 }
                 if let Some(t) = trailing {
-                    est += 18.0 + t.chars().count() as f32 * 8.0;
+                    est += 20.0 + measure_trailing_dip(t);
                 }
                 if est > max_w {
                     max_w = est;
                 }
             }
         }
-        self.panel_w_dip = max_w.clamp(210.0, 340.0);
+        self.panel_w_dip = max_w.clamp(210.0, 380.0);
 
         let mut y = PAD_Y;
         self.item_rects.clear();
@@ -551,11 +551,16 @@ impl AcrylicContextMenu {
                             pal.text_primary.a * alpha,
                         )
                     };
-                    let right_pad = if trailing.is_some() { 26.0 } else { 10.0 };
+                    let trailing_w = trailing.as_deref().map(measure_trailing_dip).unwrap_or(0.0);
+                    let right_pad = if trailing.is_some() {
+                        trailing_w + 16.0
+                    } else {
+                        10.0
+                    };
                     self.renderer.draw_text(
                         label,
                         &self.renderer.fmt_body,
-                        rect(text_left, r.top, r.right - right_pad, r.bottom),
+                        rect(text_left, r.top, (r.right - right_pad).max(text_left + 24.0), r.bottom),
                         text_col,
                     );
 
@@ -566,10 +571,12 @@ impl AcrylicContextMenu {
                             pal.text_muted.b,
                             pal.text_muted.a * alpha,
                         );
+                        let tr_right = r.right - 10.0;
+                        let tr_left = (tr_right - trailing_w).max(text_left);
                         self.renderer.draw_text(
                             tr,
                             &self.renderer.fmt_body_right,
-                            rect(r.right - 26.0, r.top, r.right - 8.0, r.bottom),
+                            rect(tr_left, r.top, tr_right, r.bottom),
                             tr_col,
                         );
                     }
@@ -749,5 +756,28 @@ fn apply_dwm_menu_glass(hwnd: HWND, pal: PanelPalette) {
             cb_data: std::mem::size_of::<AccentPolicy>(),
         };
         let _ = SetWindowCompositionAttribute(hwnd, &mut data);
+    }
+}
+
+/// Estimates trailing hint / shortcut width in DIPs (e.g. `"›"`, `"Alt + A"`, `"Ctrl + Shift + V"`)
+/// with enough horizontal room so right-aligned `fmt_body_right` text is never left-clipped.
+fn measure_trailing_dip(text: &str) -> f32 {
+    let mut w = 8.0f32;
+    for ch in text.chars() {
+        w += if ch.is_ascii() { 8.6 } else { 13.4 };
+    }
+    w.max(18.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trailing_shortcut_width_accommodates_full_hotkey_labels_without_clipping() {
+        assert!(measure_trailing_dip("›") >= 18.0);
+        // "Alt + A" is 7 ASCII chars (~68 DIP); old hardcoded 18 DIP clipped "Alt " into "+ A"!
+        assert!(measure_trailing_dip("Alt + A") >= 64.0);
+        assert!(measure_trailing_dip("Ctrl + Shift + A") >= 140.0);
     }
 }

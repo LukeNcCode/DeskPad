@@ -3,8 +3,8 @@ use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::{Mutex, OnceLock, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use windows::core::{PCWSTR, w};
@@ -83,6 +83,9 @@ pub struct UpdateSnapshot {
     pub phase: UpdatePhase,
     /// Preferred mirror prefix remembered from the last successful metadata fetch.
     pub preferred_prefix: Option<String>,
+    /// Timestamp of the last completed release metadata fetch (used to avoid installing stale
+    /// intermediate versions when the user clicks "立即更新" hours after an earlier check!).
+    pub checked_at: Option<Instant>,
 }
 
 impl Default for UpdateSnapshot {
@@ -90,6 +93,7 @@ impl Default for UpdateSnapshot {
         Self {
             phase: UpdatePhase::Idle,
             preferred_prefix: None,
+            checked_at: None,
         }
     }
 }
@@ -162,10 +166,22 @@ pub fn get_snapshot() -> UpdateSnapshot {
 }
 
 fn update_phase(notify_hwnd: HWND, phase: UpdatePhase, preferred_prefix: Option<String>) {
+    update_phase_with_time(notify_hwnd, phase, preferred_prefix, false);
+}
+
+fn update_phase_with_time(
+    notify_hwnd: HWND,
+    phase: UpdatePhase,
+    preferred_prefix: Option<String>,
+    mark_checked_now: bool,
+) {
     if let Ok(mut g) = state_cell().lock() {
         g.phase = phase;
         if let Some(pref) = preferred_prefix {
             g.preferred_prefix = Some(pref);
+        }
+        if mark_checked_now {
+            g.checked_at = Some(Instant::now());
         }
     }
     notify(notify_hwnd);
@@ -225,7 +241,7 @@ pub fn check_for_updates_async(notify_hwnd: HWND, silent: bool) {
         match fetch_latest_release() {
             Ok((rel, node_name, prefix)) => {
                 if is_newer_version(CURRENT_VERSION, &rel.version) {
-                    update_phase(
+                    update_phase_with_time(
                         hwnd,
                         UpdatePhase::Available {
                             version: rel.version,
@@ -235,9 +251,10 @@ pub fn check_for_updates_async(notify_hwnd: HWND, silent: bool) {
                             via_node: node_name,
                         },
                         Some(prefix),
+                        true,
                     );
                 } else if !silent {
-                    update_phase(hwnd, UpdatePhase::UpToDate, Some(prefix));
+                    update_phase_with_time(hwnd, UpdatePhase::UpToDate, Some(prefix), true);
                 } else {
                     // Silent check found we are up-to-date: leave UI clean or confirm up-to-date
                     if let Ok(mut g) = state_cell().lock() {
@@ -245,6 +262,7 @@ pub fn check_for_updates_async(notify_hwnd: HWND, silent: bool) {
                             g.phase = UpdatePhase::UpToDate;
                         }
                         g.preferred_prefix = Some(prefix);
+                        g.checked_at = Some(Instant::now());
                     }
                     notify(hwnd);
                 }
@@ -259,15 +277,22 @@ pub fn check_for_updates_async(notify_hwnd: HWND, silent: bool) {
     });
 }
 
-/// Downloads the discovered installer via built-in China acceleration nodes (with PE header & size
-/// verification + automatic multi-node failover) and launches the Inno Setup installer cleanly.
+/// Downloads the ABSOLUTE LATEST installer via built-in China acceleration nodes (with PE header &
+/// size verification + automatic multi-node failover) and launches the Inno Setup installer cleanly.
+/// Always verifies against live release metadata if the cached check is >15s old so users NEVER
+/// step through intermediate versions one-by-one!
 pub fn download_and_install_async(notify_hwnd: HWND) {
     let snap = get_snapshot();
+    let check_is_stale = snap
+        .checked_at
+        .map(|t| t.elapsed() > Duration::from_secs(15))
+        .unwrap_or(true);
+
     match snap.phase {
         UpdatePhase::ReadyToInstall {
             version,
             installer_path,
-        } if installer_path.exists() => {
+        } if installer_path.exists() && !check_is_stale => {
             update_phase(
                 notify_hwnd,
                 UpdatePhase::Installing {
@@ -284,12 +309,9 @@ pub fn download_and_install_async(notify_hwnd: HWND) {
             }
             return;
         }
-        UpdatePhase::Available {
+        UpdatePhase::ReadyToInstall {
             version,
-            download_url,
-            asset_name,
-            size_bytes,
-            ..
+            installer_path,
         } => {
             if IN_FLIGHT
                 .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -301,42 +323,141 @@ pub fn download_and_install_async(notify_hwnd: HWND) {
             let raw_hwnd = notify_hwnd.0 as isize;
             std::thread::spawn(move || {
                 let hwnd = HWND(raw_hwnd as *mut _);
-                match download_installer_with_mirrors(
+                // Re-check live releases before launching a cached older `.exe` so we jump straight to latest!
+                if let Ok((fresh, _node, fresh_pref)) = fetch_latest_release() {
+                    if is_newer_version(&version, &fresh.version) {
+                        run_download_and_launch(
+                            hwnd,
+                            &fresh.version,
+                            &fresh.download_url,
+                            &fresh.asset_name,
+                            fresh.size_bytes,
+                            Some(fresh_pref.as_str()),
+                        );
+                        IN_FLIGHT.store(false, Ordering::SeqCst);
+                        return;
+                    }
+                }
+                if installer_path.exists() {
+                    update_phase(
+                        hwnd,
+                        UpdatePhase::Installing {
+                            version: version.clone(),
+                        },
+                        None,
+                    );
+                    if !launch_installer(&installer_path) {
+                        update_phase(
+                            hwnd,
+                            UpdatePhase::Error("启动安装程序失败，请重试".to_string()),
+                            None,
+                        );
+                    }
+                } else if let Ok((fresh, _node, fresh_pref)) = fetch_latest_release() {
+                    run_download_and_launch(
+                        hwnd,
+                        &fresh.version,
+                        &fresh.download_url,
+                        &fresh.asset_name,
+                        fresh.size_bytes,
+                        Some(fresh_pref.as_str()).or(preferred.as_deref()),
+                    );
+                } else {
+                    update_phase(
+                        hwnd,
+                        UpdatePhase::Error("安装包已失效，请重新检查更新".to_string()),
+                        None,
+                    );
+                }
+                IN_FLIGHT.store(false, Ordering::SeqCst);
+            });
+        }
+        UpdatePhase::Available {
+            mut version,
+            mut download_url,
+            mut asset_name,
+            mut size_bytes,
+            ..
+        } => {
+            if IN_FLIGHT
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return;
+            }
+            let mut preferred = snap.preferred_prefix.clone();
+            let raw_hwnd = notify_hwnd.0 as isize;
+            std::thread::spawn(move || {
+                let hwnd = HWND(raw_hwnd as *mut _);
+                // If cached Available metadata is >15s old, do a fast parallel refresh so clicking
+                // "立即更新" jumps straight to the newest published version in a single install!
+                if check_is_stale {
+                    update_phase(hwnd, UpdatePhase::Checking, None);
+                    if let Ok((fresh, _node, fresh_pref)) = fetch_latest_release() {
+                        if is_newer_version(&version, &fresh.version) {
+                            version = fresh.version;
+                            download_url = fresh.download_url;
+                            asset_name = fresh.asset_name;
+                            size_bytes = fresh.size_bytes;
+                            preferred = Some(fresh_pref);
+                        }
+                    }
+                }
+                run_download_and_launch(
                     hwnd,
                     &version,
                     &download_url,
                     &asset_name,
                     size_bytes,
                     preferred.as_deref(),
-                ) {
-                    Ok(installer_path) => {
-                        update_phase(
-                            hwnd,
-                            UpdatePhase::Installing {
-                                version: version.clone(),
-                            },
-                            None,
-                        );
-                        if !launch_installer(&installer_path) {
-                            update_phase(
-                                hwnd,
-                                UpdatePhase::ReadyToInstall {
-                                    version,
-                                    installer_path,
-                                },
-                                None,
-                            );
-                        }
-                    }
-                    Err(err) => {
-                        update_phase(hwnd, UpdatePhase::Error(err), None);
-                    }
-                }
+                );
                 IN_FLIGHT.store(false, Ordering::SeqCst);
             });
         }
         _ => {
             check_for_updates_async(notify_hwnd, false);
+        }
+    }
+}
+
+fn run_download_and_launch(
+    hwnd: HWND,
+    version: &str,
+    download_url: &str,
+    asset_name: &str,
+    size_bytes: u64,
+    preferred: Option<&str>,
+) {
+    match download_installer_with_mirrors(
+        hwnd,
+        version,
+        download_url,
+        asset_name,
+        size_bytes,
+        preferred,
+    ) {
+        Ok(installer_path) => {
+            update_phase_with_time(
+                hwnd,
+                UpdatePhase::Installing {
+                    version: version.to_string(),
+                },
+                None,
+                true,
+            );
+            if !launch_installer(&installer_path) {
+                update_phase(
+                    hwnd,
+                    UpdatePhase::ReadyToInstall {
+                        version: version.to_string(),
+                        installer_path,
+                    },
+                    None,
+                );
+            }
+        }
+        Err(err) => {
+            update_phase(hwnd, UpdatePhase::Error(err), None);
         }
     }
 }
@@ -381,9 +502,7 @@ fn build_mirrored_url(prefix: &str, raw_url: &str) -> String {
     }
 }
 
-fn parse_release_json(body: &str) -> Result<ReleaseInfo, String> {
-    let parsed: GhReleaseJson =
-        serde_json::from_str(body).map_err(|_| "更新信息格式无效".to_string())?;
+fn extract_release_info(parsed: &GhReleaseJson) -> Result<ReleaseInfo, String> {
     if parsed.draft || parsed.prerelease {
         return Err("暂无正式版发布".to_string());
     }
@@ -420,27 +539,141 @@ fn parse_release_json(body: &str) -> Result<ReleaseInfo, String> {
     })
 }
 
+/// Parses either a single GitHub Release JSON object (`/releases/latest`) OR an array of releases
+/// (`/releases?per_page=10`), always returning the strictly highest non-draft, non-prerelease
+/// semver release that carries an `.exe` setup installer.
+fn parse_release_json(body: &str) -> Result<ReleaseInfo, String> {
+    let trimmed = body.trim_start();
+    if trimmed.starts_with('[') {
+        let list: Vec<GhReleaseJson> =
+            serde_json::from_str(trimmed).map_err(|_| "更新信息格式无效".to_string())?;
+        let mut best: Option<(ReleaseInfo, (u32, u32, u32))> = None;
+        for item in &list {
+            if let Ok(info) = extract_release_info(item) {
+                if let Some(sv) = parse_semver(&info.version) {
+                    let take = best.as_ref().map(|(_, bsv)| sv > *bsv).unwrap_or(true);
+                    if take {
+                        best = Some((info, sv));
+                    }
+                }
+            }
+        }
+        best.map(|(info, _)| info)
+            .ok_or_else(|| "暂无可用正式版安装包".to_string())
+    } else {
+        let parsed: GhReleaseJson =
+            serde_json::from_str(trimmed).map_err(|_| "更新信息格式无效".to_string())?;
+        extract_release_info(&parsed)
+    }
+}
+
+/// Picks the strictly highest semver release across all responding mirror/direct nodes, so a stale
+/// CDN edge cache (e.g. returning `v4.9.0` while `v4.9.2` is live) can NEVER force step-by-step
+/// upgrades! Ties break by preferring earlier `node_idx` (China acceleration nodes first).
+fn select_highest_release(
+    candidates: Vec<(ReleaseInfo, String, String, usize)>,
+) -> Option<(ReleaseInfo, String, String)> {
+    candidates
+        .into_iter()
+        .filter_map(|(info, node, pref, idx)| {
+            let sv = parse_semver(&info.version)?;
+            Some((sv, idx, info, node, pref))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)))
+        .map(|(_, _, info, node, pref)| (info, node, pref))
+}
+
+enum NodeProbeOutcome {
+    Found(ReleaseInfo, String, String, usize),
+    HttpError(u32),
+    NetworkError,
+}
+
 fn fetch_latest_release() -> Result<(ReleaseInfo, String, String), String> {
-    let api_url = format!("https://api.github.com/repos/{}/releases/latest", GITHUB_REPO);
+    // Unique cache-busting timestamp defeats Cloudflare / EdgeOne / gh-proxy stale edge caches!
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let list_api_url = format!(
+        "https://api.github.com/repos/{}/releases?per_page=10&_t={}",
+        GITHUB_REPO, ts
+    );
+    let latest_api_url = format!(
+        "https://api.github.com/repos/{}/releases/latest?_t={}",
+        GITHUB_REPO, ts
+    );
+
+    // Query ALL acceleration nodes + GitHub Direct IN PARALLEL and pick the strictly highest semver
+    // across all responses (typically finishes in 0.5-2.0s and guarantees 1-hop jump to latest!).
+    let (tx, rx) = mpsc::channel::<NodeProbeOutcome>();
+    let total_nodes = API_MIRROR_NODES.len();
+    for (idx, &(node_name, prefix)) in API_MIRROR_NODES.iter().enumerate() {
+        let tx = tx.clone();
+        let list_url = build_mirrored_url(prefix, &list_api_url);
+        let latest_url = build_mirrored_url(prefix, &latest_api_url);
+        std::thread::spawn(move || {
+            let outcome = match winhttp_get_text(&list_url, 4500) {
+                Ok((200, body)) => match parse_release_json(&body) {
+                    Ok(info) => {
+                        NodeProbeOutcome::Found(info, node_name.to_string(), prefix.to_string(), idx)
+                    }
+                    Err(_) => match winhttp_get_text(&latest_url, 3500) {
+                        Ok((200, body2)) => match parse_release_json(&body2) {
+                            Ok(info) => NodeProbeOutcome::Found(
+                                info,
+                                node_name.to_string(),
+                                prefix.to_string(),
+                                idx,
+                            ),
+                            Err(_) => NodeProbeOutcome::NetworkError,
+                        },
+                        Ok((code, _)) => NodeProbeOutcome::HttpError(code),
+                        Err(()) => NodeProbeOutcome::NetworkError,
+                    },
+                },
+                Ok((code, _)) => match winhttp_get_text(&latest_url, 3500) {
+                    Ok((200, body2)) => match parse_release_json(&body2) {
+                        Ok(info) => NodeProbeOutcome::Found(
+                            info,
+                            node_name.to_string(),
+                            prefix.to_string(),
+                            idx,
+                        ),
+                        Err(_) => NodeProbeOutcome::HttpError(code),
+                    },
+                    Ok((code2, _)) => NodeProbeOutcome::HttpError(code2),
+                    Err(()) => NodeProbeOutcome::HttpError(code),
+                },
+                Err(()) => NodeProbeOutcome::NetworkError,
+            };
+            let _ = tx.send(outcome);
+        });
+    }
+    drop(tx);
+
+    let deadline = Instant::now() + Duration::from_millis(5500);
+    let mut found = Vec::with_capacity(total_nodes);
     let mut saw_404 = false;
     let mut saw_rate_limit = false;
 
-    for &(node_name, prefix) in API_MIRROR_NODES {
-        let target = build_mirrored_url(prefix, &api_url);
-        match winhttp_get_text(&target, 6000) {
-            Ok((200, body)) => {
-                if let Ok(info) = parse_release_json(&body) {
-                    return Ok((info, node_name.to_string(), prefix.to_string()));
-                }
+    for _ in 0..total_nodes {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        match rx.recv_timeout(rem) {
+            Ok(NodeProbeOutcome::Found(info, node, pref, idx)) => {
+                found.push((info, node, pref, idx));
             }
-            Ok((404, _)) => {
-                saw_404 = true;
-            }
-            Ok((403 | 429, _)) => {
-                saw_rate_limit = true;
-            }
-            _ => {}
+            Ok(NodeProbeOutcome::HttpError(404)) => saw_404 = true,
+            Ok(NodeProbeOutcome::HttpError(403 | 429)) => saw_rate_limit = true,
+            Ok(_) => {}
+            Err(_) => break,
         }
+    }
+
+    if let Some(best) = select_highest_release(found) {
+        return Ok(best);
     }
 
     if saw_404 {
@@ -632,9 +865,12 @@ fn open_winhttp_request(
     let ua_w = to_wide_nul(&format!("DeskPad/{}", CURRENT_VERSION));
     let host_w = to_wide_nul(&host);
     let path_w = to_wide_nul(&path);
-    let headers_w: Vec<u16> = format!("Accept: {}\r\n", accept_header)
-        .encode_utf16()
-        .collect();
+    let headers_w: Vec<u16> = format!(
+        "Accept: {}\r\nCache-Control: no-cache, no-store\r\nPragma: no-cache\r\n",
+        accept_header
+    )
+    .encode_utf16()
+    .collect();
 
     unsafe {
         let access = if use_auto_proxy {
@@ -919,5 +1155,61 @@ mod tests {
             parse_http_url("http://127.0.0.1:7897/test"),
             Some((false, "127.0.0.1".to_string(), 7897, "/test".to_string()))
         );
+    }
+
+    #[test]
+    fn parses_releases_array_and_picks_strictly_highest_release_over_stale_mirrors() {
+        let list_json = r#"[
+            {
+                "tag_name": "v5.0.0",
+                "draft": true,
+                "prerelease": false,
+                "assets": [{"name": "DeskPad-Setup-5.0.0.exe", "browser_download_url": "https://example.com/5.0.0.exe", "size": 3000000}]
+            },
+            {
+                "tag_name": "v4.9.5-beta.1",
+                "draft": false,
+                "prerelease": true,
+                "assets": [{"name": "DeskPad-Setup-4.9.5.exe", "browser_download_url": "https://example.com/4.9.5.exe", "size": 3000000}]
+            },
+            {
+                "tag_name": "v4.9.1",
+                "draft": false,
+                "prerelease": false,
+                "assets": [{"name": "DeskPad-Setup-4.9.1.exe", "browser_download_url": "https://example.com/4.9.1.exe", "size": 3189783}]
+            },
+            {
+                "tag_name": "v4.9.3",
+                "draft": false,
+                "prerelease": false,
+                "assets": [{"name": "DeskPad-Setup-4.9.3.exe", "browser_download_url": "https://example.com/4.9.3.exe", "size": 3192000}]
+            },
+            {
+                "tag_name": "v4.9.2",
+                "draft": false,
+                "prerelease": false,
+                "assets": [{"name": "DeskPad-Setup-4.9.2.exe", "browser_download_url": "https://example.com/4.9.2.exe", "size": 3190944}]
+            }
+        ]"#;
+        let highest = parse_release_json(list_json).expect("releases array must pick highest stable release");
+        assert_eq!(highest.version, "4.9.3");
+
+        let mk = |ver: &str| ReleaseInfo {
+            version: ver.to_string(),
+            asset_name: format!("DeskPad-Setup-{ver}.exe"),
+            download_url: format!("https://github.com/LukeNcCode/DeskPad/releases/download/v{ver}/DeskPad-Setup-{ver}.exe"),
+            size_bytes: 3_190_000,
+        };
+        // Stale mirror 0 returns 4.9.0, stale mirror 1 returns 4.9.1, fresh mirror 2 & direct return 4.9.3
+        // -> must jump straight to 4.9.3 AND prefer fast China mirror 2 over direct on tie!
+        let picked = select_highest_release(vec![
+            (mk("4.9.0"), "GH-Proxy 加速".into(), "https://gh-proxy.com/".into(), 0),
+            (mk("4.9.1"), "GH-Proxy 备用".into(), "https://gh-proxy.org/".into(), 1),
+            (mk("4.9.3"), "GitHub 直连".into(), "".into(), 4),
+            (mk("4.9.3"), "GH-Proxy 香港".into(), "https://hk.gh-proxy.com/".into(), 2),
+        ])
+        .expect("must select a release");
+        assert_eq!(picked.0.version, "4.9.3");
+        assert_eq!(picked.1, "GH-Proxy 香港");
     }
 }

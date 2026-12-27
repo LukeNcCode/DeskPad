@@ -281,6 +281,7 @@ pub struct SharedGpuContext {
     pub d3d_device: ID3D11Device,
     pub d3d_ctx: ID3D11DeviceContext,
     pub adapter: IDXGIAdapter,
+    pub is_integrated_gpu: bool,
     pub dxgi_factory: IDXGIFactory2,
     pub d2d_factory: ID2D1Factory1,
     pub d2d_device: ID2D1Device,
@@ -336,6 +337,24 @@ fn pick_primary_display_adapter() -> Option<IDXGIAdapter> {
         }
         fallback
     }
+}
+
+/// Classifies whether the display-owning DXGI adapter is a shared-memory integrated GPU
+/// (e.g. Intel UHD/Iris/Arc iGPU or AMD Radeon 680M/780M/890M APU in hybrid/Optimus laptops)
+/// rather than a discrete GPU (NVIDIA RTX, AMD RX, Intel Arc dGPU with dedicated VRAM).
+fn classify_integrated_gpu(
+    vendor_id: u32,
+    dedicated_vram_bytes: usize,
+    shared_mem_bytes: usize,
+) -> bool {
+    const GIB: usize = 1024 * 1024 * 1024;
+    const MIB_768: usize = 768 * 1024 * 1024;
+    // Intel (0x8086), AMD (0x1002), Qualcomm/ARM (0x5143 / 0x4D4F) integrated GPUs report
+    // <= 512 MiB dedicated VRAM while sharing system RAM; discrete GPUs report >= 2 GiB VRAM.
+    if matches!(vendor_id, 0x8086 | 0x1002 | 0x5143 | 0x4D4F) && dedicated_vram_bytes < GIB {
+        return true;
+    }
+    dedicated_vram_bytes < MIB_768 && shared_mem_bytes > dedicated_vram_bytes
 }
 
 /// Exponential retry backoff for `IDXGIOutput1::DuplicateOutput` failures so transient MPO / UAC
@@ -402,6 +421,16 @@ impl SharedGpuContext {
             let d3d_ctx = d3d_ctx.unwrap();
             let dxgi_device: IDXGIDevice = d3d_device.cast()?;
             let adapter = dxgi_device.GetAdapter()?;
+            let is_integrated_gpu = adapter
+                .GetDesc()
+                .map(|d| {
+                    classify_integrated_gpu(
+                        d.VendorId,
+                        d.DedicatedVideoMemory,
+                        d.SharedSystemMemory,
+                    )
+                })
+                .unwrap_or(false);
             let dxgi_factory: IDXGIFactory2 = adapter.GetParent()?;
             let dcomp_device: IDCompositionDesktopDevice = DCompositionCreateDevice3(&dxgi_device)?;
             let d2d_factory: ID2D1Factory1 =
@@ -462,6 +491,7 @@ impl SharedGpuContext {
                 d3d_device,
                 d3d_ctx,
                 adapter,
+                is_integrated_gpu,
                 dxgi_factory,
                 d2d_factory,
                 d2d_device,
@@ -499,6 +529,7 @@ pub struct LiquidGlassRenderer {
     dupl: Option<IDXGIOutputDuplication>,
     dupl_deferred: bool,
     static_backdrop_only: bool,
+    is_integrated_gpu: bool,
     dupl_failed: bool,
     dupl_fail_streak: u8,
     dupl_retry_at: Option<Instant>,
@@ -702,6 +733,7 @@ impl LiquidGlassRenderer {
                 dupl: None,
                 dupl_deferred: false,
                 static_backdrop_only: false,
+                is_integrated_gpu: shared.is_integrated_gpu,
                 dupl_failed: false,
                 dupl_fail_streak: 0,
                 dupl_retry_at: None,
@@ -1074,7 +1106,23 @@ impl LiquidGlassRenderer {
         self.last_blur_scale = bs;
     }
 
-    /// Enables or disables battery eco static-backdrop mode:
+    pub fn is_integrated_gpu(&self) -> bool {
+        self.is_integrated_gpu
+    }
+
+    pub fn is_static_backdrop_only(&self) -> bool {
+        self.static_backdrop_only
+    }
+
+    /// Quietly refreshes the single-frame Liquid Glass backdrop once after a window transition
+    /// settles (used in zero-handle static glass mode on iGPU / battery eco so DWM keeps MPO!).
+    pub fn refresh_static_backdrop(&mut self, win_left: i32, win_top: i32) {
+        if self.static_backdrop_only {
+            self.capture_gdi_fallback(win_left, win_top);
+        }
+    }
+
+    /// Enables or disables battery eco / iGPU zero-handle static-backdrop mode:
     /// - When `true` (laptop on battery with power-saver ON): immediately drops the ~19 MiB
     ///   full-screen `IDXGIOutputDuplication` mirror while keeping the single-frame GDI Liquid
     ///   Glass refraction + cached blur pyramid 100% intact (ZERO `+19 MiB` VRAM churn!).
@@ -2074,5 +2122,21 @@ mod tests {
         assert_eq!(duplication_retry_backoff_ms(20), 10_000);
         // Live display adapter probe must succeed cleanly on desktop Windows
         assert!(pick_primary_display_adapter().is_some());
+    }
+
+    #[test]
+    fn classifies_integrated_igpus_vs_discrete_gpus_accurately() {
+        const MIB: usize = 1024 * 1024;
+        const GIB: usize = 1024 * MIB;
+        // Intel UHD/Iris/Arc iGPU (128 MiB dedicated, 16 GiB shared) -> integrated
+        assert!(classify_integrated_gpu(0x8086, 128 * MIB, 16 * GIB));
+        // AMD Radeon 680M/780M/890M iGPU (512 MiB dedicated, 16 GiB shared) -> integrated
+        assert!(classify_integrated_gpu(0x1002, 512 * MIB, 16 * GIB));
+        // NVIDIA RTX 4070 Laptop / Desktop (8 GiB dedicated) -> discrete
+        assert!(!classify_integrated_gpu(0x10DE, 8 * GIB, 16 * GIB));
+        // AMD RX 7800 XT (16 GiB dedicated) -> discrete
+        assert!(!classify_integrated_gpu(0x1002, 16 * GIB, 16 * GIB));
+        // Intel Arc A770 dGPU (16 GiB dedicated) -> discrete
+        assert!(!classify_integrated_gpu(0x8086, 16 * GIB, 16 * GIB));
     }
 }
