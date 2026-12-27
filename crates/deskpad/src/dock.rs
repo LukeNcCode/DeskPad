@@ -31,11 +31,12 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentProcessId;
-use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, HOT_KEY_MODIFIERS, MOD_ALT, MOD_NOREPEAT, RegisterHotKey,
-    ReleaseCapture, SetCapture, UnregisterHotKey, VK_CONTROL, VK_LBUTTON, VK_RBUTTON, VK_SPACE,
+    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey,
+    VK_CONTROL, VK_LBUTTON, VK_RBUTTON, VK_SPACE,
 };
 use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, HDROP,
@@ -385,7 +386,11 @@ struct LiquidGlassDockInner {
     trash_icons_loaded: bool,
     picked_folder_slot: Arc<Mutex<Option<PathBuf>>>,
     mouse_dip: (f32, f32),
-    last_render_mouse_dip: (f32, f32),
+    mouse_glow_pos: (f32, f32),
+    mouse_glow: f32,
+    mouse_glow_target: f32,
+    mouse_sweep_active_until: Option<Instant>,
+    tracking_mouse_leave: bool,
     drag: Option<DockDrag>,
 
     // macOS-style two-stage fullscreen edge detection (0 global hooks, anti-cheat safe)
@@ -714,7 +719,11 @@ impl LiquidGlassDock {
                     trash_icons_loaded: false,
                     picked_folder_slot: Arc::new(Mutex::new(None)),
                     mouse_dip: (-1000.0, -1000.0),
-                    last_render_mouse_dip: (-1000.0, -1000.0),
+                    mouse_glow_pos: (-1000.0, -1000.0),
+                    mouse_glow: 0.0,
+                    mouse_glow_target: 0.0,
+                    mouse_sweep_active_until: None,
+                    tracking_mouse_leave: false,
                     drag: None,
                     fs_arm_since: None,
                     fs_first_tap_at: None,
@@ -2081,6 +2090,12 @@ impl LiquidGlassDockInner {
         self.fs_first_tap_at = None;
         self.fs_lifted_since_tap = false;
         self.hover = None;
+        self.mouse_dip = (-1000.0, -1000.0);
+        self.mouse_glow_pos = (-1000.0, -1000.0);
+        self.mouse_glow = 0.0;
+        self.mouse_glow_target = 0.0;
+        self.mouse_sweep_active_until = None;
+        self.tracking_mouse_leave = false;
         self.stop_anim_timer();
         self.renderer.set_visual_slide(0.0, 0.0);
         unsafe {
@@ -3510,6 +3525,9 @@ impl LiquidGlassDockInner {
             self.fs_arm_since = None;
             self.fs_first_tap_at = None;
             self.fs_lifted_since_tap = false;
+            if self.sync_cursor_sweep_from_point(pt) {
+                self.start_anim_timer();
+            }
             if self.config.dock_follow_cursor_monitor
                 && target_mon.rect != self.mon_rect
                 && at_normal_bottom
@@ -3919,7 +3937,49 @@ impl LiquidGlassDockInner {
             return;
         }
 
-        // 5. True 2nd-order tactile hover lift & plush click bounce springs ("轻微上浮高亮")
+        // 5. True 2nd-order tactile hover lift, click bounce springs, AND continuous Liquid Glass cursor sweep
+        if self.vis == DockVisibility::Shown {
+            let mut pt = POINT::default();
+            if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                let _ = self.sync_cursor_sweep_from_point(pt);
+            }
+        } else {
+            self.mouse_glow_target = 0.0;
+        }
+
+        let glow_diff = self.mouse_glow_target - self.mouse_glow;
+        if glow_diff.abs() > 0.0025 {
+            let rate = if glow_diff > 0.0 { 15.0 } else { 10.5 };
+            let k = 1.0 - (-rate * dt).exp();
+            self.mouse_glow = (self.mouse_glow + glow_diff * k).clamp(0.0, 1.0);
+            content_dirty = true;
+        } else if (self.mouse_glow - self.mouse_glow_target).abs() > 1e-6 {
+            self.mouse_glow = self.mouse_glow_target;
+            content_dirty = true;
+        }
+
+        if self.mouse_glow > 0.0025 && self.mouse_glow_target > 0.0025 {
+            let dx = self.mouse_dip.0 - self.mouse_glow_pos.0;
+            let dy = self.mouse_dip.1 - self.mouse_glow_pos.1;
+            let dist = dx.hypot(dy);
+            if dist > 0.35 {
+                let pos_k = 1.0 - (-28.0 * dt).exp();
+                self.mouse_glow_pos.0 += dx * pos_k;
+                self.mouse_glow_pos.1 += dy * pos_k;
+                content_dirty = true;
+            } else if dist > 1e-4 {
+                self.mouse_glow_pos = self.mouse_dip;
+                content_dirty = true;
+            }
+        }
+        let sweep_keep_fast = self
+            .mouse_sweep_active_until
+            .map(|until| now < until && self.mouse_glow_target > 0.0025)
+            .unwrap_or(false);
+        if !sweep_keep_fast {
+            self.mouse_sweep_active_until = None;
+        }
+
         let target_lp = if self.hover == Some(HitZone::Launchpad) {
             1.0
         } else {
@@ -4043,9 +4103,45 @@ impl LiquidGlassDockInner {
             if content_dirty || self.needs_render || bg_changed {
                 self.render_frame();
             }
-            if !slide_moving && !content_dirty && self.vis == DockVisibility::Shown && self.drag.is_none() {
+            if !slide_moving
+                && !content_dirty
+                && !sweep_keep_fast
+                && self.vis == DockVisibility::Shown
+                && self.drag.is_none()
+            {
                 self.set_anim_timer_idle();
             }
+        }
+    }
+
+    fn sync_cursor_sweep_from_point(&mut self, pt: POINT) -> bool {
+        let scale = (self.dpi / 96.0).max(0.5);
+        let cx = (pt.x - self.win_left_px) as f32 / scale;
+        let cy = (pt.y - self.win_top_px) as f32 / scale;
+        let layout = self.compute_layout(0.0);
+        let (_, target) = dock_cursor_proximity((cx, cy), layout.pill, self.pill_radius_dip());
+
+        let prev_pos = self.mouse_dip;
+        let moved = (cx - prev_pos.0).hypot(cy - prev_pos.1) > 0.75;
+        if target > 0.0025 {
+            if self.mouse_glow <= 0.003 {
+                // Waking from zero: place the light right at the cursor so it blooms in place
+                self.mouse_glow_pos = (cx, cy);
+            }
+            self.mouse_dip = (cx, cy);
+            self.mouse_glow_target = target;
+            if moved {
+                self.mouse_sweep_active_until = Some(Instant::now() + Duration::from_millis(180));
+            }
+            moved
+                || (self.mouse_glow_target - self.mouse_glow).abs() > 0.003
+                || (self.mouse_dip.0 - self.mouse_glow_pos.0)
+                    .hypot(self.mouse_dip.1 - self.mouse_glow_pos.1)
+                    > 0.5
+        } else {
+            // Keep `mouse_glow_pos` in place so fade-out dissolves smoothly without jumping!
+            self.mouse_glow_target = 0.0;
+            self.mouse_glow > 0.0025
         }
     }
 
@@ -4055,17 +4151,17 @@ impl LiquidGlassDockInner {
         }
         self.needs_render = false;
         self.last_render = Instant::now();
-        self.last_render_mouse_dip = self.mouse_dip;
         // Always draw resting Dock at slide_y=0, alpha=1; hardware DComp handles slide-in/out!
         let alpha = 1.0f32;
         let layout = self.compute_layout(0.0);
 
         // Pass 1: Real-time HLSL Liquid Glass Refraction + Dispersion + Specular capsule
-        self.renderer.begin_liquid_glass_frame(
+        self.renderer.begin_liquid_glass_frame_with_glow(
             layout.pill,
             self.pill_radius_dip(),
             alpha,
-            self.mouse_dip,
+            self.mouse_glow_pos,
+            self.mouse_glow,
         );
 
         // Pass 2: Direct2D foreground icons, indicators & minimalist status zone
@@ -4812,7 +4908,29 @@ impl LiquidGlassDockInner {
     }
 
     fn on_mouse_move(&mut self, x: f32, y: f32) {
+        let layout_for_prox = self.compute_layout(0.0);
+        let (_, target_glow) =
+            dock_cursor_proximity((x, y), layout_for_prox.pill, self.pill_radius_dip());
+        if self.mouse_glow <= 0.003 && target_glow > 0.0025 {
+            self.mouse_glow_pos = (x, y);
+        }
         self.mouse_dip = (x, y);
+        self.mouse_glow_target = target_glow;
+        if target_glow > 0.0025 {
+            self.mouse_sweep_active_until = Some(Instant::now() + Duration::from_millis(180));
+        }
+        if !self.tracking_mouse_leave {
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: self.dock_hwnd,
+                dwHoverTime: 0,
+            };
+            unsafe {
+                let _ = TrackMouseEvent(&mut tme);
+            }
+            self.tracking_mouse_leave = true;
+        }
         // Smooth mid-flight interruption: if the user moves directly back onto the Dock pill while hiding, bounce it smoothly back up!
         if self.vis == DockVisibility::Hiding && self.hit_test(x, y).is_some() {
             self.show_dock();
@@ -5185,11 +5303,34 @@ impl LiquidGlassDockInner {
             }
             self.start_anim_timer();
         }
-        let mouse_moved = (x - self.last_render_mouse_dip.0)
-            .hypot(y - self.last_render_mouse_dip.1)
-            >= 6.0;
-        if hover_changed || mouse_moved {
-            self.request_render();
+        let glow_needs_step = (self.mouse_glow_target - self.mouse_glow).abs() > 0.003
+            || (self.mouse_glow_target > 0.0025
+                && (x - self.mouse_glow_pos.0).hypot(y - self.mouse_glow_pos.1) >= 0.8);
+        if hover_changed {
+            self.needs_render = true;
+            self.start_anim_timer();
+        } else if glow_needs_step {
+            self.start_anim_timer();
+        }
+    }
+
+    fn on_mouse_leave(&mut self) {
+        self.tracking_mouse_leave = false;
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+            let _ = self.sync_cursor_sweep_from_point(pt);
+        } else {
+            self.mouse_glow_target = 0.0;
+        }
+        if self.drag.is_none() {
+            if self.hover.is_some() {
+                self.hover = None;
+                self.hover_since = None;
+            }
+            if self.preview.visible && !self.cursor_in_preview_window() {
+                self.hide_preview();
+            }
+            self.start_anim_timer();
         }
     }
 
@@ -8114,6 +8255,10 @@ unsafe extern "system" fn dock_wnd_proc(
                     dock.on_mouse_move(x, y);
                     return LRESULT(0);
                 }
+                WM_MOUSELEAVE => {
+                    dock.on_mouse_leave();
+                    return LRESULT(0);
+                }
                 WM_LBUTTONDOWN => {
                     let (x, y) = dock.dip_from_lparam(lparam);
                     dock.on_lbutton_down(x, y);
@@ -8469,6 +8614,26 @@ fn reconcile_do_not_disturb_state(
     } else {
         (false, next_streak)
     }
+}
+
+/// Computes exact signed distance in DIPs from cursor `pt_dip` to the Dock rounded capsule
+/// (`0.0` anywhere inside the pill, positive outside) and returns `(outside_dip, smooth_weight)`
+/// using a C2-continuous quintic falloff (`0.0` at `>= 136 DIP` -> `1.0` at the pill edge) so
+/// approaching or leaving across the 24 DIP HWND canvas margin NEVER causes a sudden light jump!
+fn dock_cursor_proximity(pt_dip: (f32, f32), pill: D2D_RECT_F, radius: f32) -> (f32, f32) {
+    const PROX_RANGE_DIP: f32 = 136.0;
+    let cx = (pill.left + pill.right) * 0.5;
+    let cy = (pill.top + pill.bottom) * 0.5;
+    let hx = ((pill.right - pill.left) * 0.5).max(1.0);
+    let hy = ((pill.bottom - pill.top) * 0.5).max(1.0);
+    let r = radius.clamp(0.0, hx.min(hy));
+    let qx = (pt_dip.0 - cx).abs() - hx + r;
+    let qy = (pt_dip.1 - cy).abs() - hy + r;
+    let dist = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+    let outside = dist.max(0.0);
+    let t = (1.0 - outside / PROX_RANGE_DIP).clamp(0.0, 1.0);
+    let weight = t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+    (outside, weight)
 }
 
 fn is_explorer_running_group(g: &RunningAppGroup) -> bool {
@@ -9772,5 +9937,39 @@ mod tests {
             Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
             None,
         )));
+    }
+
+    #[test]
+    fn dock_cursor_proximity_ramps_smoothly_across_hwnd_margin_with_zero_jump() {
+        let pill = rect(24.0, 48.0, 424.0, 108.0);
+        let radius = 21.0;
+        let cy = 78.0;
+
+        // Inside the pill -> full 1.0 glow
+        let (d_in, w_in) = dock_cursor_proximity((220.0, cy), pill, radius);
+        assert_eq!(d_in, 0.0);
+        assert!((w_in - 1.0).abs() < 1e-6);
+
+        // Far outside (>= 136 DIP) -> completely 0.0
+        let (_, w_far) = dock_cursor_proximity((pill.right + 140.0, cy), pill, radius);
+        assert_eq!(w_far, 0.0);
+
+        // Monotonic smooth increase approaching from 136 DIP -> 0 DIP
+        let mut prev_w = 0.0f32;
+        for step in (0..=136).rev().step_by(4) {
+            let (_, w) = dock_cursor_proximity((pill.right + step as f32, cy), pill, radius);
+            assert!(w >= prev_w - 1e-6, "proximity weight must increase monotonically");
+            prev_w = w;
+        }
+
+        // Crossing the invisible 24 DIP Dock HWND boundary (25 DIP -> 24 DIP) must be near-zero delta!
+        let (_, w_25) = dock_cursor_proximity((pill.right + 25.0, cy), pill, radius);
+        let (_, w_24) = dock_cursor_proximity((pill.right + 24.0, cy), pill, radius);
+        assert!(
+            (w_24 - w_25).abs() < 0.015,
+            "crossing HWND border must never jump (25px={}, 24px={})",
+            w_25,
+            w_24
+        );
     }
 }

@@ -104,7 +104,7 @@ cbuffer GlassParams : register(b0) {
     float2 bg_size;
     float  dpi_scale;
     float  has_bg;
-    float  blur_scale;
+    float  mouse_glow;
     float  tint_boost;
 };
 
@@ -218,13 +218,32 @@ float4 ps_main(VSOut inp) : SV_TARGET {
     // Directional top-left highlight & secondary bottom-right refractive caustic bounce
     float top_light = saturate(-n.y * 0.78 - n.x * 0.22);
     float bot_bounce = saturate(n.y * 0.65 + n.x * 0.25);
-    float mouse_prox = exp(-length(p - mouse_pos) / (105.0 * dpi_scale));
 
-    float rim_spec = inner_rim * (0.12 + 0.54 * pow(top_light, 1.4) + 0.22 * pow(bot_bounce, 1.8) + 0.32 * mouse_prox);
-    float bevel_glint = micro_bevel * (0.045 * top_light + 0.075 * mouse_prox);
+    // True C-infinity Gaussian cursor optics modulated by smooth proximity + temporal `mouse_glow`
+    float2 m_delta = (p - mouse_pos) / max(dpi_scale, 0.5);
+    float m_dist2 = dot(m_delta, m_delta);
+    float g_halo = exp(-m_dist2 / (155.0 * 155.0)) * mouse_glow;
+    float g_core = exp(-m_dist2 / (68.0 * 68.0)) * mouse_glow;
+
+    // Vivid Fresnel rim specular + hot-core cursor sweep tracking along the curved glass lip
+    float rim_spec = inner_rim * (
+        0.12 + 0.54 * pow(top_light, 1.4) + 0.22 * pow(bot_bounce, 1.8)
+        + 0.60 * g_halo + 0.56 * g_core
+    );
+    float bevel_glint = micro_bevel * (
+        0.045 * top_light + 0.24 * g_halo + 0.22 * g_core
+    );
+
+    // Luminous Liquid Glass surface sweep across the capsule body (Gaussian caustic pool + angled sheen)
+    float2 m_ellip = float2(m_delta.x * 0.68, m_delta.y * 1.15);
+    float body_glow = exp(-dot(m_ellip, m_ellip) / (108.0 * 108.0)) * mouse_glow;
+    float diag_d = m_delta.x * 0.55 + m_delta.y * 0.84;
+    float diag_sweep = exp(-(diag_d * diag_d) / (34.0 * 34.0)) * g_halo;
+    float sheen_adapt = lerp(1.0, 0.56, smoothstep(0.66, 0.96, luma));
+    float cursor_sheen = (0.17 * body_glow + 0.16 * diag_sweep) * sheen_adapt;
 
     // Continuous smooth thin-film optical spectrum flowing gently along the curved glass edge
-    float prism_phase = n.x * 1.65 - n.y * 0.95 + (rel.x / max(pill_half.x, 1.0)) * 1.1;
+    float prism_phase = n.x * 1.65 - n.y * 0.95 + (rel.x / max(pill_half.x, 1.0)) * 1.1 + m_delta.x * 0.006 * g_halo;
     float3 prism_tint = float3(
         0.92 + 0.13 * sin(prism_phase + 0.4),
         0.97 + 0.05 * cos(prism_phase),
@@ -235,8 +254,16 @@ float4 ps_main(VSOut inp) : SV_TARGET {
         0.55 + 0.45 * sin(prism_phase + 2.094),
         0.55 + 0.45 * sin(prism_phase + 4.188)
     );
-    float bevel_prism_str = micro_bevel * (0.085 + 0.075 * top_light + 0.055 * bot_bounce + 0.11 * mouse_prox);
-    glass_rgb = saturate(glass_rgb + prism_tint * (rim_spec + bevel_glint) + bevel_spectrum * bevel_prism_str);
+    float bevel_prism_str = micro_bevel * (
+        0.085 + 0.075 * top_light + 0.055 * bot_bounce + 0.22 * g_halo + 0.14 * g_core
+    );
+    float3 sheen_col = lerp(prism_tint, float3(0.95, 0.98, 1.0), 0.52);
+    glass_rgb = saturate(
+        glass_rgb
+        + prism_tint * (rim_spec + bevel_glint)
+        + bevel_spectrum * bevel_prism_str
+        + sheen_col * cursor_sheen
+    );
 
     // Crisp 1px outer glass refraction edge so the capsule separates cleanly on white backgrounds
     float outer_line = smoothstep(1.15 * dpi_scale, 0.0, edge);
@@ -268,7 +295,7 @@ struct GlassParamsCBuffer {
     bg_size: [f32; 2],
     dpi_scale: f32,
     has_bg: f32,
-    blur_scale: f32,
+    mouse_glow: f32,
     tint_boost: f32,
 }
 
@@ -1518,6 +1545,7 @@ impl LiquidGlassRenderer {
 
     /// Pass 1: Renders the D3D11 Crystal Liquid Glass capsule onto the DXGI swapchain backbuffer,
     /// then opens Direct2D for Pass 2 foreground icons & text!
+    #[cfg(test)]
     pub fn begin_liquid_glass_frame(
         &mut self,
         pill_rect_dip: D2D_RECT_F,
@@ -1531,16 +1559,38 @@ impl LiquidGlassRenderer {
             glass_alpha,
             mouse_dip,
             1.0,
+            1.0,
             0.0,
         );
     }
 
+    pub fn begin_liquid_glass_frame_with_glow(
+        &mut self,
+        pill_rect_dip: D2D_RECT_F,
+        pill_radius_dip: f32,
+        glass_alpha: f32,
+        mouse_dip: (f32, f32),
+        mouse_glow: f32,
+    ) {
+        self.begin_liquid_glass_frame_styled(
+            pill_rect_dip,
+            pill_radius_dip,
+            glass_alpha,
+            mouse_dip,
+            mouse_glow,
+            1.0,
+            0.0,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn begin_liquid_glass_frame_styled(
         &mut self,
         pill_rect_dip: D2D_RECT_F,
         pill_radius_dip: f32,
         glass_alpha: f32,
         mouse_dip: (f32, f32),
+        mouse_glow: f32,
         blur_scale: f32,
         tint_boost: f32,
     ) {
@@ -1566,7 +1616,7 @@ impl LiquidGlassRenderer {
             bg_size: [self.width_px as f32, self.height_px as f32],
             dpi_scale: scale,
             has_bg: if have_blurred { 1.0 } else { 0.0 },
-            blur_scale,
+            mouse_glow: mouse_glow.clamp(0.0, 1.0),
             tint_boost,
         };
 
