@@ -105,6 +105,7 @@ const DOCK_TRAY_RECOVER_TIMER: usize = 110;
 const DOCK_UPDATE_CHECK_TIMER: usize = 111;
 const DOCK_TRAY_WAKE_TIMER: usize = 112;
 const DOCK_WIN_DEBOUNCE_TIMER: usize = 113;
+const DOCK_THEME_DEBOUNCE_TIMER: usize = 114;
 
 const WM_TRASH_UPDATED: u32 = WM_APP + 55;
 const WM_FOLDER_PICKED: u32 = WM_APP + 56;
@@ -359,7 +360,7 @@ pub struct LiquidGlassDock {
     loading_icon_keys: HashSet<String>,
     win_refresh_pending: bool,
     last_win_refresh_at: Instant,
-    last_event_theme_sync_at: Instant,
+    theme_sync_pending: bool,
     resolved_icon_paths: HashMap<String, PathBuf>,
     resolved_aumids: HashMap<String, Option<String>>,
     status: SystemStatus,
@@ -418,6 +419,7 @@ pub struct LiquidGlassDock {
     secondary_top_bars: Vec<Box<TopMenuBar>>,
     pub context_menu: Option<Box<AcrylicContextMenu>>,
     flyout_closed_at: Option<Instant>,
+    preview_suppress_until: Option<Instant>,
     preview: PreviewPopup,
     own_pid: u32,
     wts_registered: bool,
@@ -659,7 +661,7 @@ impl LiquidGlassDock {
                 loading_icon_keys: HashSet::new(),
                 win_refresh_pending: false,
                 last_win_refresh_at: Instant::now() - Duration::from_secs(1),
-                last_event_theme_sync_at: Instant::now() - Duration::from_secs(1),
+                theme_sync_pending: false,
                 resolved_icon_paths: HashMap::new(),
                 resolved_aumids: HashMap::new(),
                 status,
@@ -712,6 +714,7 @@ impl LiquidGlassDock {
                 secondary_top_bars: Vec::new(),
                 context_menu,
                 flyout_closed_at: None,
+                preview_suppress_until: None,
                 preview: PreviewPopup {
                     hwnd: preview_hwnd,
                     dc_target: preview_dc_target,
@@ -2200,9 +2203,12 @@ impl LiquidGlassDock {
         self.sync_desktop_docked_state();
         self.guard_tray_zorder();
         self.sync_top_bar_live_state();
-        if self.last_event_theme_sync_at.elapsed() >= Duration::from_millis(240) {
-            self.last_event_theme_sync_at = Instant::now();
-            self.sync_adaptive_theme();
+        // Defer live top-strip luma sampling (`BitBlt(GetDC(None))`) until 420ms AFTER the latest
+        // window transition finishes, so DWM's ~250ms minimize/restore animation is NEVER stalled
+        // mid-flight on Intel/AMD iGPU or hybrid Optimus laptops!
+        self.theme_sync_pending = true;
+        unsafe {
+            let _ = SetTimer(self.dock_hwnd, DOCK_THEME_DEBOUNCE_TIMER, 420, None);
         }
         let tier = system_status::classify_foreground_window(
             &self.own_hwnds(),
@@ -3273,10 +3279,17 @@ impl LiquidGlassDock {
 
         // 3. Open live DWM thumbnail preview after hovering a running app for 260ms
         //    (or switch IMMEDIATELY when sliding across running apps while preview is already open!)
+        //    Suppressed briefly after clicking an app icon so rapid minimize/restore toggles never
+        //    thrash DwmUnregisterThumbnail -> 4ms later -> DwmRegisterThumbnail mid-animation!
+        let preview_suppressed = self
+            .preview_suppress_until
+            .map(|until| now < until)
+            .unwrap_or(false);
         if self.vis == DockVisibility::Shown
             && !self.is_context_menu_open()
             && !self.is_flyout_open()
             && self.drag.is_none()
+            && !preview_suppressed
         {
             if let (Some(HitZone::App(idx)), Some(since)) = (self.hover, self.hover_since) {
                 let threshold = if self.preview.visible {
@@ -4503,6 +4516,7 @@ impl LiquidGlassDock {
         if hover_changed {
             self.hover = new_hover;
             self.hover_since = new_hover.map(|_| Instant::now());
+            self.preview_suppress_until = None;
             if !matches!(new_hover, Some(HitZone::App(_))) && !self.cursor_in_preview_window() {
                 self.hide_preview();
             }
@@ -4672,6 +4686,12 @@ impl LiquidGlassDock {
             }
             HitZone::App(idx) => {
                 self.hide_preview();
+                // Keep hover preview quiet for 650ms after clicking an icon (cleared immediately if
+                // moving to a different icon) so rapid minimize/restore clicks never rebuild DWM
+                // thumbnail previews mid-animation!
+                let now = Instant::now();
+                self.preview_suppress_until = Some(now + Duration::from_millis(650));
+                self.hover_since = Some(now);
                 let mut launch_job: Option<(PathBuf, bool, String)> = None;
                 let mut tray_wake_job: Option<(TrayIconItem, RECT, Option<(PathBuf, bool, String)>)> =
                     None;
@@ -6905,7 +6925,13 @@ unsafe extern "system" fn dock_wnd_proc(
                     dock.guard_tray_zorder();
                     dock.sync_desktop_docked_state();
                     dock.sync_top_bar_live_state();
-                    dock.sync_adaptive_theme();
+                    // Skip periodic BitBlt top-strip luma probe while a window animation is active
+                    // (the coalesced DOCK_THEME_DEBOUNCE_TIMER will sample cleanly right after settle!).
+                    if !dock.theme_sync_pending
+                        && dock.last_win_refresh_at.elapsed() >= Duration::from_millis(420)
+                    {
+                        dock.sync_adaptive_theme();
+                    }
                     dock.clear_foreground_and_stale_alerts();
                     dock.status = system_status::query_system_status();
                     let st = dock.status.clone();
@@ -6997,6 +7023,10 @@ unsafe extern "system" fn dock_wnd_proc(
                     dock.tick_pending_tray_wake();
                 } else if wparam.0 == DOCK_WIN_DEBOUNCE_TIMER {
                     dock.handle_windows_changed();
+                } else if wparam.0 == DOCK_THEME_DEBOUNCE_TIMER {
+                    let _ = KillTimer(hwnd, DOCK_THEME_DEBOUNCE_TIMER);
+                    dock.theme_sync_pending = false;
+                    dock.sync_adaptive_theme();
                 } else if wparam.0 == DOCK_TRAY_RECOVER_TIMER {
                     let _ = KillTimer(hwnd, DOCK_TRAY_RECOVER_TIMER);
                     if !dock.is_flyout_open()

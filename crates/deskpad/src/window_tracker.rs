@@ -668,14 +668,18 @@ pub fn activate_window(hwnd: HWND) {
 
         let _ = AllowSetForegroundWindow(ASFW_ANY);
 
-        if IsIconic(hwnd).as_bool() {
+        let was_iconic = IsIconic(hwnd).as_bool();
+        if was_iconic {
+            // Single clean restore: let DWM play ONE uninterrupted restore animation and let
+            // Chromium/Electron/Qt wake its DirectComposition surface cleanly without firing a
+            // competing SetWindowPos(SWP_SHOWWINDOW) or SwitchToThisWindow right on top of it!
             let _ = ShowWindowAsync(hwnd, SW_RESTORE);
         }
         if target != hwnd && IsIconic(target).as_bool() {
             let _ = ShowWindowAsync(target, SW_RESTORE);
         }
 
-        // Attach to current foreground thread briefly so BringWindowToTop + SetForegroundWindow bypass Foreground Lock,
+        // Attach to current foreground thread briefly so SetForegroundWindow bypasses Foreground Lock,
         // NEVER attaching to a hung/stalling app thread (which would freeze DeskPad's own input queue!).
         let cur_tid = GetCurrentThreadId();
         let fg = GetForegroundWindow();
@@ -698,21 +702,29 @@ pub fn activate_window(hwnd: HWND) {
             && target_tid != fg_tid
             && AttachThreadInput(cur_tid, target_tid, true).as_bool();
 
-        let _ = SetWindowPos(
-            target,
-            HWND_TOP,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS,
-        );
-        if !target_hung {
-            let _ = BringWindowToTop(target);
+        if !was_iconic {
+            // Only explicitly nudge Z-order for already-restored background windows; calling
+            // SetWindowPos(SWP_SHOWWINDOW) + BringWindowToTop + SwitchToThisWindow on a freshly
+            // SW_RESTORE'd window cancels/restarts DWM's zoom transition and flashes unpainted Chromium boxes!
+            let _ = SetWindowPos(
+                target,
+                HWND_TOP,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS,
+            );
+            if !target_hung {
+                let _ = BringWindowToTop(target);
+            }
         }
-        let _ = SetForegroundWindow(target);
-        // Shell Alt+Tab style activation: reliably brings up Chromium, Qt (WeChat), Tauri (Clash), Flutter & Explorer!
-        SwitchToThisWindow(target, true);
+        let fg_ok = SetForegroundWindow(target).as_bool();
+        // Fallback Shell Alt+Tab style activation ONLY when SetForegroundWindow was rejected on a
+        // non-minimized background window (e.g. stubborn Qt/Tauri/Flutter window under Foreground Lock).
+        if !fg_ok && !was_iconic {
+            SwitchToThisWindow(target, true);
+        }
 
         if attached_tgt {
             let _ = AttachThreadInput(cur_tid, target_tid, false);

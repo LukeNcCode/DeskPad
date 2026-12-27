@@ -19,7 +19,8 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob,
+    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP,
+    D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET,
@@ -45,10 +46,11 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_OUTDUPL_FRAME_INFO, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
-    IDXGIAdapter, IDXGIDevice, IDXGIDevice3, IDXGIFactory2, IDXGIOutput1,
-    IDXGIOutputDuplication, IDXGISurface, IDXGISwapChain1,
+    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_OUTDUPL_FRAME_INFO, DXGI_PRESENT,
+    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIDevice,
+    IDXGIDevice3, IDXGIFactory1, IDXGIFactory2, IDXGIOutput1, IDXGIOutputDuplication, IDXGISurface,
+    IDXGISwapChain1,
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
@@ -294,24 +296,95 @@ pub struct SharedGpuContext {
     pub fmt_hero_clock: IDWriteTextFormat,
 }
 
+/// Selects the hardware DXGI adapter that actually drives the primary desktop display (`(0, 0)`).
+/// On hybrid Optimus / AMD Switchable laptops (built-in display wired to iGPU while dGPU has no
+/// attached outputs), pinning D3D11 to the display-owning adapter prevents cross-GPU DirectComposition
+/// copies and allows `IDXGIOutput1::DuplicateOutput` to succeed natively instead of falling back to GDI!
+fn pick_primary_display_adapter() -> Option<IDXGIAdapter> {
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let mut fallback: Option<IDXGIAdapter> = None;
+        let mut i = 0u32;
+        while let Ok(adapter1) = factory.EnumAdapters1(i) {
+            i += 1;
+            let Ok(desc) = adapter1.GetDesc1() else {
+                continue;
+            };
+            if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                continue;
+            }
+            let mut out_idx = 0u32;
+            let mut has_any_output = false;
+            while let Ok(output) = adapter1.EnumOutputs(out_idx) {
+                out_idx += 1;
+                has_any_output = true;
+                if let Ok(odesc) = output.GetDesc() {
+                    let rc = odesc.DesktopCoordinates;
+                    if odesc.AttachedToDesktop.as_bool()
+                        && rc.left <= 0
+                        && rc.right > 0
+                        && rc.top <= 0
+                        && rc.bottom > 0
+                    {
+                        return adapter1.cast::<IDXGIAdapter>().ok();
+                    }
+                }
+            }
+            if has_any_output && fallback.is_none() {
+                fallback = adapter1.cast::<IDXGIAdapter>().ok();
+            }
+        }
+        fallback
+    }
+}
+
+/// Exponential retry backoff for `IDXGIOutput1::DuplicateOutput` failures so transient MPO / UAC
+/// handoffs recover swiftly while unsupported virtual/RDP/hybrid outputs never hammer DWM!
+fn duplication_retry_backoff_ms(fail_streak: u8) -> u64 {
+    match fail_streak {
+        0 | 1 => 250,
+        2 => 1_000,
+        3 => 3_000,
+        _ => 10_000,
+    }
+}
+
 impl SharedGpuContext {
     pub fn new() -> windows::core::Result<Self> {
         unsafe {
             let mut d3d_device: Option<ID3D11Device> = None;
             let mut d3d_ctx: Option<ID3D11DeviceContext> = None;
             let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-            if D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                None,
-                flags,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut d3d_device),
-                None,
-                Some(&mut d3d_ctx),
-            )
-            .is_err()
+            let preferred_adapter = pick_primary_display_adapter();
+            let created_preferred = if let Some(ref adapter) = preferred_adapter {
+                D3D11CreateDevice(
+                    adapter,
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    None,
+                    flags,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut d3d_device),
+                    None,
+                    Some(&mut d3d_ctx),
+                )
+                .is_ok()
+            } else {
+                false
+            };
+            if !created_preferred
+                && D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_HARDWARE,
+                    None,
+                    flags,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut d3d_device),
+                    None,
+                    Some(&mut d3d_ctx),
+                )
+                .is_err()
             {
                 D3D11CreateDevice(
                     None,
@@ -427,6 +500,7 @@ pub struct LiquidGlassRenderer {
     dupl_deferred: bool,
     static_backdrop_only: bool,
     dupl_failed: bool,
+    dupl_fail_streak: u8,
     dupl_retry_at: Option<Instant>,
     last_dupl_grab: Instant,
     dupl_output_rect: RECT,
@@ -629,6 +703,7 @@ impl LiquidGlassRenderer {
                 dupl_deferred: false,
                 static_backdrop_only: false,
                 dupl_failed: false,
+                dupl_fail_streak: 0,
                 dupl_retry_at: None,
                 last_dupl_grab: Instant::now() - Duration::from_secs(1),
                 dupl_output_rect: RECT::default(),
@@ -1011,6 +1086,7 @@ impl LiquidGlassRenderer {
             self.dupl = None;
             self.dupl_deferred = false;
             self.dupl_failed = false;
+            self.dupl_fail_streak = 0;
             self.dupl_retry_at = None;
         } else if was_static && self.has_bg_frame && self.dupl.is_none() {
             // Re-plugged AC while Dock is already open: lazily promote live DXGI refraction
@@ -1029,6 +1105,7 @@ impl LiquidGlassRenderer {
         defer_duplication: bool,
     ) {
         self.dupl_failed = false;
+        self.dupl_fail_streak = 0;
         self.dupl_retry_at = None;
         self.has_bg_frame = false;
         self.bg_blur_dirty = true;
@@ -1075,6 +1152,7 @@ impl LiquidGlassRenderer {
                                 self.dupl = Some(dupl);
                                 self.dupl_output_rect = rc;
                                 self.dupl_failed = false;
+                                self.dupl_fail_streak = 0;
                                 self.dupl_retry_at = None;
                                 return true;
                             }
@@ -1084,9 +1162,9 @@ impl LiquidGlassRenderer {
             }
         }
         self.dupl_failed = true;
-        // Fast retry (180ms): if DWM/NVIDIA MPO was still releasing the previous duplication handle
-        // asynchronously, we recover live DXGI capture almost instantaneously instead of stalling 1.8s!
-        self.dupl_retry_at = Some(Instant::now() + Duration::from_millis(180));
+        self.dupl_fail_streak = self.dupl_fail_streak.saturating_add(1);
+        let backoff = duplication_retry_backoff_ms(self.dupl_fail_streak);
+        self.dupl_retry_at = Some(Instant::now() + Duration::from_millis(backoff));
         false
     }
 
@@ -1108,11 +1186,13 @@ impl LiquidGlassRenderer {
         }
         self.last_dupl_grab = Instant::now();
 
-        // Auto-recover DXGI Desktop Duplication after display switch, UAC, lock screen, or 3D game exit
+        // Auto-recover DXGI Desktop Duplication after display switch, UAC, lock screen, or 3D game exit.
+        // CRITICAL: Never loop `BitBlt(GetDC(None))` when DXGI duplication fails while we already have
+        // a valid backdrop frame — repeated GDI screen readbacks stall DWM globally on iGPU/Optimus laptops!
         if self.dupl.is_none() && self.dupl_failed {
             if let Some(retry_at) = self.dupl_retry_at {
                 if Instant::now() >= retry_at {
-                    if !self.attach_duplication(win_left, win_top) {
+                    if !self.attach_duplication(win_left, win_top) && !self.has_bg_frame {
                         self.capture_gdi_fallback(win_left, win_top);
                         return true;
                     }
@@ -1197,6 +1277,7 @@ impl LiquidGlassRenderer {
         self.dupl = None;
         self.dupl_deferred = false;
         self.dupl_failed = false;
+        self.dupl_fail_streak = 0;
         self.dupl_retry_at = None;
         self.bg_srv = None;
         self.bg_tex = None;
@@ -1982,5 +2063,16 @@ mod tests {
             }
             let _ = DestroyWindow(hwnd);
         }
+    }
+
+    #[test]
+    fn duplication_retry_backs_off_exponentially_to_protect_igpu_dwm() {
+        assert_eq!(duplication_retry_backoff_ms(1), 250);
+        assert_eq!(duplication_retry_backoff_ms(2), 1_000);
+        assert_eq!(duplication_retry_backoff_ms(3), 3_000);
+        assert_eq!(duplication_retry_backoff_ms(4), 10_000);
+        assert_eq!(duplication_retry_backoff_ms(20), 10_000);
+        // Live display adapter probe must succeed cleanly on desktop Windows
+        assert!(pick_primary_display_adapter().is_some());
     }
 }
