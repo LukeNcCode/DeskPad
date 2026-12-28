@@ -565,6 +565,17 @@ impl StatusFlyout {
         }
     }
 
+    pub fn select_settings_system_tab(&mut self) {
+        if let Ok(mut f) = self.inner.try_borrow_mut() {
+            f.settings_tab = SettingsTab::System;
+            f.settings_scroll_y = 0.0;
+            f.logs_total_bytes = crate::logger::total_logs_bytes();
+            if f.is_open_kind(FlyoutKind::Settings) {
+                f.request_render();
+            }
+        }
+    }
+
     pub fn set_control_states(&mut self, keep_awake: bool, do_not_disturb: bool) {
         if let Ok(mut f) = self.inner.try_borrow_mut() {
             f.set_control_states(keep_awake, do_not_disturb);

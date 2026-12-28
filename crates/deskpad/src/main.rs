@@ -383,6 +383,10 @@ mod tests {
                 .expect("LiquidGlassDock should initialize cleanly (HLSL shader + D3D11 + D2D)");
             assert!(!dock.dock_hwnd.is_invalid());
             assert!(!dock.sentinel_hwnd.is_invalid());
+            assert!(dock.has_system_icon("sys:launchpad"), "Launchpad icon must be uploaded on startup");
+            assert!(dock.has_system_icon("sys:finder"), "Built-in Finder icon must be uploaded on startup");
+            assert!(dock.has_system_icon("sys:trash_empty"), "Empty Trash icon must be uploaded on startup");
+            assert!(dock.has_system_icon("sys:trash_full"), "Full Trash icon must be uploaded on startup");
             (dock.has_flyout(), dock.has_top_bar(), dock.has_context_menu())
         });
 

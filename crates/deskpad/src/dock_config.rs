@@ -900,12 +900,21 @@ impl DockConfig {
                 .to_string_lossy()
                 .to_lowercase();
             let p_aumid = p.aumid.as_deref();
-            // Never treat two shortcuts with explicitly different AUMIDs (e.g. two Chrome PWAs) as identical!
+            // Never treat two shortcuts with explicitly different AUMIDs or distinct PWAs as identical!
             if let (Some(da), Some(pa)) = (drop_aumid.as_deref(), p_aumid) {
                 if da != pa {
                     continue;
                 }
                 return Some(p.match_key.clone());
+            }
+            if aumids_are_strictly_separate(eff, drop_aumid.as_deref(), p_eff, p_aumid) {
+                continue;
+            }
+            if crate::shortcuts::is_browser_proxy_exe(Some(eff))
+                && crate::shortcuts::is_browser_proxy_exe(Some(p_eff))
+                && !path.to_string_lossy().eq_ignore_ascii_case(&p.launch_path.to_string_lossy())
+            {
+                continue;
             }
             if p.match_key == key_exact || p_live == key_live {
                 return Some(p.match_key.clone());
@@ -1607,22 +1616,24 @@ fn compute_pin_match_key(
     target_exe: Option<&Path>,
     aumid: Option<&str>,
 ) -> String {
+    let is_proxy = crate::shortcuts::is_browser_proxy_exe(target_exe);
     if let Some(a) = aumid {
         let a_lower = a.trim().to_ascii_lowercase();
         if a_lower == "microsoft.windows.explorer" {
             return r"c:\windows\explorer.exe".to_string();
         }
-        let is_proxy = target_exe
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-            .map(|n| {
-                let l = n.to_ascii_lowercase();
-                l == "chrome_proxy.exe" || l == "msedge_proxy.exe"
-            })
-            .unwrap_or(false);
-        if is_proxy || target_exe.is_none() && extract_apps_folder_aumid(launch_path).is_some() {
+        let is_pwa_or_profile = a_lower.contains("_crx_") || a_lower.contains(".userdata.");
+        if is_proxy
+            || is_pwa_or_profile
+            || (target_exe.is_none() && extract_apps_folder_aumid(launch_path).is_some())
+        {
             return format!("aumid:{}", a_lower);
         }
+    }
+    // Proxy web-app shortcuts without an AUMID must key by their own `.lnk` path so multiple
+    // saved webpages never collapse onto `chrome_proxy.exe`!
+    if is_proxy {
+        return launch_path.to_string_lossy().to_lowercase();
     }
     target_exe
         .map(|p| p.to_string_lossy().to_lowercase())
@@ -1693,12 +1704,21 @@ pub(crate) fn mirror_shortcut_into_dir(
             let dst_a = resolve_lnk_aumid(&primary);
             match (src_a.as_deref(), dst_a.as_deref()) {
                 (Some(sa), Some(da)) => sa == da,
-                _ => match (src_t.as_deref(), dst_t.as_deref()) {
-                    (Some(st), Some(dt)) => st
-                        .to_string_lossy()
-                        .eq_ignore_ascii_case(&dt.to_string_lossy()),
-                    _ => false,
-                },
+                (Some(_), None) | (None, Some(_)) => false,
+                (None, None) => {
+                    if crate::shortcuts::is_browser_proxy_exe(src_t.as_deref())
+                        || crate::shortcuts::is_browser_proxy_exe(dst_t.as_deref())
+                    {
+                        false
+                    } else {
+                        match (src_t.as_deref(), dst_t.as_deref()) {
+                            (Some(st), Some(dt)) => st
+                                .to_string_lossy()
+                                .eq_ignore_ascii_case(&dt.to_string_lossy()),
+                            _ => false,
+                        }
+                    }
+                }
             }
         } else {
             false
@@ -2158,7 +2178,7 @@ pub fn clone_windows_pinned_taskbar_into(pins_dir: &Path) -> Vec<PinnedDockApp> 
                 .filter(|p| {
                     p.extension()
                         .and_then(|e| e.to_str())
-                        .map(|e| e.eq_ignore_ascii_case("lnk"))
+                        .map(|e| e.eq_ignore_ascii_case("lnk") || e.eq_ignore_ascii_case("url"))
                         .unwrap_or(false)
                 })
                 .collect();

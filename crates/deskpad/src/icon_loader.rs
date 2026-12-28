@@ -1,6 +1,6 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::SIZE;
@@ -16,7 +16,8 @@ use windows::Win32::UI::Shell::{
     SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DI_NORMAL, DestroyIcon, DrawIconEx, GetIconInfo, HICON, ICONINFO, PrivateExtractIconsW,
+    DI_NORMAL, DestroyIcon, DrawIconEx, GetIconInfo, HICON, ICONINFO, IMAGE_ICON, LR_LOADFROMFILE,
+    LoadImageW, PrivateExtractIconsW,
 };
 
 use crate::shortcuts::{read_lnk_pidl, IconSource, LaunchTarget};
@@ -59,23 +60,65 @@ pub fn load_shortcut_icon(shortcut_path: &Path, source: &IconSource) -> IconPixe
     // 1. Primary path: explicit file+index, resolved target executable, or AppsFolder AUMID
     match source {
         IconSource::AppsFolder(aumid) => {
-            if let Some(px) = extract_via_apps_folder(aumid, TARGET_ICON_SIZE) {
+            if let Some(px) =
+                extract_via_apps_folder(aumid, TARGET_ICON_SIZE).filter(has_visible_pixels)
+            {
                 return px;
             }
         }
         IconSource::FileIndex(file, index) => {
-            if let Some(px) = extract_from_file_index(file, *index, TARGET_ICON_SIZE) {
-                return px;
-            }
-            if let Some(px) = extract_via_shell_factory_path(file, TARGET_ICON_SIZE) {
-                return px;
+            let ext = file
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "webp") {
+                if let Some(px) = load_raster_icon_file(file).filter(has_visible_pixels) {
+                    return px;
+                }
+            } else if ext == "ico" && *index == 0 {
+                // Multi-resolution & PNG-compressed `.ico` files (Chrome/Edge saved web apps):
+                // try `PrivateExtractIconsW`, `LoadImageW(LR_LOADFROMFILE)` (no 260-char cap),
+                // and native Shell `IShellItemImageFactory`.
+                if let Some(px) =
+                    extract_from_file_index(file, 0, TARGET_ICON_SIZE).filter(has_visible_pixels)
+                {
+                    return px;
+                }
+                if let Some(px) =
+                    extract_ico_via_load_image(file, TARGET_ICON_SIZE).filter(has_visible_pixels)
+                {
+                    return px;
+                }
+                if let Some(px) = extract_via_shell_factory_path(file, TARGET_ICON_SIZE)
+                    .filter(has_visible_pixels)
+                {
+                    return px;
+                }
+            } else {
+                if let Some(px) = extract_from_file_index(file, *index, TARGET_ICON_SIZE)
+                    .filter(has_visible_pixels)
+                {
+                    return px;
+                }
+                if *index == 0 {
+                    if let Some(px) = extract_via_shell_factory_path(file, TARGET_ICON_SIZE)
+                        .filter(has_visible_pixels)
+                    {
+                        return px;
+                    }
+                }
             }
         }
         IconSource::TargetPath(target) => {
-            if let Some(px) = extract_via_shell_factory_path(target, TARGET_ICON_SIZE) {
+            if let Some(px) =
+                extract_via_shell_factory_path(target, TARGET_ICON_SIZE).filter(has_visible_pixels)
+            {
                 return px;
             }
-            if let Some(px) = extract_from_file_index(target, 0, TARGET_ICON_SIZE) {
+            if let Some(px) =
+                extract_from_file_index(target, 0, TARGET_ICON_SIZE).filter(has_visible_pixels)
+            {
                 return px;
             }
         }
@@ -88,7 +131,8 @@ pub fn load_shortcut_icon(shortcut_path: &Path, source: &IconSource) -> IconPixe
                 .unwrap_or(false)
             {
                 if let Some(pidl) = read_lnk_pidl(file) {
-                    let res = extract_via_shell_factory_pidl(pidl, TARGET_ICON_SIZE);
+                    let res = extract_via_shell_factory_pidl(pidl, TARGET_ICON_SIZE)
+                        .filter(has_visible_pixels);
                     unsafe {
                         CoTaskMemFree(Some(pidl as *const _));
                     }
@@ -97,19 +141,56 @@ pub fn load_shortcut_icon(shortcut_path: &Path, source: &IconSource) -> IconPixe
                     }
                 }
             }
-            if let Some(px) = extract_via_shell_factory_path(file, TARGET_ICON_SIZE) {
+            if let Some(px) =
+                extract_via_shell_factory_path(file, TARGET_ICON_SIZE).filter(has_visible_pixels)
+            {
                 return px;
             }
         }
     }
 
     // 2. Fallback to the shortcut file itself
-    if let Some(px) = extract_via_shell_factory_path(shortcut_path, TARGET_ICON_SIZE) {
+    if let Some(px) =
+        extract_via_shell_factory_path(shortcut_path, TARGET_ICON_SIZE).filter(has_visible_pixels)
+    {
         return px;
     }
 
     // 3. Final fallback: clean rounded generic app tile
     make_fallback_icon(64)
+}
+
+fn load_raster_icon_file(path: &Path) -> Option<IconPixels> {
+    let bytes = std::fs::read(path).ok()?;
+    let (width, height, mut bgra) = crate::image_codec::decode_png_to_bgra(&bytes)?;
+    premultiply_bgra(&mut bgra);
+    Some(IconPixels {
+        width,
+        height,
+        bgra,
+    })
+}
+
+fn extract_ico_via_load_image(path: &Path, size: i32) -> Option<IconPixels> {
+    let wide = to_wide(path.as_os_str());
+    unsafe {
+        let h = LoadImageW(
+            None,
+            PCWSTR(wide.as_ptr()),
+            IMAGE_ICON,
+            size,
+            size,
+            LR_LOADFROMFILE,
+        )
+        .ok()?;
+        let hicon = HICON(h.0);
+        if hicon.is_invalid() {
+            return None;
+        }
+        let px = hicon_to_pixels(hicon);
+        let _ = DestroyIcon(hicon);
+        px
+    }
 }
 
 fn extract_from_file_index(path: &Path, index: i32, size: i32) -> Option<IconPixels> {
@@ -218,19 +299,66 @@ pub fn pixels_from_hicon(hicon: HICON) -> Option<IconPixels> {
     hicon_to_pixels(hicon)
 }
 
+fn has_visible_pixels(px: &IconPixels) -> bool {
+    let expected = (px.width as usize)
+        .checked_mul(px.height as usize)
+        .and_then(|n| n.checked_mul(4));
+    if px.width == 0 || px.height == 0 || expected != Some(px.bgra.len()) {
+        return false;
+    }
+    px.bgra.chunks_exact(4).any(|p| p[3] > 8)
+}
+
+fn expand_env_path(raw: &str) -> PathBuf {
+    if !raw.contains('%') {
+        return PathBuf::from(raw);
+    }
+    let mut out = String::with_capacity(raw.len() + 32);
+    let mut rest = raw;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('%') {
+            let var = &after[..end];
+            if !var.is_empty() {
+                if let Some(val) = std::env::var_os(var) {
+                    out.push_str(&val.to_string_lossy());
+                    rest = &after[end + 1..];
+                    continue;
+                }
+            }
+            out.push('%');
+            out.push_str(var);
+            out.push('%');
+            rest = &after[end + 1..];
+        } else {
+            out.push_str(&rest[start..]);
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    PathBuf::from(out)
+}
+
 /// Loads the authentic high-DPI Windows 11 File Explorer (访达) icon (128×128).
 pub fn load_finder_icon() -> IconPixels {
     let explorer = std::env::var_os("SystemRoot")
-        .map(|s| std::path::PathBuf::from(s).join("explorer.exe"))
+        .map(|s| PathBuf::from(s).join("explorer.exe"))
         .filter(|p| p.exists())
-        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows\explorer.exe"));
-    if let Some(px) = extract_via_shell_factory_path(&explorer, TARGET_ICON_SIZE) {
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows\explorer.exe"));
+    if let Some(px) = extract_via_shell_factory_path(&explorer, TARGET_ICON_SIZE)
+        .filter(has_visible_pixels)
+    {
         return px;
     }
-    if let Some(px) = extract_from_file_index(&explorer, 0, TARGET_ICON_SIZE) {
+    if let Some(px) =
+        extract_from_file_index(&explorer, 0, TARGET_ICON_SIZE).filter(has_visible_pixels)
+    {
         return px;
     }
     extract_via_apps_folder("Microsoft.Windows.Explorer", TARGET_ICON_SIZE)
+        .filter(has_visible_pixels)
         .unwrap_or_else(|| make_fallback_icon(64))
 }
 
@@ -242,7 +370,8 @@ pub fn load_recycle_bin_icon(full: bool) -> IconPixels {
         SIID_RECYCLER
     };
     unsafe {
-        // 1. Prefer high-resolution 128×128 extraction from the stock icon resource file+index (imageres.dll)
+        // 1. Prefer high-resolution 128×128 extraction from the stock icon resource file+index (imageres.dll),
+        //    expanding `%SystemRoot%` / env placeholders in case the shell returns an unexpanded path.
         let mut info = SHSTOCKICONINFO {
             cbSize: std::mem::size_of::<SHSTOCKICONINFO>() as u32,
             ..Default::default()
@@ -254,13 +383,27 @@ pub fn load_recycle_bin_icon(full: bool) -> IconPixels {
                 .position(|&c| c == 0)
                 .unwrap_or(info.szPath.len());
             if len > 0 {
-                let res_path = Path::new(&String::from_utf16_lossy(&info.szPath[..len])).to_path_buf();
-                if let Some(px) = extract_from_file_index(&res_path, info.iIcon, TARGET_ICON_SIZE) {
+                let raw_path = String::from_utf16_lossy(&info.szPath[..len]);
+                let res_path = expand_env_path(raw_path.trim());
+                if let Some(px) = extract_from_file_index(&res_path, info.iIcon, TARGET_ICON_SIZE)
+                    .filter(has_visible_pixels)
+                {
                     return px;
                 }
             }
         }
-        // 2. Fallback to stock HICON directly
+        // 2. Direct Windows 10/11 `imageres.dll` resource-ID fallback (-55 empty / -54 full)
+        let imageres = std::env::var_os("SystemRoot")
+            .map(|s| PathBuf::from(s).join("System32").join("imageres.dll"))
+            .filter(|p| p.exists())
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\imageres.dll"));
+        let res_id = if full { -54 } else { -55 };
+        if let Some(px) =
+            extract_from_file_index(&imageres, res_id, TARGET_ICON_SIZE).filter(has_visible_pixels)
+        {
+            return px;
+        }
+        // 3. Fallback to stock HICON directly
         let mut info_h = SHSTOCKICONINFO {
             cbSize: std::mem::size_of::<SHSTOCKICONINFO>() as u32,
             ..Default::default()
@@ -268,15 +411,16 @@ pub fn load_recycle_bin_icon(full: bool) -> IconPixels {
         if SHGetStockIconInfo(siid, SHGSI_ICON | SHGSI_LARGEICON, &mut info_h).is_ok()
             && !info_h.hIcon.is_invalid()
         {
-            let px = hicon_to_pixels(info_h.hIcon);
+            let px = hicon_to_pixels(info_h.hIcon).filter(has_visible_pixels);
             let _ = DestroyIcon(info_h.hIcon);
             if let Some(px) = px {
                 return px;
             }
         }
     }
-    // 3. Final fallback via shell namespace CLSID
+    // 4. Final fallback via shell namespace CLSID
     extract_via_apps_folder("::{645FF040-5081-101B-9F08-00AA002F954E}", TARGET_ICON_SIZE)
+        .filter(has_visible_pixels)
         .unwrap_or_else(|| make_fallback_icon(64))
 }
 
@@ -501,5 +645,34 @@ pub fn make_fallback_icon(size: u32) -> IconPixels {
         width: size,
         height: size,
         bgra,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expands_env_icon_paths_and_loads_visible_recycle_bin_icons() {
+        let expanded = expand_env_path(r"%SystemRoot%\System32\imageres.dll");
+        assert!(
+            !expanded.to_string_lossy().contains("%SystemRoot%"),
+            "SystemRoot placeholder must expand cleanly: {:?}",
+            expanded
+        );
+        assert!(
+            expanded.to_string_lossy().to_ascii_lowercase().ends_with(r"\system32\imageres.dll"),
+            "Unexpected expanded path: {:?}",
+            expanded
+        );
+
+        let empty = load_recycle_bin_icon(false);
+        let full = load_recycle_bin_icon(true);
+        assert!(empty.width >= 64 && has_visible_pixels(&empty));
+        assert!(full.width >= 64 && has_visible_pixels(&full));
+        assert_ne!(
+            empty.bgra, full.bgra,
+            "Empty and full Recycle Bin icons must remain distinct bitmaps"
+        );
     }
 }

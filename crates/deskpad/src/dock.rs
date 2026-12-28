@@ -793,6 +793,8 @@ impl LiquidGlassDock {
                 }
 
                 dock.refresh_running_apps();
+                dock.ensure_trash_icons_loaded();
+                dock.refresh_trash_status();
                 dock.sync_power_saver_mode();
                 dock.apply_config_state();
                 dock.sync_spotlight_hotkey();
@@ -852,6 +854,14 @@ impl LiquidGlassDock {
         self.inner
             .try_borrow()
             .map(|d| d.context_menu.is_some())
+            .unwrap_or(false)
+    }
+
+    #[cfg(test)]
+    pub fn has_system_icon(&self, key: &str) -> bool {
+        self.inner
+            .try_borrow()
+            .map(|d| d.renderer.get_icon(key).is_some())
             .unwrap_or(false)
     }
 
@@ -2168,6 +2178,9 @@ impl LiquidGlassDockInner {
             self.finder_windows.clear();
             self.finder_is_foreground = false;
         }
+        if self.config.show_dock_trash {
+            self.ensure_trash_icons_loaded();
+        }
 
         let prev_hover: HashMap<String, (Spring1D, f32, bool)> = self
             .apps
@@ -2377,20 +2390,35 @@ impl LiquidGlassDockInner {
                 None => (Vec::new(), false),
             };
 
-            let live_icon_file = live_target.as_ref().unwrap_or(&effective_launch);
+            let is_shortcut_file = effective_launch
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("lnk") || e.eq_ignore_ascii_case("url"))
+                .unwrap_or(false);
+            let live_icon_file = if is_shortcut_file {
+                &effective_launch
+            } else {
+                live_target.as_ref().unwrap_or(&effective_launch)
+            };
             let path_shifted = self.resolved_icon_paths.get(&p.match_key) != Some(live_icon_file);
             if !self.icon_cache.contains_key(&p.match_key) || path_shifted {
-                let src = if let Some(raw_aumid) =
-                    crate::dock_config::extract_apps_folder_aumid(&effective_launch)
+                let src = crate::shortcuts::resolve_pinned_icon_source(
+                    &effective_launch,
+                    live_target.as_deref(),
+                    pinned_aumid.as_deref(),
+                );
+                let mut px = icon_loader::load_shortcut_icon(&effective_launch, &src);
+                // Last-resort recovery for browser-proxy web apps whose `.ico` disappeared on disk
+                // while their window is currently open: extract the crisp icon from the live HWND!
+                if crate::shortcuts::is_browser_proxy_exe(live_target.as_deref())
+                    && !matches!(src, IconSource::FileIndex(_, _))
                 {
-                    IconSource::AppsFolder(raw_aumid)
-                } else {
-                    live_target
-                        .as_ref()
-                        .map(|e| IconSource::TargetPath(e.clone()))
-                        .unwrap_or_else(|| IconSource::ShortcutFile(effective_launch.clone()))
-                };
-                let px = icon_loader::load_shortcut_icon(&effective_launch, &src);
+                    if let Some(first_win) = windows.first() {
+                        if let Some(win_px) = window_tracker::extract_hwnd_icon(first_win.hwnd) {
+                            px = win_px;
+                        }
+                    }
+                }
                 self.renderer.set_icon(&p.match_key, &px);
                 self.icon_cache.insert(p.match_key.clone(), px);
                 self.resolved_icon_paths
@@ -2730,14 +2758,23 @@ impl LiquidGlassDockInner {
         (self.pill_height_dip() * 0.35).clamp(18.0, 24.0)
     }
 
-    fn ensure_finder_icon_loaded(&mut self) {
-        if self.finder_icon_loaded || !self.config.show_dock_finder {
-            return;
+    fn ensure_finder_icon_loaded(&mut self) -> bool {
+        if !self.config.show_dock_finder {
+            return false;
         }
-        self.finder_icon_loaded = true;
-        let px = icon_loader::load_finder_icon();
-        self.renderer.ensure_icon("sys:finder", &px);
-        self.icon_cache.insert("sys:finder".to_string(), px);
+        if self.finder_icon_loaded && self.renderer.get_icon("sys:finder").is_some() {
+            return false;
+        }
+        if let Some(cached) = self.icon_cache.get("sys:finder") {
+            self.renderer.ensure_icon("sys:finder", cached);
+        } else {
+            let px = icon_loader::load_finder_icon();
+            self.renderer.ensure_icon("sys:finder", &px);
+            self.icon_cache.insert("sys:finder".to_string(), px);
+        }
+        let ok = self.renderer.get_icon("sys:finder").is_some();
+        self.finder_icon_loaded = ok;
+        ok
     }
 
     pub fn set_show_dock_finder(&mut self, show: bool) {
@@ -2754,24 +2791,44 @@ impl LiquidGlassDockInner {
         }
     }
 
-    fn ensure_trash_icons_loaded(&mut self) {
-        if self.trash_icons_loaded || !self.config.show_dock_trash {
-            return;
+    fn ensure_trash_icons_loaded(&mut self) -> bool {
+        if !self.config.show_dock_trash {
+            return false;
         }
-        self.trash_icons_loaded = true;
-        let empty_px = icon_loader::load_recycle_bin_icon(false);
-        self.renderer.ensure_icon("sys:trash_empty", &empty_px);
-        self.icon_cache.insert("sys:trash_empty".to_string(), empty_px);
-        let full_px = icon_loader::load_recycle_bin_icon(true);
-        self.renderer.ensure_icon("sys:trash_full", &full_px);
-        self.icon_cache.insert("sys:trash_full".to_string(), full_px);
+        if self.trash_icons_loaded
+            && self.renderer.get_icon("sys:trash_empty").is_some()
+            && self.renderer.get_icon("sys:trash_full").is_some()
+        {
+            return false;
+        }
+        let mut uploaded = false;
+        for (key, full) in [("sys:trash_empty", false), ("sys:trash_full", true)] {
+            if self.renderer.get_icon(key).is_none() {
+                if let Some(cached) = self.icon_cache.get(key) {
+                    self.renderer.ensure_icon(key, cached);
+                } else {
+                    let px = icon_loader::load_recycle_bin_icon(full);
+                    self.renderer.ensure_icon(key, &px);
+                    self.icon_cache.insert(key.to_string(), px);
+                }
+                if self.renderer.get_icon(key).is_some() {
+                    uploaded = true;
+                }
+            }
+        }
+        self.trash_icons_loaded = self.renderer.get_icon("sys:trash_empty").is_some()
+            && self.renderer.get_icon("sys:trash_full").is_some();
+        uploaded
     }
 
     fn refresh_trash_status(&mut self) {
         if !self.config.show_dock_trash {
             return;
         }
-        self.ensure_trash_icons_loaded();
+        let newly_loaded = self.ensure_trash_icons_loaded();
+        if newly_loaded && self.vis == DockVisibility::Shown {
+            self.request_render();
+        }
         if self.trash_loading.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -3654,6 +3711,7 @@ impl LiquidGlassDockInner {
         }
         self.status = system_status::query_system_status();
         self.refresh_running_apps();
+        self.refresh_trash_status();
         self.update_dock_window_geometry();
         let defer_dupl = self.config.auto_hide && !self.docked_on_desktop;
         self.renderer
@@ -4151,6 +4209,13 @@ impl LiquidGlassDockInner {
         }
         self.needs_render = false;
         self.last_render = Instant::now();
+        // Belt-and-suspenders: guarantee built-in Finder & Trash GPU bitmaps exist BEFORE BeginDraw
+        if self.config.show_dock_finder {
+            self.ensure_finder_icon_loaded();
+        }
+        if self.config.show_dock_trash {
+            self.ensure_trash_icons_loaded();
+        }
         // Always draw resting Dock at slide_y=0, alpha=1; hardware DComp handles slide-in/out!
         let alpha = 1.0f32;
         let layout = self.compute_layout(0.0);
@@ -7105,6 +7170,9 @@ impl LiquidGlassDockInner {
                     }
                     219 => {
                         updater::download_and_install_async(self.dock_hwnd);
+                        if let Some(ref mut f) = self.flyout {
+                            f.select_settings_system_tab();
+                        }
                         self.open_settings_panel();
                     }
                     220 => {
