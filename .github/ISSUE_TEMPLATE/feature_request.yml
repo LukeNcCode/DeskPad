@@ -1,0 +1,51 @@
+name: "✨ 功能建议 / 体验优化"
+description: 提出新功能想法、交互细节优化或视觉改进建议
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        欢迎提出任何能让 DeskPad 更顺手、更精致的想法！
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: 建议所属区域
+      options:
+        - 液态玻璃软件坞 (Dock)
+        - 顶部状态横条 (Top Bar)
+        - 启动台 (Launchpad)
+        - 截图 / 滚动长图 / 贴图
+        - 剪贴板历史
+        - Spotlight 全盘搜索
+        - 偏好设置 / 系统集成 / 自动更新
+        - 全新功能模块
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: 使用场景与痛点
+      description: 你在什么使用场景下遇到了不便？希望解决什么问题？
+      placeholder: 例如：在多屏办公时，希望能...
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望的实现方式或交互效果
+      description: 描述你理想中的操作方式、外观效果，或参考的 macOS / 其他工具体验
+      placeholder: 例如：希望在偏好设置中增加一个开关...
+    validations:
+      required: true
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: 补充说明 / 参考图（可选）
+      description: 可直接拖入参考截图或草图
+    validations:
+      required: false

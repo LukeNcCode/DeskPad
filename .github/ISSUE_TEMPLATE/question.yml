@@ -1,0 +1,28 @@
+name: "💬 使用咨询 / 兼容性反馈"
+description: 询问某项功能的用法、配置方式，或反馈特定软件的适配情况
+title: "[Question] "
+labels: ["question"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: DeskPad 版本号（可选）
+      placeholder: 例如：v4.9.9
+    validations:
+      required: false
+
+  - type: textarea
+    id: question
+    attributes:
+      label: 想咨询或反馈的内容
+      description: 请清晰描述你遇到的问题或想了解的功能用法
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: 相关环境或软件信息（可选）
+      description: 例如涉及的第三方软件名称、系统版本或相关截图
+    validations:
+      required: false
