@@ -1103,13 +1103,13 @@ impl LaunchpadAppInner {
             );
             let _ = ShowWindow(self.overlay_hwnd, SW_SHOW);
         }
-        // Force foreground + keyboard focus ABOVE TopMenuBar even when opened via WinKeyHook or Dock!
-        force_activate_window(self.overlay_hwnd);
-
-        // Suppress TopBar Z-order & hide Dock cleanly BEHIND the already-visible Launchpad overlay!
+        // Suppress TopBar Z-order & hide Dock cleanly BEFORE activating Launchpad so any
+        // immediate foreground WinEvent never races to slide TopBar out over fullscreen video!
         if let Some(ref mut dock) = self.dock {
             dock.on_launchpad_opened();
         }
+        // Force foreground + keyboard focus ABOVE TopMenuBar even when opened via WinKeyHook or Dock!
+        force_activate_window(self.overlay_hwnd);
 
         // Launch native 240Hz DWM hardware animation ONCE and arm a single completion timer!
         self.phase_started_at = Instant::now();

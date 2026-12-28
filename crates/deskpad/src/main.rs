@@ -19,6 +19,7 @@ mod ipc;
 mod launchpad;
 mod layout_store;
 mod liquid_glass;
+mod logger;
 mod long_screenshot;
 mod lyrics;
 mod media_control;
@@ -117,11 +118,12 @@ fn install_panic_safety_hook() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         // Under `panic = "abort"`, Drop never runs — always restore the native Windows 11
-        // taskbar and desktop icons before aborting so the user is never stranded!
-        let _ = std::panic::catch_unwind(|| {
+        // taskbar and desktop icons, and persist full panic + backtrace to `crash.log`!
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            logger::log_panic(info);
             taskbar_guard::restore_native_taskbar_from_saved_config();
             desktop_icons::set_desktop_icons_visible(true);
-        });
+        }));
         prev(info);
     }));
 }
@@ -203,6 +205,8 @@ fn main() {
         return;
     }
 
+    logger::init(&format!("{:?}", mode));
+
     // During logon boot (--silent), wait passively until Explorer finishes dismissing the Welcome
     // screen (returns in 0ms whenever Explorer is already running).
     if mode == LaunchMode::Silent {
@@ -214,8 +218,13 @@ fn main() {
 
     let defer_launchpad_load = mode == LaunchMode::Silent;
     let mut app = match launchpad::LaunchpadApp::create(defer_launchpad_load) {
-        Ok(app) => app,
-        Err(_) => {
+        Ok(app) => {
+            logger::log_info("app", "LaunchpadApp initialized cleanly");
+            app
+        }
+        Err(e) => {
+            logger::log_error("app", &format!("LaunchpadApp::create failed: {:?}", e));
+            logger::flush();
             return;
         }
     };
@@ -256,6 +265,8 @@ fn main() {
     stop_watchers.store(true, Ordering::Relaxed);
     drop(app);
     anim::shutdown_vsync_hub();
+    logger::log_info("app", "DeskPad exited cleanly");
+    logger::flush();
 }
 
 #[cfg(test)]

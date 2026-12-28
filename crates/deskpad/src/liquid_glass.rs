@@ -426,6 +426,7 @@ impl SharedGpuContext {
             } else {
                 false
             };
+            let mut used_warp = false;
             if !created_preferred
                 && D3D11CreateDevice(
                     None,
@@ -440,6 +441,7 @@ impl SharedGpuContext {
                 )
                 .is_err()
             {
+                used_warp = true;
                 D3D11CreateDevice(
                     None,
                     D3D_DRIVER_TYPE_WARP,
@@ -456,8 +458,9 @@ impl SharedGpuContext {
             let d3d_ctx = d3d_ctx.unwrap();
             let dxgi_device: IDXGIDevice = d3d_device.cast()?;
             let adapter = dxgi_device.GetAdapter()?;
-            let is_integrated_gpu = adapter
-                .GetDesc()
+            let adapter_desc = adapter.GetDesc().ok();
+            let is_integrated_gpu = adapter_desc
+                .as_ref()
                 .map(|d| {
                     classify_integrated_gpu(
                         d.VendorId,
@@ -466,6 +469,24 @@ impl SharedGpuContext {
                     )
                 })
                 .unwrap_or(false);
+            if let Some(ref d) = adapter_desc {
+                let name_len = d
+                    .Description
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(d.Description.len());
+                let gpu_name = String::from_utf16_lossy(&d.Description[..name_len]);
+                let vram_mb = d.DedicatedVideoMemory / (1024 * 1024);
+                let msg = format!(
+                    "D3D11 adapter=\"{}\" vendor=0x{:04X} vram={}MiB igpu={} warp={}",
+                    gpu_name, d.VendorId, vram_mb, is_integrated_gpu, used_warp
+                );
+                if used_warp {
+                    crate::logger::log_warn("gpu", &msg);
+                } else {
+                    crate::logger::log_info("gpu", &msg);
+                }
+            }
             let dxgi_factory: IDXGIFactory2 = adapter.GetParent()?;
             let dcomp_device: IDCompositionDesktopDevice = DCompositionCreateDevice3(&dxgi_device)?;
             let d2d_factory: ID2D1Factory1 =
@@ -2045,9 +2066,9 @@ fn compile_hlsl(
                     err_blob.GetBufferPointer() as *const u8,
                     err_blob.GetBufferSize(),
                 );
-                eprintln!(
-                    "HLSL compile error: {}",
-                    String::from_utf8_lossy(msg)
+                crate::logger::log_error(
+                    "hlsl",
+                    &format!("HLSL compile error: {}", String::from_utf8_lossy(msg)),
                 );
             }
             return Err(e);

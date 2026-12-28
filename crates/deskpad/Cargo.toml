@@ -1,6 +1,6 @@
 [package]
 name = "deskpad"
-version = "4.9.7"
+version = "4.9.8"
 edition = "2021"
 build = "build.rs"
 
@@ -55,6 +55,7 @@ features = [
     "Win32_System_Diagnostics_Debug",
     "Win32_System_IO",
     "Win32_System_Ioctl",
+    "Win32_System_Kernel",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Ole",

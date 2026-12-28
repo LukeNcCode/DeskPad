@@ -259,6 +259,13 @@ pub fn check_for_updates_async(notify_hwnd: HWND, silent: bool) {
         match fetch_latest_release() {
             Ok((rel, node_name, prefix)) => {
                 if is_newer_version(CURRENT_VERSION, &rel.version) {
+                    crate::logger::log_info(
+                        "updater",
+                        &format!(
+                            "update available: v{} -> v{} via {} ({} bytes)",
+                            CURRENT_VERSION, rel.version, node_name, rel.size_bytes
+                        ),
+                    );
                     update_phase_with_time(
                         hwnd,
                         UpdatePhase::Available {
@@ -287,6 +294,10 @@ pub fn check_for_updates_async(notify_hwnd: HWND, silent: bool) {
                 }
             }
             Err(err) => {
+                crate::logger::log_warn(
+                    "updater",
+                    &format!("update check failed (silent={}): {}", silent, err),
+                );
                 if !silent {
                     update_phase(hwnd, UpdatePhase::Error(err), None);
                 }
@@ -463,6 +474,10 @@ fn run_download_and_launch(
         preferred,
     ) {
         Ok((installer_path, verified_sha256)) => {
+            crate::logger::log_info(
+                "updater",
+                &format!("downloaded & verified v{} installer, launching setup", version),
+            );
             update_phase_with_time(
                 hwnd,
                 UpdatePhase::Installing {
@@ -472,6 +487,10 @@ fn run_download_and_launch(
                 true,
             );
             if !launch_installer(&installer_path, &verified_sha256) {
+                crate::logger::log_warn(
+                    "updater",
+                    &format!("installer launch cancelled or failed for v{}", version),
+                );
                 update_phase(
                     hwnd,
                     UpdatePhase::ReadyToInstall {
@@ -484,6 +503,10 @@ fn run_download_and_launch(
             }
         }
         Err(err) => {
+            crate::logger::log_error(
+                "updater",
+                &format!("download/verify failed for v{}: {}", version, err),
+            );
             update_phase(hwnd, UpdatePhase::Error(err), None);
         }
     }

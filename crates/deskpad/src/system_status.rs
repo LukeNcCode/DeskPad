@@ -8,6 +8,7 @@ use std::sync::Mutex;
 
 use windows::core::{GUID, HRESULT, IUnknown, Interface, PCWSTR, PWSTR, w};
 use windows::Win32::Foundation::{BOOL, CloseHandle, ERROR_SUCCESS, HLOCAL, HWND, LPARAM, LocalFree, MAX_PATH, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC, GetMonitorInfoW, HDC,
@@ -46,11 +47,11 @@ use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, SIGDN_FILESYSPATH, Shell,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, FindWindowW, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW,
-    GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowLongW, GetWindowRect,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW,
-    SW_MINIMIZE, SW_RESTORE, SetForegroundWindow, ShowWindowAsync, WS_CAPTION, WS_EX_APPWINDOW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    EnumWindows, FindWindowExW, FindWindowW, GW_HWNDNEXT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE,
+    GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowLongW,
+    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    PostMessageW, SW_MINIMIZE, SW_RESTORE, SetForegroundWindow, ShowWindowAsync, WS_CAPTION,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 #[link(name = "user32")]
@@ -1004,6 +1005,96 @@ pub fn classify_foreground_window(
     classify_foreground_window_with_monitor(exclude_hwnds, custom_game_exes).0
 }
 
+fn is_deskpad_overlay_class(cls: &str) -> bool {
+    cls.starts_with("DeskPad_")
+}
+
+fn is_shell_or_desktop_class(cls: &str) -> bool {
+    matches!(
+        cls,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "Shell_InputSwitchTopLevelWindow"
+            | "Windows.UI.Core.CoreWindow"
+            | "ForegroundStaging"
+            | "ApplicationManager_DesktopShellWindow"
+            | "IME"
+            | "MSCTFIME UI"
+            | "tooltips_class32"
+    )
+}
+
+unsafe fn is_window_dwm_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked: u32 = 0;
+    DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED,
+        &mut cloaked as *mut u32 as *mut _,
+        std::mem::size_of::<u32>() as u32,
+    )
+    .is_ok()
+        && cloaked != 0
+}
+
+unsafe fn read_window_class(hwnd: HWND) -> String {
+    let mut cls_buf = [0u16; 64];
+    let cls_len = GetClassNameW(hwnd, &mut cls_buf) as usize;
+    String::from_utf16_lossy(&cls_buf[..cls_len])
+}
+
+/// When one of DeskPad's own overlays (Launchpad, Spotlight, Clipboard, Screenshot, Flyout) holds
+/// foreground focus, walks down the Z-order to find the real visible application window directly
+/// underneath so fullscreen video/game detection never falsely drops back to `Normal`!
+unsafe fn find_underlying_app_window(
+    start: HWND,
+    exclude_hwnds: &[HWND],
+) -> Option<(HWND, String)> {
+    let mut cur = start;
+    for _ in 0..256 {
+        let Ok(next) = GetWindow(cur, GW_HWNDNEXT) else {
+            break;
+        };
+        if next.is_invalid() {
+            break;
+        }
+        cur = next;
+        if exclude_hwnds.contains(&cur)
+            || !IsWindowVisible(cur).as_bool()
+            || IsIconic(cur).as_bool()
+        {
+            continue;
+        }
+        let cls = read_window_class(cur);
+        if is_deskpad_overlay_class(&cls) {
+            continue;
+        }
+        if cls == "Progman" || cls == "WorkerW" {
+            return None;
+        }
+        if is_shell_or_desktop_class(&cls) {
+            continue;
+        }
+        let ex_style = GetWindowLongW(cur, GWL_EXSTYLE) as u32;
+        if (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0)) != 0 {
+            continue;
+        }
+        if is_window_dwm_cloaked(cur) {
+            continue;
+        }
+        let mut rc = RECT::default();
+        if GetWindowRect(cur, &mut rc).is_err()
+            || (rc.right - rc.left) <= 1
+            || (rc.bottom - rc.top) <= 1
+        {
+            continue;
+        }
+        return Some((cur, cls));
+    }
+    None
+}
+
 /// Classifies the foreground window AND reports which monitor `RECT` it occupies (when fullscreen),
 /// enabling true per-monitor TopBar & Dock fullscreen isolation on multi-monitor setups!
 pub fn classify_foreground_window_with_monitor(
@@ -1011,8 +1102,25 @@ pub fn classify_foreground_window_with_monitor(
     custom_game_exes: &[String],
 ) -> (WindowFullscreenTier, Option<RECT>) {
     unsafe {
-        let fg = GetForegroundWindow();
-        let fg_mon_rect = if !fg.is_invalid() {
+        let raw_fg = GetForegroundWindow();
+        if raw_fg.is_invalid() {
+            return (WindowFullscreenTier::Normal, None);
+        }
+
+        let raw_cls = read_window_class(raw_fg);
+        let (fg, cls) = if exclude_hwnds.contains(&raw_fg) || is_deskpad_overlay_class(&raw_cls) {
+            match find_underlying_app_window(raw_fg, exclude_hwnds) {
+                Some(found) => found,
+                None => return (WindowFullscreenTier::Normal, None),
+            }
+        } else {
+            if IsIconic(raw_fg).as_bool() || is_shell_or_desktop_class(&raw_cls) {
+                return (WindowFullscreenTier::Normal, None);
+            }
+            (raw_fg, raw_cls)
+        };
+
+        let fg_mon_rect = {
             let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
             let mut mi = MONITORINFO {
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -1023,39 +1131,11 @@ pub fn classify_foreground_window_with_monitor(
             } else {
                 None
             }
-        } else {
-            None
         };
 
         let os_d3d_fullscreen = SHQueryUserNotificationState()
             .map(|state| state == QUNS_RUNNING_D3D_FULL_SCREEN)
             .unwrap_or(false);
-
-        if fg.is_invalid() || exclude_hwnds.contains(&fg) || IsIconic(fg).as_bool() {
-            return (WindowFullscreenTier::Normal, None);
-        }
-
-        let mut cls_buf = [0u16; 64];
-        let cls_len = GetClassNameW(fg, &mut cls_buf) as usize;
-        let cls = String::from_utf16_lossy(&cls_buf[..cls_len]);
-        if matches!(
-            cls.as_str(),
-            "Progman"
-                | "WorkerW"
-                | "Shell_TrayWnd"
-                | "Shell_SecondaryTrayWnd"
-                | "DeskPad_Launchpad_Overlay_v1"
-                | "DeskPad_TopMenuBar_v4"
-                | "DeskPad_LiquidGlass_Dock_v3"
-                | "DeskPad_LiquidGlass_Flyout_v3"
-                | "DeskPad_Clipboard_Panel_v1"
-                | "DeskPad_Screenshot_Overlay_v1"
-                | "DeskPad_Pinned_Image_v1"
-                | "DeskPad_LongCapture_Border_v1"
-                | "DeskPad_LongCapture_Panel_v1"
-        ) {
-            return (WindowFullscreenTier::Normal, None);
-        }
 
         // 2. Normal maximized windows (Chrome, VSCode, Explorer, QQ...) have WS_CAPTION + IsZoomed
         // and MUST NEVER be mistaken for fullscreen games even when hiding native taskbar expands rcWork!

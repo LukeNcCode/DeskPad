@@ -7312,6 +7312,10 @@ impl LiquidGlassDockInner {
                     self.last_auto_update_check = Some(Instant::now());
                     updater::download_and_install_async(self.dock_hwnd);
                 }
+                SettingsAction::OpenLogsFolder => {
+                    self.begin_pending_launch_focus(true, Some("Logs"));
+                    crate::logger::open_logs_folder();
+                }
                 SettingsAction::CloneWindowsTaskbar => {
                     self.clone_windows_taskbar_into_dock();
                 }
@@ -8192,9 +8196,11 @@ unsafe extern "system" fn dock_wnd_proc(
                 WM_POWERBROADCAST => {
                     match wparam.0 {
                         PBT_APMSUSPEND => {
+                            crate::logger::log_info("power", "system suspending, ending capture session");
                             dock.renderer.end_capture_session();
                         }
                         PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC => {
+                            crate::logger::log_info("power", "system resumed, scheduling wake recovery");
                             dock.schedule_wake_recovery();
                         }
                         PBT_APMPOWERSTATUSCHANGE => {
@@ -8215,10 +8221,12 @@ unsafe extern "system" fn dock_wnd_proc(
                 WM_WTSSESSION_CHANGE => {
                     match wparam.0 {
                         WTS_SESSION_LOCK => {
+                            crate::logger::log_info("session", "session locked");
                             hotkey_hook::reset_state();
                             dock.renderer.end_capture_session();
                         }
                         WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT => {
+                            crate::logger::log_info("session", "session unlocked, reinstalling WinKeyHook");
                             // Immediately reset & reinstall WinKeyHook on unlock (0ms delay!) so even
                             // pressing Win immediately after login never leaks to Windows Start Menu!
                             hotkey_hook::reset_state();
@@ -8233,6 +8241,7 @@ unsafe extern "system" fn dock_wnd_proc(
                     return LRESULT(0);
                 }
                 WM_DISPLAYCHANGE | WM_DPICHANGED => {
+                    crate::logger::log_info("display", "display or DPI change detected");
                     dock.handle_display_or_dpi_change();
                     return LRESULT(0);
                 }

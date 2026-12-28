@@ -77,13 +77,33 @@ pub fn load_json_with_backup<T: DeserializeOwned>(path: &Path) -> LoadOutcome<T>
     match read_string_with_retry(path) {
         Ok(text) => match serde_json::from_str::<T>(&text) {
             Ok(val) => LoadOutcome::Loaded(val),
-            Err(_) => {
+            Err(err) => {
                 let backup_path = backup_corrupt_file(path);
+                let fname = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("unknown");
+                crate::logger::log_warn(
+                    "config",
+                    &format!(
+                        "corrupt JSON in {} (err={}), backed_up={}",
+                        fname,
+                        err,
+                        backup_path.is_some()
+                    ),
+                );
                 LoadOutcome::Corrupt { backup_path }
             }
         },
         Err(e) if e.kind() == ErrorKind::NotFound => LoadOutcome::NotFound,
-        Err(_) => LoadOutcome::IoError,
+        Err(e) => {
+            let fname = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("unknown");
+            crate::logger::log_warn("config", &format!("failed to read {}: {}", fname, e));
+            LoadOutcome::IoError
+        }
     }
 }
 

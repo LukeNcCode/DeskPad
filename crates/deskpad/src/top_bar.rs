@@ -750,7 +750,7 @@ impl TopMenuBarInner {
     }
 
     fn reveal_with_slide(&mut self) {
-        if !self.enabled || self.hidden_for_game {
+        if !self.enabled || self.hidden_for_game || self.suppressed_for_launchpad {
             return;
         }
         if !self.visible {
@@ -959,6 +959,21 @@ impl TopMenuBarInner {
 
         if !self.enabled {
             self.set_window_visible(false);
+            return;
+        }
+
+        // While Launchpad's fullscreen overlay is open, never slide TopBar out or promote its Z-order;
+        // only track state flags cleanly so closing Launchpad over a fullscreen video stays hidden!
+        if self.suppressed_for_launchpad {
+            self.fs_arm_since = None;
+            self.fs_leave_since = None;
+            if self.in_borderless_fullscreen && self.auto_hide_in_fullscreen {
+                self.fs_revealed = false;
+                if self.visible {
+                    self.slide.snap(0.0);
+                    self.set_window_visible(false);
+                }
+            }
             return;
         }
 

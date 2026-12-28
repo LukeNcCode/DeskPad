@@ -158,6 +158,7 @@ pub enum SettingsAction {
     LaunchScreenshotNow,
     OpenClipboardNow,
     TriggerUpdateAction,
+    OpenLogsFolder,
     CloneWindowsTaskbar,
     RestoreDockPinBackup,
     CycleHotCorner(u8),
@@ -248,6 +249,7 @@ enum FlyoutHit {
     SettingsQuickScreenshot,
     SettingsQuickClipboard,
     SettingsUpdateAction,
+    SettingsOpenLogs,
     SettingsCloneTaskbar,
     SettingsRestorePinBackup,
     SettingsHotCorner(u8),
@@ -311,6 +313,7 @@ struct StatusFlyoutInner {
     screenshot_hotkey_conflict: bool,
     clipboard_hotkey_conflict: bool,
     update_snap: UpdateSnapshot,
+    logs_total_bytes: u64,
     pin_clone_notice: Option<(String, bool)>,
     audio_devices: Vec<AudioDeviceInfo>,
     power_plans: Vec<PowerPlanInfo>,
@@ -448,6 +451,7 @@ impl StatusFlyout {
                 screenshot_hotkey_conflict: false,
                 clipboard_hotkey_conflict: false,
                 update_snap: UpdateSnapshot::default(),
+                logs_total_bytes: 0,
                 pin_clone_notice: None,
                 audio_devices: Vec::new(),
                 power_plans: Vec::new(),
@@ -1143,7 +1147,9 @@ impl StatusFlyoutInner {
                     self.cal_month = self.status.month;
                 }
             }
-            FlyoutKind::Settings => {}
+            FlyoutKind::Settings => {
+                self.logs_total_bytes = crate::logger::total_logs_bytes();
+            }
         }
     }
 
@@ -2585,24 +2591,27 @@ impl StatusFlyoutInner {
     }
 
     fn settings_update_card_rects(&self, p: D2D_RECT_F) -> (D2D_RECT_F, D2D_RECT_F, D2D_RECT_F) {
-        let card = rect(p.left + 16.0, p.top + 108.0, p.right - 16.0, p.top + 192.0);
+        let card = rect(p.left + 16.0, p.top + 106.0, p.right - 16.0, p.top + 188.0);
         let toggle_row = rect(card.left, card.top, card.right, card.top + 30.0);
-        let btn = rect(card.right - 92.0, card.top + 42.0, card.right - 10.0, card.top + 70.0);
+        let btn = rect(card.right - 92.0, card.top + 40.0, card.right - 10.0, card.top + 68.0);
         (card, toggle_row, btn)
     }
 
-    fn settings_power_card_rect(&self, p: D2D_RECT_F) -> D2D_RECT_F {
-        rect(p.left + 16.0, p.top + 222.0, p.right - 16.0, p.top + 276.0)
+    fn settings_power_logs_rects(&self, p: D2D_RECT_F) -> (D2D_RECT_F, D2D_RECT_F, D2D_RECT_F) {
+        let card = rect(p.left + 16.0, p.top + 212.0, p.right - 16.0, p.top + 294.0);
+        let pwr_row = rect(card.left, card.top, card.right, card.top + 30.0);
+        let logs_btn = rect(card.right - 92.0, card.top + 42.0, card.right - 10.0, card.top + 70.0);
+        (card, pwr_row, logs_btn)
     }
 
     fn settings_game_card_rect(&self, p: D2D_RECT_F) -> D2D_RECT_F {
         let count = self.settings_cfg.game_fullscreen_blacklist.len().min(6);
         let h = if count == 0 {
-            56.0
+            54.0
         } else {
-            30.0 + count.div_ceil(2) as f32 * 28.0 + 8.0
+            28.0 + count.div_ceil(2) as f32 * 26.0 + 6.0
         };
-        rect(p.left + 16.0, p.top + 306.0, p.right - 16.0, p.top + 306.0 + h)
+        rect(p.left + 16.0, p.top + 318.0, p.right - 16.0, p.top + 318.0 + h)
     }
 
     fn settings_game_chip_rects(&self, p: D2D_RECT_F) -> Vec<(D2D_RECT_F, usize)> {
@@ -2614,14 +2623,14 @@ impl StatusFlyoutInner {
         let pad = 10.0;
         let gap = 8.0;
         let cw = (card.right - card.left - pad * 2.0 - gap) * 0.5;
-        let chip_top = card.top + 28.0;
+        let chip_top = card.top + 26.0;
         (0..count)
             .map(|i| {
                 let col = (i % 2) as f32;
                 let row = (i / 2) as f32;
                 let x0 = card.left + pad + col * (cw + gap);
-                let y0 = chip_top + row * 28.0;
-                (rect(x0, y0, x0 + cw, y0 + 24.0), i)
+                let y0 = chip_top + row * 26.0;
+                (rect(x0, y0, x0 + cw, y0 + 22.0), i)
             })
             .collect()
     }
@@ -3363,27 +3372,56 @@ impl StatusFlyoutInner {
             );
         }
 
-        // Card 2: Battery Saver & Rendering
-        self.draw_settings_section_title(p, p.top + 204.0, "节能与渲染", alpha);
-        let pwr_card = self.settings_power_card_rect(p);
+        // Card 2: Battery Saver & Local Runtime/Crash Diagnostics Logs
+        self.draw_settings_section_title(p, p.top + 195.0, "节能与诊断日志", alpha);
+        let (pwr_card, pwr_row, logs_btn) = self.settings_power_logs_rects(p);
         self.draw_settings_card(pwr_card, alpha);
-        let pwr_row = rect(pwr_card.left, pwr_card.top + 2.0, pwr_card.right, pwr_card.top + 30.0);
         self.draw_settings_toggle_row(
             pwr_row,
             "离电省电（降帧 + 免全屏显存镜像）",
             SettingsToggleId::BatterySaverFps,
-            false,
+            true,
             alpha,
         );
         self.renderer.draw_text(
-            "使用电池时自动降低待机刷新率，并暂停后台全屏镜像以延长续航",
+            "运行与崩溃日志",
+            &self.renderer.fmt_body,
+            rect(pwr_card.left + 12.0, pwr_card.top + 36.0, logs_btn.left - 8.0, pwr_card.top + 56.0),
+            self.ink(0.90 * alpha),
+        );
+        let log_sub = if self.logs_total_bytes > 0 {
+            format!(
+                "已用 {} · 自动轮转 · 异常记录堆栈",
+                system_status::format_bytes_human(self.logs_total_bytes)
+            )
+        } else {
+            "仅存本地 · 自动轮转 · 异常记录堆栈".to_string()
+        };
+        self.renderer.draw_text(
+            &log_sub,
             &self.renderer.fmt_small,
-            rect(pwr_card.left + 12.0, pwr_card.top + 31.0, pwr_card.right - 12.0, pwr_card.bottom - 5.0),
-            self.ink(0.48 * alpha),
+            rect(pwr_card.left + 12.0, pwr_card.top + 56.0, logs_btn.left - 8.0, pwr_card.bottom - 6.0),
+            self.ink(0.50 * alpha),
+        );
+        let log_hov = self.hovered == Some(FlyoutHit::SettingsOpenLogs);
+        self.renderer.fill_rr(
+            logs_btn,
+            7.0,
+            self.surface(
+                if log_hov { 0.18 } else { 0.10 },
+                if log_hov { 0.13 } else { 0.07 },
+                alpha,
+            ),
+        );
+        self.renderer.draw_text(
+            "打开日志",
+            &self.renderer.fmt_small_center,
+            logs_btn,
+            self.ink(0.92 * alpha),
         );
 
         // Card 3: Fullscreen Game Blacklist (always visible with clear empty state!)
-        self.draw_settings_section_title(p, p.top + 288.0, "全屏游戏免打扰名单", alpha);
+        self.draw_settings_section_title(p, p.top + 301.0, "全屏游戏免打扰名单", alpha);
         let game_card = self.settings_game_card_rect(p);
         self.draw_settings_card(game_card, alpha);
         if self.settings_cfg.game_fullscreen_blacklist.is_empty() {
@@ -4369,11 +4407,12 @@ impl StatusFlyoutInner {
                         if point_in_rect(x, sy, upd_btn) {
                             return Some(FlyoutHit::SettingsUpdateAction);
                         }
-                        let pwr_card = self.settings_power_card_rect(p);
-                        let pwr_row =
-                            rect(pwr_card.left, pwr_card.top + 2.0, pwr_card.right, pwr_card.top + 30.0);
+                        let (_, pwr_row, logs_btn) = self.settings_power_logs_rects(p);
                         if point_in_rect(x, sy, pwr_row) {
                             return Some(FlyoutHit::SettingsToggle(SettingsToggleId::BatterySaverFps));
+                        }
+                        if point_in_rect(x, sy, logs_btn) {
+                            return Some(FlyoutHit::SettingsOpenLogs);
                         }
                         for (cr, i) in self.settings_game_chip_rects(p) {
                             if point_in_rect(x, sy, cr) {
@@ -4795,6 +4834,9 @@ impl StatusFlyoutInner {
                 if self.settings_tab != tab {
                     self.settings_tab = tab;
                     self.settings_scroll_y = 0.0;
+                    if tab == SettingsTab::System {
+                        self.logs_total_bytes = crate::logger::total_logs_bytes();
+                    }
                     if self.recording_hotkey.take().is_some() {
                         self.set_keyboard_focus_mode(false);
                         self.push_settings_action(SettingsAction::SetHotkeyRecording(false));
@@ -4807,6 +4849,7 @@ impl StatusFlyoutInner {
                 if self.settings_tab != SettingsTab::System {
                     self.settings_tab = SettingsTab::System;
                     self.settings_scroll_y = 0.0;
+                    self.logs_total_bytes = crate::logger::total_logs_bytes();
                     if self.recording_hotkey.take().is_some() {
                         self.set_keyboard_focus_mode(false);
                         self.push_settings_action(SettingsAction::SetHotkeyRecording(false));
@@ -4936,6 +4979,10 @@ impl StatusFlyoutInner {
                     self.push_settings_action(SettingsAction::TriggerUpdateAction);
                     self.render_frame();
                 }
+            }
+            FlyoutHit::SettingsOpenLogs => {
+                self.hide_immediately();
+                self.push_settings_action(SettingsAction::OpenLogsFolder);
             }
             FlyoutHit::SettingsCloneTaskbar => {
                 self.push_settings_action(SettingsAction::CloneWindowsTaskbar);
@@ -5741,11 +5788,11 @@ fn settings_tab_content_height_dip(tab: SettingsTab, game_blacklist_len: usize) 
         SettingsTab::System => {
             let count = game_blacklist_len.min(6);
             let game_h = if count == 0 {
-                56.0
+                54.0
             } else {
-                30.0 + count.div_ceil(2) as f32 * 28.0 + 8.0
+                28.0 + count.div_ceil(2) as f32 * 26.0 + 6.0
             };
-            306.0 + game_h + 16.0
+            318.0 + game_h + 14.0
         }
     }
 }
