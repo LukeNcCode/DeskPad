@@ -1,12 +1,14 @@
 use std::ffi::c_void;
+use std::io::Read;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 
 use windows::core::{implement, w, Error, GUID, HRESULT, Interface, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     BOOL, CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, CloseHandle, E_NOINTERFACE, E_NOTIMPL,
-    E_POINTER, HANDLE, HMODULE, LPARAM, MAX_PATH, S_FALSE, S_OK, WPARAM,
+    E_OUTOFMEMORY, E_POINTER, HANDLE, HMODULE, LPARAM, MAX_PATH, S_FALSE, S_OK, WPARAM,
 };
 use windows::Win32::System::Com::{
     CoTaskMemAlloc, CoTaskMemFree, IBindCtx, IClassFactory, IClassFactory_Impl,
@@ -264,19 +266,34 @@ fn is_vault_collected() -> bool {
 }
 
 fn lnk_points_to_directory(lnk_path: &std::path::Path) -> bool {
-    // Fast binary check of Shell Link Header (`FileAttributes` at offset 0x18) so we don't spin
-    // up heavy COM inside Explorer's context-menu thread: bit 0x10 = FILE_ATTRIBUTE_DIRECTORY!
-    let Ok(bytes) = std::fs::read(lnk_path) else {
+    // Skip offline / cloud placeholder shortcuts (e.g. OneDrive Files On-Demand) so Explorer's
+    // right-click context menu NEVER blocks hydrating cloud files over the network!
+    const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
+    const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+    const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+    const CLOUD_MASK: u32 =
+        FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+
+    let Ok(meta) = std::fs::symlink_metadata(lnk_path) else {
         return false;
     };
-    if bytes.len() < 76 {
+    if (meta.file_attributes() & CLOUD_MASK) != 0 {
         return false;
     }
-    let header_size = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+
+    // Fast 76-byte Shell Link Header read (`FileAttributes` at offset 0x18: 0x10 = DIRECTORY).
+    let Ok(mut file) = std::fs::File::open(lnk_path) else {
+        return false;
+    };
+    let mut header = [0u8; 76];
+    if file.read_exact(&mut header).is_err() {
+        return false;
+    }
+    let header_size = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
     if header_size != 0x4C {
         return false;
     }
-    let file_attrs = u32::from_le_bytes([bytes[0x18], bytes[0x19], bytes[0x1A], bytes[0x1B]]);
+    let file_attrs = u32::from_le_bytes([header[0x18], header[0x19], header[0x1A], header[0x1B]]);
     (file_attrs & 0x10) != 0
 }
 
@@ -318,7 +335,7 @@ fn alloc_co_wstr(text: &str) -> windows::core::Result<PWSTR> {
     unsafe {
         let ptr = CoTaskMemAlloc(byte_len) as *mut u16;
         if ptr.is_null() {
-            return Err(Error::from(E_POINTER));
+            return Err(Error::from(E_OUTOFMEMORY));
         }
         std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
         Ok(PWSTR(ptr))
@@ -435,7 +452,7 @@ fn launch_deskpad_unpackaged(exe: &std::path::Path, arg: &str) -> bool {
         }
 
         let mut policy: u32 = PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_ENABLE_PROCESS_TREE;
-        let _ = UpdateProcThreadAttribute(
+        let policy_ok = UpdateProcThreadAttribute(
             attr_list,
             0,
             PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY,
@@ -443,10 +460,11 @@ fn launch_deskpad_unpackaged(exe: &std::path::Path, arg: &str) -> bool {
             std::mem::size_of::<u32>(),
             None,
             None,
-        );
+        )
+        .is_ok();
 
-        if !explorer_handle.is_invalid() {
-            let _ = UpdateProcThreadAttribute(
+        let parent_ok = if !explorer_handle.is_invalid() {
+            UpdateProcThreadAttribute(
                 attr_list,
                 0,
                 PROC_THREAD_ATTRIBUTE_PARENT_PROCESS,
@@ -454,10 +472,21 @@ fn launch_deskpad_unpackaged(exe: &std::path::Path, arg: &str) -> bool {
                 std::mem::size_of::<HANDLE>(),
                 None,
                 None,
-            );
+            )
+            .is_ok()
+        } else {
+            true
+        };
+
+        if !policy_ok || !parent_ok {
+            DeleteProcThreadAttributeList(attr_list);
+            if !explorer_handle.is_invalid() {
+                let _ = CloseHandle(explorer_handle);
+            }
+            return false;
         }
 
-        let mut si = STARTUPINFOEXW {
+        let si = STARTUPINFOEXW {
             StartupInfo: STARTUPINFOW {
                 cb: std::mem::size_of::<STARTUPINFOEXW>() as u32,
                 ..Default::default()
@@ -465,6 +494,7 @@ fn launch_deskpad_unpackaged(exe: &std::path::Path, arg: &str) -> bool {
             lpAttributeList: attr_list,
         };
         let mut pi = PROCESS_INFORMATION::default();
+        // Preserve provenance over the ENTIRE `STARTUPINFOEXW` struct (including `lpAttributeList`)!
         let ok = CreateProcessW(
             PCWSTR(exe_w.as_ptr()),
             PWSTR(cmd_w.as_mut_ptr()),
@@ -474,7 +504,7 @@ fn launch_deskpad_unpackaged(exe: &std::path::Path, arg: &str) -> bool {
             EXTENDED_STARTUPINFO_PRESENT,
             None,
             PCWSTR::null(),
-            &mut si.StartupInfo,
+            std::ptr::addr_of!(si).cast::<STARTUPINFOW>(),
             &mut pi,
         )
         .is_ok();

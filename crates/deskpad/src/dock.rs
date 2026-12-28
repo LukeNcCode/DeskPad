@@ -365,6 +365,9 @@ struct LiquidGlassDockInner {
     theme_sync_pending: bool,
     resolved_icon_paths: HashMap<String, PathBuf>,
     resolved_aumids: HashMap<String, Option<String>>,
+    /// Pinned browser-proxy web apps whose `.ico` was unavailable on startup; healed automatically
+    /// from the live window HWND as soon as the user launches that web app!
+    unresolved_proxy_icon_keys: HashSet<String>,
     status: SystemStatus,
     hover: Option<HitZone>,
     hover_since: Option<Instant>,
@@ -698,6 +701,7 @@ impl LiquidGlassDock {
                     theme_sync_pending: false,
                     resolved_icon_paths: HashMap::new(),
                     resolved_aumids: HashMap::new(),
+                    unresolved_proxy_icon_keys: HashSet::new(),
                     status,
                     hover: None,
                     hover_since: None,
@@ -1120,6 +1124,8 @@ impl LiquidGlassDockInner {
                 let mut tb = existing.remove(pos);
                 if (tb.dpi() - m.dpi).abs() >= 0.5 {
                     tb.update_monitor(m.rect, m.dpi);
+                } else {
+                    tb.refresh_upper_monitor_flag();
                 }
                 tb.set_enabled(true);
                 tb.set_auto_hide_in_fullscreen(self.config.top_bar_auto_hide_in_fullscreen);
@@ -1691,7 +1697,7 @@ impl LiquidGlassDockInner {
         if !self.allow_global_hooks {
             return;
         }
-        let want = self.config.spotlight_hotkey_enabled;
+        let want = self.config.spotlight_hotkey_enabled && !self.hotkey_recording_paused;
         // Primary path for normal apps: WH_KEYBOARD_LL intercepts Alt+Space BEFORE foreground apps
         // (Chrome/VS Code/Electron/Qt/IME/System Menu) or conflicting RegisterHotKey owners.
         if let Some(ref mut hook) = self.win_key_hook {
@@ -2014,7 +2020,7 @@ impl LiquidGlassDockInner {
         }
         self.handle_display_or_dpi_change();
         self.taskbar_guard.on_explorer_restarted();
-        self.for_each_top_bar_mut(|tb| tb.on_explorer_restarted());
+        self.for_each_top_bar_mut(|tb| tb.recover_after_wake());
         if let Some(ref mut proxy) = self.tray_proxy {
             proxy.on_explorer_restarted();
             proxy.request_refresh();
@@ -2053,13 +2059,15 @@ impl LiquidGlassDockInner {
 
     pub fn on_launchpad_closed(&mut self) {
         self.launchpad_open = false;
+        // Refresh live fullscreen/game state FIRST while `suppressed_for_launchpad` is still true
+        // so `set_launchpad_open(false)` never flashes TopBar visible over a fullscreen video!
+        self.sync_top_bar_live_state();
         self.for_each_top_bar_mut(|tb| tb.set_launchpad_open(false));
         if self.config.enabled && !self.config.auto_hide {
             self.show_dock();
         } else {
             self.sync_desktop_docked_state();
         }
-        self.sync_top_bar_live_state();
     }
 
     /// Keeps the Liquid Glass Dock smoothly docked & visible whenever the user is viewing Desktop
@@ -2408,21 +2416,34 @@ impl LiquidGlassDockInner {
                     pinned_aumid.as_deref(),
                 );
                 let mut px = icon_loader::load_shortcut_icon(&effective_launch, &src);
-                // Last-resort recovery for browser-proxy web apps whose `.ico` disappeared on disk
-                // while their window is currently open: extract the crisp icon from the live HWND!
+                self.unresolved_proxy_icon_keys.remove(&p.match_key);
+                // Last-resort recovery for browser-proxy web apps whose `.ico` disappeared on disk:
+                // extract from the live HWND now if running, or remember for auto-healing on launch!
                 if crate::shortcuts::is_browser_proxy_exe(live_target.as_deref())
                     && !matches!(src, IconSource::FileIndex(_, _))
                 {
-                    if let Some(first_win) = windows.first() {
-                        if let Some(win_px) = window_tracker::extract_hwnd_icon(first_win.hwnd) {
-                            px = win_px;
-                        }
+                    if let Some(win_px) = windows
+                        .first()
+                        .and_then(|w| window_tracker::extract_hwnd_icon(w.hwnd))
+                    {
+                        px = win_px;
+                    } else {
+                        self.unresolved_proxy_icon_keys.insert(p.match_key.clone());
                     }
                 }
                 self.renderer.set_icon(&p.match_key, &px);
                 self.icon_cache.insert(p.match_key.clone(), px);
                 self.resolved_icon_paths
                     .insert(p.match_key.clone(), live_icon_file.clone());
+            } else if self.unresolved_proxy_icon_keys.contains(&p.match_key) {
+                if let Some(win_px) = windows
+                    .first()
+                    .and_then(|w| window_tracker::extract_hwnd_icon(w.hwnd))
+                {
+                    self.renderer.set_icon(&p.match_key, &win_px);
+                    self.icon_cache.insert(p.match_key.clone(), win_px);
+                    self.unresolved_proxy_icon_keys.remove(&p.match_key);
+                }
             }
             pinned_entries.push(DockAppEntry {
                 key: p.match_key.clone(),
@@ -3721,6 +3742,14 @@ impl LiquidGlassDockInner {
         self.arm_since = None;
         self.leave_since = None;
         self.last_frame = Instant::now();
+        // Pre-seed cursor sweep glow from live cursor coordinates BEFORE Frame 0 so the entire
+        // DirectComposition slide-in runs with ZERO redundant D3D11/D2D/Present redraws!
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+            let _ = self.sync_cursor_sweep_from_point(pt);
+            self.mouse_glow = self.mouse_glow_target;
+            self.mouse_glow_pos = self.mouse_dip;
+        }
         // Render resting Dock ONCE and position off-bottom via hardware DirectComposition BEFORE ShowWindow!
         // Slide-in then runs purely in GPU DComp hardware (0 D3D11/D2D/Present calls per slide frame!).
         self.render_frame();
@@ -3996,38 +4025,37 @@ impl LiquidGlassDockInner {
         }
 
         // 5. True 2nd-order tactile hover lift, click bounce springs, AND continuous Liquid Glass cursor sweep
+        //    (Frozen during `Hiding` so slide-out stays 100% DirectComposition-only with zero D2D redraws!)
         if self.vis == DockVisibility::Shown {
             let mut pt = POINT::default();
             if unsafe { GetCursorPos(&mut pt) }.is_ok() {
                 let _ = self.sync_cursor_sweep_from_point(pt);
             }
-        } else {
-            self.mouse_glow_target = 0.0;
-        }
 
-        let glow_diff = self.mouse_glow_target - self.mouse_glow;
-        if glow_diff.abs() > 0.0025 {
-            let rate = if glow_diff > 0.0 { 15.0 } else { 10.5 };
-            let k = 1.0 - (-rate * dt).exp();
-            self.mouse_glow = (self.mouse_glow + glow_diff * k).clamp(0.0, 1.0);
-            content_dirty = true;
-        } else if (self.mouse_glow - self.mouse_glow_target).abs() > 1e-6 {
-            self.mouse_glow = self.mouse_glow_target;
-            content_dirty = true;
-        }
+            let glow_diff = self.mouse_glow_target - self.mouse_glow;
+            if glow_diff.abs() > 0.0025 {
+                let rate = if glow_diff > 0.0 { 15.0 } else { 10.5 };
+                let k = 1.0 - (-rate * dt).exp();
+                self.mouse_glow = (self.mouse_glow + glow_diff * k).clamp(0.0, 1.0);
+                content_dirty = true;
+            } else if (self.mouse_glow - self.mouse_glow_target).abs() > 1e-6 {
+                self.mouse_glow = self.mouse_glow_target;
+                content_dirty = true;
+            }
 
-        if self.mouse_glow > 0.0025 && self.mouse_glow_target > 0.0025 {
-            let dx = self.mouse_dip.0 - self.mouse_glow_pos.0;
-            let dy = self.mouse_dip.1 - self.mouse_glow_pos.1;
-            let dist = dx.hypot(dy);
-            if dist > 0.35 {
-                let pos_k = 1.0 - (-28.0 * dt).exp();
-                self.mouse_glow_pos.0 += dx * pos_k;
-                self.mouse_glow_pos.1 += dy * pos_k;
-                content_dirty = true;
-            } else if dist > 1e-4 {
-                self.mouse_glow_pos = self.mouse_dip;
-                content_dirty = true;
+            if self.mouse_glow > 0.0025 && self.mouse_glow_target > 0.0025 {
+                let dx = self.mouse_dip.0 - self.mouse_glow_pos.0;
+                let dy = self.mouse_dip.1 - self.mouse_glow_pos.1;
+                let dist = dx.hypot(dy);
+                if dist > 0.35 {
+                    let pos_k = 1.0 - (-28.0 * dt).exp();
+                    self.mouse_glow_pos.0 += dx * pos_k;
+                    self.mouse_glow_pos.1 += dy * pos_k;
+                    content_dirty = true;
+                } else if dist > 1e-4 {
+                    self.mouse_glow_pos = self.mouse_dip;
+                    content_dirty = true;
+                }
             }
         }
         let sweep_keep_fast = self
@@ -6015,8 +6043,15 @@ impl LiquidGlassDockInner {
             let layout = self.compute_layout(0.0);
 
             // 1. Dropped onto the Dock Recycle Bin -> safely recycle all dropped files/folders!
+            //    When built-in Finder sits directly adjacent on the left, NEVER bleed Trash's left
+            //    hitbox into Finder's right 4 DIP (prevents accidental silent file deletion!).
             if let Some(tr) = layout.trash {
-                if drop_x_dip >= tr.left - 4.0
+                let tr_left = if layout.finder.is_some() {
+                    tr.left
+                } else {
+                    tr.left - 4.0
+                };
+                if drop_x_dip >= tr_left
                     && drop_x_dip <= tr.right + 8.0
                     && drop_y_dip >= layout.pill.top - 16.0
                     && drop_y_dip <= layout.pill.bottom + 12.0
@@ -6035,8 +6070,18 @@ impl LiquidGlassDockInner {
 
             // 1.5 Dropped onto the built-in Finder (访达) -> open folders or reveal files in Explorer!
             if let Some(fr) = layout.finder {
-                if drop_x_dip >= fr.left - 4.0
-                    && drop_x_dip <= fr.right + 4.0
+                let fr_left = if layout.trash_divider.is_some() {
+                    fr.left - 4.0
+                } else {
+                    fr.left
+                };
+                let fr_right = if layout.trash.is_some() {
+                    fr.right
+                } else {
+                    fr.right + 4.0
+                };
+                if drop_x_dip >= fr_left
+                    && drop_x_dip < fr_right
                     && drop_y_dip >= layout.pill.top - 16.0
                     && drop_y_dip <= layout.pill.bottom + 12.0
                 {
@@ -7335,7 +7380,7 @@ impl LiquidGlassDockInner {
                 }
                 SettingsAction::SetHotkeyRecording(paused) => {
                     self.hotkey_recording_paused = paused;
-                    self.sync_custom_hotkeys();
+                    self.sync_spotlight_hotkey();
                 }
                 SettingsAction::CycleClipboardRetention => {
                     let next_days = crate::dock_config::next_clipboard_retention_days(

@@ -34,17 +34,26 @@ pub struct IconPos {
 pub struct DesktopLayout {
     #[serde(default)]
     pub items: HashMap<String, IconPos>,
+    #[serde(skip)]
+    pub load_failed_io: bool,
 }
 
 impl DesktopLayout {
     pub fn load(path: &Path) -> Self {
         match crate::persistence::load_json_with_backup::<DesktopLayout>(path) {
             crate::persistence::LoadOutcome::Loaded(d) => d,
+            crate::persistence::LoadOutcome::IoError => Self {
+                load_failed_io: true,
+                ..Self::default()
+            },
             _ => Self::default(),
         }
     }
 
     pub fn save(&self, path: &Path) {
+        if self.load_failed_io {
+            return;
+        }
         let _ = crate::persistence::atomic_write_json(path, self, true);
     }
 
@@ -128,7 +137,10 @@ pub fn capture_desktop_layout() -> Option<DesktopLayout> {
                 }
             }
         }
-        Some(DesktopLayout { items })
+        Some(DesktopLayout {
+            items,
+            load_failed_io: false,
+        })
     }
 }
 

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -28,14 +28,14 @@ use windows::Win32::NetworkManagement::IpHelper::{
 };
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::NetworkManagement::WiFi::{
-    DOT11_BSS_TYPE, WLAN_AVAILABLE_NETWORK_CONNECTED, WLAN_AVAILABLE_NETWORK_HAS_PROFILE,
-    WLAN_AVAILABLE_NETWORK_INCLUDE_ALL_MANUAL_HIDDEN_PROFILES, WLAN_AVAILABLE_NETWORK_LIST,
-    WLAN_CONNECTION_ATTRIBUTES, WLAN_CONNECTION_PARAMETERS, WLAN_INTERFACE_INFO,
-    WLAN_INTERFACE_INFO_LIST, WLAN_PROFILE_USER, WlanCloseHandle, WlanConnect, WlanDisconnect,
-    WlanEnumInterfaces, WlanFreeMemory, WlanGetAvailableNetworkList, WlanGetProfile,
-    WlanOpenHandle, WlanQueryInterface, WlanScan, WlanSetProfile, wlan_connection_mode_profile,
-    wlan_interface_state_connected, wlan_interface_state_disconnected,
-    wlan_intf_opcode_current_connection,
+    DOT11_BSS_TYPE, WLAN_AVAILABLE_NETWORK, WLAN_AVAILABLE_NETWORK_CONNECTED,
+    WLAN_AVAILABLE_NETWORK_HAS_PROFILE, WLAN_AVAILABLE_NETWORK_INCLUDE_ALL_MANUAL_HIDDEN_PROFILES,
+    WLAN_AVAILABLE_NETWORK_LIST, WLAN_CONNECTION_ATTRIBUTES, WLAN_CONNECTION_PARAMETERS,
+    WLAN_INTERFACE_INFO, WLAN_INTERFACE_INFO_LIST, WLAN_PROFILE_USER, WlanCloseHandle,
+    WlanConnect, WlanDisconnect, WlanEnumInterfaces, WlanFreeMemory, WlanGetAvailableNetworkList,
+    WlanGetProfile, WlanOpenHandle, WlanQueryInterface, WlanScan, WlanSetProfile,
+    wlan_connection_mode_profile, wlan_interface_state_connected,
+    wlan_interface_state_disconnected, wlan_intf_opcode_current_connection,
 };
 use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, STGM_READ};
@@ -106,6 +106,21 @@ pub struct ConnectivitySnapshot {
 
 static SNAPSHOT_CACHE: OnceLock<Mutex<ConnectivitySnapshot>> = OnceLock::new();
 static REFRESH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static ACTIVE_ACTIONS: AtomicUsize = AtomicUsize::new(0);
+static ACTION_GEN: AtomicU64 = AtomicU64::new(1);
+
+struct ActionGuard;
+impl Drop for ActionGuard {
+    fn drop(&mut self) {
+        ACTIVE_ACTIONS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn begin_action() -> (u64, ActionGuard) {
+    ACTIVE_ACTIONS.fetch_add(1, Ordering::AcqRel);
+    let gen = ACTION_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    (gen, ActionGuard)
+}
 
 fn cache() -> &'static Mutex<ConnectivitySnapshot> {
     SNAPSHOT_CACHE.get_or_init(|| Mutex::new(ConnectivitySnapshot::default()))
@@ -127,24 +142,43 @@ pub fn request_async_refresh(notify_hwnd: HWND, include_devices: bool) {
     {
         return;
     }
+    let start_gen = ACTION_GEN.load(Ordering::Acquire);
     let raw_hwnd = notify_hwnd.0 as isize;
     std::thread::spawn(move || {
-        let fresh = query_connectivity_sync(include_devices);
-        if let Ok(mut g) = cache().lock() {
-            if include_devices {
-                g.bt_devices = fresh.bt_devices;
-                g.wifi_networks = fresh.wifi_networks;
+        struct RefreshGuard;
+        impl Drop for RefreshGuard {
+            fn drop(&mut self) {
+                REFRESH_IN_FLIGHT.store(false, Ordering::Release);
             }
-            g.summary = fresh.summary;
-            g.initialized = true;
-            g.busy_notice = None;
         }
-        REFRESH_IN_FLIGHT.store(false, Ordering::Release);
+        let _guard = RefreshGuard;
+        let fresh = query_connectivity_sync(include_devices);
+        let stale_vs_action =
+            ACTION_GEN.load(Ordering::Acquire) != start_gen || ACTIVE_ACTIONS.load(Ordering::Acquire) > 0;
+        if let Ok(mut g) = cache().lock() {
+            if !stale_vs_action {
+                if include_devices {
+                    g.bt_devices = fresh.bt_devices;
+                    g.wifi_networks = fresh.wifi_networks;
+                }
+                g.summary = fresh.summary;
+                g.initialized = true;
+                g.busy_notice = None;
+            } else if !g.initialized {
+                if include_devices {
+                    g.bt_devices = fresh.bt_devices;
+                    g.wifi_networks = fresh.wifi_networks;
+                }
+                g.summary = fresh.summary;
+                g.initialized = true;
+            }
+        }
         post_updated(raw_hwnd);
     });
 }
 
 pub fn toggle_bluetooth_async(enable: bool, notify_hwnd: HWND) {
+    let (my_gen, guard) = begin_action();
     if let Ok(mut g) = cache().lock() {
         g.busy_notice = Some(if enable {
             "正在开启蓝牙...".to_string()
@@ -155,6 +189,7 @@ pub fn toggle_bluetooth_async(enable: bool, notify_hwnd: HWND) {
     let raw_hwnd = notify_hwnd.0 as isize;
     post_updated(raw_hwnd);
     std::thread::spawn(move || {
+        let _guard = guard;
         let mut applied_ok = false;
         with_winrt_mta(|| {
             applied_ok = set_radio_state_mta(RadioKind::Bluetooth, enable).unwrap_or(false);
@@ -166,32 +201,37 @@ pub fn toggle_bluetooth_async(enable: bool, notify_hwnd: HWND) {
         if !applied_ok && quick.summary.bt_enabled != enable {
             quick.busy_notice = Some("系统拒绝修改蓝牙开关，请点下方系统设置".to_string());
         }
-        if let Ok(mut g) = cache().lock() {
-            g.summary = quick.summary;
-            g.initialized = true;
-            g.busy_notice = quick.busy_notice;
+        if ACTION_GEN.load(Ordering::Acquire) == my_gen {
+            if let Ok(mut g) = cache().lock() {
+                g.summary = quick.summary;
+                g.initialized = true;
+                g.busy_notice = quick.busy_notice;
+            }
+            post_updated(raw_hwnd);
         }
-        post_updated(raw_hwnd);
 
         // Phase 2: Refresh paired Bluetooth device list using fast zero-inquiry selector (~80ms)
         if enable {
             std::thread::sleep(Duration::from_millis(350));
         }
         let fresh = query_connectivity_sync(true);
-        if let Ok(mut g) = cache().lock() {
-            g.summary = fresh.summary;
-            g.bt_devices = fresh.bt_devices;
-            g.wifi_networks = fresh.wifi_networks;
-            g.initialized = true;
-            if applied_ok {
-                g.busy_notice = None;
+        if ACTION_GEN.load(Ordering::Acquire) == my_gen {
+            if let Ok(mut g) = cache().lock() {
+                g.summary = fresh.summary;
+                g.bt_devices = fresh.bt_devices;
+                g.wifi_networks = fresh.wifi_networks;
+                g.initialized = true;
+                if applied_ok {
+                    g.busy_notice = None;
+                }
             }
+            post_updated(raw_hwnd);
         }
-        post_updated(raw_hwnd);
     });
 }
 
 pub fn toggle_wifi_async(enable: bool, notify_hwnd: HWND) {
+    let (my_gen, guard) = begin_action();
     if let Ok(mut g) = cache().lock() {
         g.busy_notice = Some(if enable {
             "正在开启 Wi-Fi...".to_string()
@@ -202,74 +242,89 @@ pub fn toggle_wifi_async(enable: bool, notify_hwnd: HWND) {
     let raw_hwnd = notify_hwnd.0 as isize;
     post_updated(raw_hwnd);
     std::thread::spawn(move || {
+        let _guard = guard;
         with_winrt_mta(|| {
             let _ = set_radio_state_mta(RadioKind::WiFi, enable);
         });
         std::thread::sleep(Duration::from_millis(450));
         let fresh = query_connectivity_sync(true);
-        if let Ok(mut g) = cache().lock() {
-            *g = fresh;
-            g.initialized = true;
-            g.busy_notice = None;
+        if ACTION_GEN.load(Ordering::Acquire) == my_gen {
+            if let Ok(mut g) = cache().lock() {
+                *g = fresh;
+                g.initialized = true;
+                g.busy_notice = None;
+            }
+            post_updated(raw_hwnd);
         }
-        post_updated(raw_hwnd);
     });
 }
 
 pub fn scan_wifi_async(notify_hwnd: HWND) {
+    let (my_gen, guard) = begin_action();
     if let Ok(mut g) = cache().lock() {
         g.busy_notice = Some("正在扫描附近 Wi-Fi...".to_string());
     }
     let raw_hwnd = notify_hwnd.0 as isize;
     post_updated(raw_hwnd);
     std::thread::spawn(move || {
+        let _guard = guard;
         trigger_wifi_scan_sync();
         std::thread::sleep(Duration::from_millis(1400));
         let fresh = query_connectivity_sync(true);
-        if let Ok(mut g) = cache().lock() {
-            *g = fresh;
-            g.initialized = true;
-            g.busy_notice = None;
+        if ACTION_GEN.load(Ordering::Acquire) == my_gen {
+            if let Ok(mut g) = cache().lock() {
+                *g = fresh;
+                g.initialized = true;
+                g.busy_notice = None;
+            }
+            post_updated(raw_hwnd);
         }
-        post_updated(raw_hwnd);
     });
 }
 
 pub fn connect_wifi_profile_async(profile_name: String, notify_hwnd: HWND) {
+    let (my_gen, guard) = begin_action();
     if let Ok(mut g) = cache().lock() {
         g.busy_notice = Some(format!("正在连接 {}...", profile_name));
     }
     let raw_hwnd = notify_hwnd.0 as isize;
     post_updated(raw_hwnd);
     std::thread::spawn(move || {
+        let _guard = guard;
         let _ = connect_wifi_profile_sync(&profile_name);
         std::thread::sleep(Duration::from_millis(1200));
         let fresh = query_connectivity_sync(true);
-        if let Ok(mut g) = cache().lock() {
-            *g = fresh;
-            g.initialized = true;
-            g.busy_notice = None;
+        if ACTION_GEN.load(Ordering::Acquire) == my_gen {
+            if let Ok(mut g) = cache().lock() {
+                *g = fresh;
+                g.initialized = true;
+                g.busy_notice = None;
+            }
+            post_updated(raw_hwnd);
         }
-        post_updated(raw_hwnd);
     });
 }
 
 pub fn disconnect_wifi_async(notify_hwnd: HWND) {
+    let (my_gen, guard) = begin_action();
     if let Ok(mut g) = cache().lock() {
         g.busy_notice = Some("正在断开 Wi-Fi...".to_string());
     }
     let raw_hwnd = notify_hwnd.0 as isize;
     post_updated(raw_hwnd);
     std::thread::spawn(move || {
+        let _guard = guard;
         let _ = disconnect_wifi_sync();
         std::thread::sleep(Duration::from_millis(450));
         let fresh = query_connectivity_sync(true);
-        if let Ok(mut g) = cache().lock() {
-            *g = fresh;
-            g.initialized = true;
-            g.busy_notice = None;
+        if ACTION_GEN.load(Ordering::Acquire) == my_gen {
+            if let Ok(mut g) = cache().lock() {
+                *g = fresh;
+                g.initialized = true;
+                g.busy_notice = None;
+            }
+            post_updated(raw_hwnd);
         }
-        post_updated(raw_hwnd);
     });
 }
 
@@ -283,6 +338,7 @@ pub fn connect_wifi_with_password_async(
     cipher_algo: u32,
     notify_hwnd: HWND,
 ) {
+    let (my_gen, guard) = begin_action();
     if let Ok(mut g) = cache().lock() {
         g.busy_notice = Some(format!("正在连接 {}...", ssid));
     }
@@ -290,16 +346,19 @@ pub fn connect_wifi_with_password_async(
     post_updated(raw_hwnd);
 
     std::thread::spawn(move || {
+        let _guard = guard;
         let xml = build_wlan_profile_xml(&ssid, &password, secured, auth_algo, cipher_algo);
         let ok = set_and_connect_wlan_profile_sync(&ssid, &xml);
         if !ok {
             let fresh = query_connectivity_sync(true);
-            if let Ok(mut g) = cache().lock() {
-                *g = fresh;
-                g.initialized = true;
-                g.busy_notice = Some("密码格式无效或无法写入配置".to_string());
+            if ACTION_GEN.load(Ordering::Acquire) == my_gen {
+                if let Ok(mut g) = cache().lock() {
+                    *g = fresh;
+                    g.initialized = true;
+                    g.busy_notice = Some("密码格式无效或无法写入配置".to_string());
+                }
+                post_updated(raw_hwnd);
             }
-            post_updated(raw_hwnd);
             return;
         }
         let mut connected_now = false;
@@ -319,12 +378,14 @@ pub fn connect_wifi_with_password_async(
         } else {
             Some("连接未成功，请核对 Wi-Fi 密码".to_string())
         };
-        if let Ok(mut g) = cache().lock() {
-            *g = fresh;
-            g.initialized = true;
-            g.busy_notice = notice;
+        if ACTION_GEN.load(Ordering::Acquire) == my_gen {
+            if let Ok(mut g) = cache().lock() {
+                *g = fresh;
+                g.initialized = true;
+                g.busy_notice = notice;
+            }
+            post_updated(raw_hwnd);
         }
-        post_updated(raw_hwnd);
     });
 }
 
@@ -333,6 +394,7 @@ pub fn connect_wifi_with_password_async(
 /// - BLE devices: `BluetoothLEDevice::FromIdAsync` + uncached GATT discovery
 /// - Classic BT devices: `BluetoothDevice::FromIdAsync` + uncached RFCOMM / `IOCTL_BTH_DISCONNECT_DEVICE`
 pub fn toggle_bt_device_async(dev: BluetoothDeviceInfo, connect: bool, notify_hwnd: HWND) {
+    let (my_gen, guard) = begin_action();
     if let Ok(mut g) = cache().lock() {
         g.busy_notice = Some(if connect {
             format!("正在连接 {}...", dev.name)
@@ -344,6 +406,7 @@ pub fn toggle_bt_device_async(dev: BluetoothDeviceInfo, connect: bool, notify_hw
     post_updated(raw_hwnd);
 
     std::thread::spawn(move || {
+        let _guard = guard;
         let triggered = toggle_bt_device_mta(&dev, connect);
         std::thread::sleep(Duration::from_millis(1300));
         let fresh = query_connectivity_sync(true);
@@ -364,12 +427,14 @@ pub fn toggle_bt_device_async(dev: BluetoothDeviceInfo, connect: bool, notify_hw
         } else {
             Some("已发送断开指令".to_string())
         };
-        if let Ok(mut g) = cache().lock() {
-            *g = fresh;
-            g.initialized = true;
-            g.busy_notice = notice;
+        if ACTION_GEN.load(Ordering::Acquire) == my_gen {
+            if let Ok(mut g) = cache().lock() {
+                *g = fresh;
+                g.initialized = true;
+                g.busy_notice = notice;
+            }
+            post_updated(raw_hwnd);
         }
-        post_updated(raw_hwnd);
     });
 }
 
@@ -692,7 +757,7 @@ fn query_wlan_sync(include_networks: bool) -> (bool, bool, String, u8, Vec<WifiN
         }
 
         let ifaces = std::slice::from_raw_parts(
-            (*iface_list_ptr).InterfaceInfo.as_ptr(),
+            std::ptr::addr_of!((*iface_list_ptr).InterfaceInfo).cast::<WLAN_INTERFACE_INFO>(),
             iface_count,
         );
 
@@ -749,10 +814,15 @@ fn query_wlan_sync(include_networks: bool) -> (bool, bool, String, u8, Vec<WifiN
                 && !net_list_ptr.is_null()
             {
                 let count = (*net_list_ptr).dwNumberOfItems as usize;
-                let items = std::slice::from_raw_parts(
-                    (*net_list_ptr).Network.as_ptr(),
-                    count,
-                );
+                let items: &[WLAN_AVAILABLE_NETWORK] = if count > 0 {
+                    std::slice::from_raw_parts(
+                        std::ptr::addr_of!((*net_list_ptr).Network)
+                            .cast::<WLAN_AVAILABLE_NETWORK>(),
+                        count,
+                    )
+                } else {
+                    &[]
+                };
                 let mut dedup: HashMap<String, WifiNetworkInfo> = HashMap::new();
                 for n in items {
                     let slen = (n.dot11Ssid.uSSIDLength as usize).min(n.dot11Ssid.ucSSID.len());
@@ -838,9 +908,15 @@ fn trigger_wifi_scan_sync() {
             && !iface_list_ptr.is_null()
         {
             let count = (*iface_list_ptr).dwNumberOfItems as usize;
-            let ifaces = std::slice::from_raw_parts((*iface_list_ptr).InterfaceInfo.as_ptr(), count);
-            for iface in ifaces {
-                let _ = WlanScan(handle, &iface.InterfaceGuid, None, None, None);
+            if count > 0 {
+                let ifaces = std::slice::from_raw_parts(
+                    std::ptr::addr_of!((*iface_list_ptr).InterfaceInfo)
+                        .cast::<WLAN_INTERFACE_INFO>(),
+                    count,
+                );
+                for iface in ifaces {
+                    let _ = WlanScan(handle, &iface.InterfaceGuid, None, None, None);
+                }
             }
             WlanFreeMemory(iface_list_ptr as *const c_void);
         }
@@ -882,8 +958,11 @@ fn connect_wifi_profile_sync(profile_name: &str) -> bool {
         {
             let count = (*iface_list_ptr).dwNumberOfItems as usize;
             if count > 0 {
-                let ifaces =
-                    std::slice::from_raw_parts((*iface_list_ptr).InterfaceInfo.as_ptr(), count);
+                let ifaces = std::slice::from_raw_parts(
+                    std::ptr::addr_of!((*iface_list_ptr).InterfaceInfo)
+                        .cast::<WLAN_INTERFACE_INFO>(),
+                    count,
+                );
                 if let Some(iface_guid) = select_best_wlan_interface(ifaces) {
                     let params = WLAN_CONNECTION_PARAMETERS {
                         wlanConnectionMode: wlan_connection_mode_profile,
@@ -916,12 +995,18 @@ fn disconnect_wifi_sync() -> bool {
             && !iface_list_ptr.is_null()
         {
             let count = (*iface_list_ptr).dwNumberOfItems as usize;
-            let ifaces = std::slice::from_raw_parts((*iface_list_ptr).InterfaceInfo.as_ptr(), count);
-            for iface in ifaces {
-                if iface.isState == wlan_interface_state_connected
-                    && WlanDisconnect(handle, &iface.InterfaceGuid, None) == ERROR_SUCCESS.0
-                {
-                    ok = true;
+            if count > 0 {
+                let ifaces = std::slice::from_raw_parts(
+                    std::ptr::addr_of!((*iface_list_ptr).InterfaceInfo)
+                        .cast::<WLAN_INTERFACE_INFO>(),
+                    count,
+                );
+                for iface in ifaces {
+                    if iface.isState == wlan_interface_state_connected
+                        && WlanDisconnect(handle, &iface.InterfaceGuid, None) == ERROR_SUCCESS.0
+                    {
+                        ok = true;
+                    }
                 }
             }
             WlanFreeMemory(iface_list_ptr as *const c_void);
@@ -1052,8 +1137,11 @@ fn set_and_connect_wlan_profile_sync(profile_name: &str, xml: &str) -> bool {
         {
             let count = (*iface_list_ptr).dwNumberOfItems as usize;
             if count > 0 {
-                let ifaces =
-                    std::slice::from_raw_parts((*iface_list_ptr).InterfaceInfo.as_ptr(), count);
+                let ifaces = std::slice::from_raw_parts(
+                    std::ptr::addr_of!((*iface_list_ptr).InterfaceInfo)
+                        .cast::<WLAN_INTERFACE_INFO>(),
+                    count,
+                );
                 if let Some(iface_guid) = select_best_wlan_interface(ifaces) {
                     // Check whether an existing profile exists and refuse security downgrades / 802.1X clobber.
                     let mut existing_pwstr = windows::core::PWSTR::null();
@@ -1420,8 +1508,13 @@ unsafe fn first_ipv4_string(adapter: &IP_ADAPTER_ADDRESSES_LH) -> String {
     let mut u = adapter.FirstUnicastAddress;
     while !u.is_null() {
         let sa = (*u).Address.lpSockaddr;
-        if !sa.is_null() && (*sa).sa_family == AF_INET {
-            let sin = &*(sa as *const SOCKADDR_IN);
+        let sa_len = (*u).Address.iSockaddrLength;
+        if !sa.is_null()
+            && sa_len >= 0
+            && (sa_len as usize) >= std::mem::size_of::<SOCKADDR_IN>()
+            && (*sa).sa_family == AF_INET
+        {
+            let sin = std::ptr::read_unaligned(sa as *const SOCKADDR_IN);
             let bytes = sin.sin_addr.S_un.S_addr.to_ne_bytes();
             return format!("{}.{}.{}.{}", bytes[0], bytes[1], bytes[2], bytes[3]);
         }

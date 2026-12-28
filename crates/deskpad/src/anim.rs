@@ -17,6 +17,14 @@ pub const WM_VSYNC_TICK: u32 = WM_APP + 64;
 static HIGH_RES_TIMER_MUTEX: OnceLock<Mutex<usize>> = OnceLock::new();
 static NEXT_VSYNC_ID: AtomicU64 = AtomicU64::new(1);
 static BATTERY_POWER_SAVER: AtomicBool = AtomicBool::new(false);
+static VSYNC_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+const VSYNC_STALE_PENDING_MS: u64 = 250;
+
+fn vsync_now_ms() -> u64 {
+    let origin = VSYNC_EPOCH.get_or_init(Instant::now);
+    origin.elapsed().as_millis().min(u64::MAX as u128) as u64 + 1
+}
 
 /// Enables or disables exact integer VSync battery-saver pacing (e.g. 240Hz -> 120Hz on battery).
 /// Plugged-in (AC) always runs at 1:1 native monitor refresh rate (`false`).
@@ -61,6 +69,7 @@ struct VsyncTarget {
     id: u64,
     hwnd_raw: isize,
     pending: Arc<AtomicBool>,
+    pending_since_ms: Arc<AtomicU64>,
 }
 
 struct VsyncHub {
@@ -178,23 +187,41 @@ fn vsync_worker_loop(hub: Arc<VsyncHub>) {
             }
         }
 
-        let batch: Vec<(u64, isize, Arc<AtomicBool>)> = {
+        let batch: Vec<(u64, isize, Arc<AtomicBool>, Arc<AtomicU64>)> = {
             let list = hub.targets.lock().unwrap_or_else(|p| p.into_inner());
             list.iter()
-                .map(|t| (t.id, t.hwnd_raw, Arc::clone(&t.pending)))
+                .map(|t| {
+                    (
+                        t.id,
+                        t.hwnd_raw,
+                        Arc::clone(&t.pending),
+                        Arc::clone(&t.pending_since_ms),
+                    )
+                })
                 .collect()
         };
 
+        let now_ms = vsync_now_ms();
         let mut dead_ids: Vec<u64> = Vec::new();
-        for (id, hwnd_raw, pending) in batch {
+        for (id, hwnd_raw, pending, pending_since_ms) in batch {
             if hwnd_raw == 0 {
                 dead_ids.push(id);
                 continue;
+            }
+            // Watchdog: if a posted tick was skipped (e.g. WndProc RefCell busy / modal loop)
+            // and never acknowledged within 250ms, release `pending` so animations self-heal.
+            if pending.load(Ordering::Acquire) {
+                let since = pending_since_ms.load(Ordering::Acquire);
+                if since != 0 && now_ms.saturating_sub(since) >= VSYNC_STALE_PENDING_MS {
+                    pending.store(false, Ordering::Release);
+                    pending_since_ms.store(0, Ordering::Release);
+                }
             }
             if pending
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
+                pending_since_ms.store(now_ms, Ordering::Release);
                 unsafe {
                     if PostMessageW(
                         HWND(hwnd_raw as *mut _),
@@ -204,6 +231,7 @@ fn vsync_worker_loop(hub: Arc<VsyncHub>) {
                     )
                     .is_err()
                     {
+                        pending_since_ms.store(0, Ordering::Release);
                         pending.store(false, Ordering::Release);
                         if GetLastError() == ERROR_INVALID_WINDOW_HANDLE {
                             dead_ids.push(id);
@@ -224,12 +252,14 @@ fn vsync_worker_loop(hub: Arc<VsyncHub>) {
 pub struct VsyncSubscription {
     id: u64,
     pending: Arc<AtomicBool>,
+    pending_since_ms: Arc<AtomicU64>,
 }
 
 impl VsyncSubscription {
     pub fn start(hwnd: HWND) -> Self {
         let id = NEXT_VSYNC_ID.fetch_add(1, Ordering::Relaxed);
         let pending = Arc::new(AtomicBool::new(false));
+        let pending_since_ms = Arc::new(AtomicU64::new(0));
         let hub = vsync_hub();
         if !hub.shutdown.load(Ordering::Acquire) {
             let mut list = hub.targets.lock().unwrap_or_else(|p| p.into_inner());
@@ -238,17 +268,23 @@ impl VsyncSubscription {
                 id,
                 hwnd_raw: hwnd.0 as isize,
                 pending: Arc::clone(&pending),
+                pending_since_ms: Arc::clone(&pending_since_ms),
             });
             if was_empty {
                 hub.wake.notify_one();
             }
         }
-        Self { id, pending }
+        Self {
+            id,
+            pending,
+            pending_since_ms,
+        }
     }
 
     #[cfg(test)]
     #[inline]
     pub fn ack(&self) {
+        self.pending_since_ms.store(0, Ordering::Release);
         self.pending.store(false, Ordering::Release);
     }
 
@@ -257,6 +293,7 @@ impl VsyncSubscription {
     #[inline]
     pub fn ack_msg(&self, wparam: WPARAM) -> bool {
         if wparam.0 == self.id as usize {
+            self.pending_since_ms.store(0, Ordering::Release);
             self.pending.store(false, Ordering::Release);
             true
         } else {

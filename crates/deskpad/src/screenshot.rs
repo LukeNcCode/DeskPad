@@ -294,7 +294,13 @@ impl ScreenshotManager {
         screen_x: i32,
         screen_y: i32,
     ) {
-        if width == 0 || height == 0 || bgra.len() < (width as usize * height as usize * 4) {
+        let Some(expected) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+        else {
+            return;
+        };
+        if width == 0 || height == 0 || bgra.len() < expected {
             return;
         }
         let id = self.next_pin_id;
@@ -1779,16 +1785,23 @@ unsafe extern "system" fn screenshot_wnd_proc(
                                 let u16_len = (bytes as usize) / 2;
                                 let byte_cap = (u16_len * 2) as u32;
                                 let mut buf = vec![0u16; u16_len];
-                                if byte_cap > 0 {
-                                    ImmGetCompositionStringW(
+                                let actual_u16 = if byte_cap > 0 {
+                                    let got = ImmGetCompositionStringW(
                                         himc,
                                         GCS_COMPSTR,
                                         Some(buf.as_mut_ptr() as *mut _),
                                         byte_cap,
                                     );
-                                }
+                                    if got > 0 {
+                                        ((got as usize) / 2).min(u16_len)
+                                    } else {
+                                        0
+                                    }
+                                } else {
+                                    0
+                                };
                                 if let Some((_, _, _, ref mut ime)) = ov.editing_text {
-                                    *ime = String::from_utf16_lossy(&buf);
+                                    *ime = String::from_utf16_lossy(&buf[..actual_u16]);
                                 }
                                 ov.render_frame();
                             }
@@ -1800,16 +1813,23 @@ unsafe extern "system" fn screenshot_wnd_proc(
                                 let byte_cap = (u16_len * 2) as u32;
                                 if byte_cap > 0 {
                                     let mut buf = vec![0u16; u16_len];
-                                    ImmGetCompositionStringW(
+                                    let got = ImmGetCompositionStringW(
                                         himc,
                                         GCS_RESULTSTR,
                                         Some(buf.as_mut_ptr() as *mut _),
                                         byte_cap,
                                     );
-                                    let res = String::from_utf16_lossy(&buf);
+                                    let actual_u16 = if got > 0 {
+                                        ((got as usize) / 2).min(u16_len)
+                                    } else {
+                                        0
+                                    };
+                                    let res = String::from_utf16_lossy(&buf[..actual_u16]);
                                     if let Some((_, _, ref mut txt, ref mut ime)) = ov.editing_text {
                                         ime.clear();
-                                        txt.push_str(&res);
+                                        if !res.is_empty() {
+                                            txt.push_str(&res);
+                                        }
                                     }
                                     ov.render_frame();
                                 }
@@ -1877,6 +1897,8 @@ struct PinnedWindowInner {
     src_h: u32,
     bgra: Vec<u8>,
     zoom: f32,
+    min_zoom: f32,
+    max_zoom: f32,
     opacity: u8,
     dragging: bool,
     drag_offset: POINT,
@@ -1908,18 +1930,22 @@ impl PinnedWindow {
                 x: screen_x.saturating_add((src_w as i32) / 2),
                 y: screen_y.saturating_add((src_h as i32) / 2),
             };
+            const MAX_PIN_DIM_PX: f32 = 8192.0;
             let mon = monitor_rect_at_point(target_center);
             let max_w = ((mon.right - mon.left) * 85 / 100).max(320) as f32;
             let max_h = ((mon.bottom - mon.top) * 85 / 100).max(320) as f32;
+            let fit_zoom = (max_w / src_w.max(1) as f32).min(max_h / src_h.max(1) as f32);
+            let min_zoom = fit_zoom.min(0.10).max(0.02);
+            let max_zoom = (MAX_PIN_DIM_PX / src_w.max(1) as f32)
+                .min(MAX_PIN_DIM_PX / src_h.max(1) as f32)
+                .clamp(min_zoom, 4.0);
             let init_zoom = if (src_w as f32) > max_w || (src_h as f32) > max_h {
-                (max_w / src_w.max(1) as f32)
-                    .min(max_h / src_h.max(1) as f32)
-                    .clamp(0.10, 1.0)
+                fit_zoom.clamp(min_zoom, 1.0)
             } else {
-                1.0
+                1.0f32.min(max_zoom)
             };
-            let init_w = ((src_w as f32 * init_zoom).round() as i32).max(24);
-            let init_h = ((src_h as f32 * init_zoom).round() as i32).max(24);
+            let init_w = ((src_w as f32 * init_zoom).round() as i32).clamp(24, MAX_PIN_DIM_PX as i32);
+            let init_h = ((src_h as f32 * init_zoom).round() as i32).clamp(24, MAX_PIN_DIM_PX as i32);
             // Only inset by 8px when downscaled to fit; keep 1:1 edge-aligned captures pixel-exact!
             let pad = if init_zoom < 0.999 { 8 } else { 0 };
             let clamped_x = screen_x.clamp(mon.left + pad, (mon.right - init_w - pad).max(mon.left + pad));
@@ -1965,6 +1991,8 @@ impl PinnedWindow {
                 src_h,
                 bgra,
                 zoom: init_zoom,
+                min_zoom,
+                max_zoom,
                 opacity: 255,
                 dragging: false,
                 drag_offset: POINT::default(),
@@ -1997,14 +2025,14 @@ impl Drop for PinnedWindow {
 
 impl PinnedWindowInner {
     fn compute_zoom_rect(&mut self, next_zoom: f32) -> Option<(i32, i32, i32, i32)> {
-        self.zoom = next_zoom.clamp(0.10, 4.0);
+        self.zoom = next_zoom.clamp(self.min_zoom, self.max_zoom);
         unsafe {
             let mut rc = RECT::default();
             if GetWindowRect(self.hwnd, &mut rc).is_ok() {
                 let cx = (rc.left + rc.right) / 2;
                 let cy = (rc.top + rc.bottom) / 2;
-                let nw = ((self.src_w as f32 * self.zoom).round() as i32).max(28);
-                let nh = ((self.src_h as f32 * self.zoom).round() as i32).max(28);
+                let nw = ((self.src_w as f32 * self.zoom).round() as i32).clamp(28, 8192);
+                let nh = ((self.src_h as f32 * self.zoom).round() as i32).clamp(28, 8192);
                 return Some((cx - nw / 2, cy - nh / 2, nw, nh));
             }
         }

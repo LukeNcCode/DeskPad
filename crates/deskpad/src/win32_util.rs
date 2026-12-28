@@ -164,21 +164,44 @@ pub fn path_to_wide(p: &Path) -> Vec<u16> {
     OsStr::new(p).encode_wide().chain(std::iter::once(0)).collect()
 }
 
-/// Resolves an executable strictly inside `%SystemRoot%\System32` so callers never rely on
-/// untrusted relative `PATH` lookup when spawning system utilities.
-pub fn system32_exe(exe_name: &str) -> PathBuf {
-    let root = std::env::var_os("SystemRoot")
+fn windows_directory() -> PathBuf {
+    unsafe {
+        let mut buf = [0u16; 260];
+        let len = GetWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) as usize;
+        if len > 0 && len < buf.len() {
+            return PathBuf::from(String::from_utf16_lossy(&buf[..len]));
+        }
+    }
+    std::env::var_os("SystemRoot")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    root.join("System32").join(exe_name)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+}
+
+fn system32_directory() -> PathBuf {
+    unsafe {
+        let mut buf = [0u16; 260];
+        let len = GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) as usize;
+        if len > 0 && len < buf.len() {
+            return PathBuf::from(String::from_utf16_lossy(&buf[..len]));
+        }
+    }
+    windows_directory().join("System32")
+}
+
+/// Resolves an executable strictly inside `%SystemRoot%` (e.g. `explorer.exe`) via `GetWindowsDirectoryW`.
+pub fn windows_exe(exe_name: &str) -> PathBuf {
+    windows_directory().join(exe_name)
+}
+
+/// Resolves an executable strictly inside `%SystemRoot%\System32` via `GetSystemDirectoryW` so
+/// callers never rely on untrusted `PATH` or environment variables when spawning system utilities.
+pub fn system32_exe(exe_name: &str) -> PathBuf {
+    system32_directory().join(exe_name)
 }
 
 /// Resolves `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`.
 pub fn system_powershell_exe() -> PathBuf {
-    let root = std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    root.join("System32")
+    system32_directory()
         .join("WindowsPowerShell")
         .join("v1.0")
         .join("powershell.exe")
@@ -191,22 +214,84 @@ pub fn is_reparse_point(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Returns `true` if `base`, `target`, or any intermediate component between `base` and `target`
-/// is a Windows reparse point.
-pub fn has_reparse_point_under(base: &Path, target: &Path) -> bool {
-    if is_reparse_point(base) || is_reparse_point(target) {
-        return true;
-    }
-    if let Ok(rel) = target.strip_prefix(base) {
-        let mut cur = base.to_path_buf();
-        for comp in rel.components() {
-            cur.push(comp);
-            if is_reparse_point(&cur) {
-                return true;
-            }
+/// Returns `true` if `path` or ANY existing ancestor component from the volume root down to `path`
+/// is a Windows reparse point (junction / symlink).
+pub fn has_reparse_point_in_ancestors(path: &Path) -> bool {
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        cur.push(comp.as_os_str());
+        if matches!(comp, std::path::Component::Prefix(_) | std::path::Component::RootDir) {
+            continue;
+        }
+        if is_reparse_point(&cur) {
+            return true;
         }
     }
     false
+}
+
+/// Creates `dir` (and any missing ancestors) ONLY after verifying no existing ancestor is a
+/// Windows reparse point, then verifies `dir` itself is not a reparse point.
+pub fn safe_create_dir_all(dir: &Path) -> std::io::Result<()> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    if has_reparse_point_in_ancestors(dir) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to traverse or create directory under a reparse point",
+        ));
+    }
+    fs::create_dir_all(dir)?;
+    if has_reparse_point_in_ancestors(dir) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "directory became a reparse point after creation",
+        ));
+    }
+    Ok(())
+}
+
+/// Returns `true` (fail-closed) if `target` is NOT strictly under `base` (case-insensitive on
+/// Windows), OR if `base`, any ancestor of `base`, `target`, or any intermediate component between
+/// `base` and `target` is a Windows reparse point.
+pub fn has_reparse_point_under(base: &Path, target: &Path) -> bool {
+    if has_reparse_point_in_ancestors(base) || is_reparse_point(target) {
+        return true;
+    }
+    let base_comps: Vec<std::path::Component<'_>> = base.components().collect();
+    let target_comps: Vec<std::path::Component<'_>> = target.components().collect();
+    if base_comps.is_empty() || target_comps.len() < base_comps.len() {
+        return true;
+    }
+    for (bc, tc) in base_comps.iter().zip(target_comps.iter()) {
+        let bs = bc.as_os_str().to_string_lossy();
+        let ts = tc.as_os_str().to_string_lossy();
+        if !bs.eq_ignore_ascii_case(&ts) {
+            return true;
+        }
+    }
+    let mut cur = base.to_path_buf();
+    for comp in &target_comps[base_comps.len()..] {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return true;
+        }
+        cur.push(comp.as_os_str());
+        if is_reparse_point(&cur) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Securely zeroes a byte slice in place using volatile writes so the compiler cannot elide it.
+pub fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Safely reads `CF_UNICODETEXT` from the Windows clipboard with strict `GlobalSize` bounds
@@ -337,6 +422,8 @@ extern "system" {
         cch_wide_char: i32,
     ) -> i32;
     fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+    fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
+    fn GetWindowsDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
 }
 
 #[link(name = "crypt32")]
@@ -415,6 +502,7 @@ pub fn dpapi_protect(plaintext: &[u8]) -> Option<Vec<u8>> {
             CRYPTPROTECT_UI_FORBIDDEN,
             &mut out_blob,
         );
+        zeroize_bytes(&mut in_buf);
         if ok == 0 || out_blob.pb_data.is_null() {
             return None;
         }
@@ -449,7 +537,9 @@ pub fn dpapi_unprotect(ciphertext: &[u8]) -> Option<Vec<u8>> {
         if ok == 0 || out_blob.pb_data.is_null() {
             return None;
         }
-        let out = std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize).to_vec();
+        let plain_slice = std::slice::from_raw_parts_mut(out_blob.pb_data, out_blob.cb_data as usize);
+        let out = plain_slice.to_vec();
+        zeroize_bytes(plain_slice);
         LocalFree(out_blob.pb_data as *mut c_void);
         Some(out)
     }
@@ -593,5 +683,27 @@ mod tests {
         let p = system32_exe("schtasks.exe");
         assert!(p.is_absolute());
         assert!(p.to_string_lossy().to_ascii_lowercase().ends_with(r"\system32\schtasks.exe"));
+        let exp = windows_exe("explorer.exe");
+        assert!(exp.is_absolute());
+        assert!(exp.to_string_lossy().to_ascii_lowercase().ends_with(r"\explorer.exe"));
+    }
+
+    #[test]
+    fn has_reparse_point_under_fails_closed_outside_base_and_is_case_insensitive() {
+        let tmp = std::env::temp_dir();
+        let child = tmp.join("deskpad_nonexistent_child_check.txt");
+        assert!(
+            !has_reparse_point_under(&tmp, &child),
+            "Normal child under temp_dir should be accepted"
+        );
+        let upper_tmp = PathBuf::from(tmp.to_string_lossy().to_ascii_uppercase());
+        assert!(
+            !has_reparse_point_under(&upper_tmp, &child),
+            "Case-different Windows base prefix must still match"
+        );
+        assert!(
+            has_reparse_point_under(&tmp, Path::new(r"C:\Windows\System32\cmd.exe")),
+            "Path outside base MUST fail closed (true)"
+        );
     }
 }

@@ -144,13 +144,14 @@ float2 gradRoundedBox(float2 p, float2 b, float r) {
 }
 
 float4 ps_main(VSOut inp) : SV_TARGET {
+    float s = max(dpi_scale, 0.5);
     float2 p = inp.uv * canvas_size;
     float2 rel = p - pill_center;
     float d = sdRoundedBox(rel, pill_half, pill_radius);
 
     // 1. Clean tight floating ambient drop shadow
-    float d_sh = sdRoundedBox(rel - float2(0.0, 5.0 * dpi_scale), pill_half, pill_radius);
-    float shadow_a = exp(-max(d_sh, 0.0) / (9.0 * dpi_scale)) * 0.30 * glass_alpha;
+    float d_sh = sdRoundedBox(rel - float2(0.0, 5.0 * s), pill_half, pill_radius);
+    float shadow_a = exp(-max(d_sh, 0.0) / (9.0 * s)) * 0.30 * glass_alpha;
     float4 out_col = float4(0.0, 0.0, 0.0, shadow_a);
 
     // Anti-aliased capsule coverage
@@ -164,10 +165,10 @@ float4 ps_main(VSOut inp) : SV_TARGET {
 
     // 2. Curved liquid-lens rim refraction + 5-band continuous optical prism dispersion
     //    Samples pre-blurred Gaussian pyramid (1 tap in body, 6 taps on bevel vs 125 previously!)
-    float rim_w = 18.0 * dpi_scale;
+    float rim_w = 18.0 * s;
     float rim_t = saturate(1.0 - edge / rim_w);
     float lens_curve = pow(rim_t, 2.0) * (1.0 + 0.38 * rim_t);
-    float2 refract_px = -n * (16.5 * dpi_scale) * lens_curve;
+    float2 refract_px = -n * (16.5 * s) * lens_curve;
     float2 lens_sample = p + refract_px;
 
     float3 glass_rgb;
@@ -178,7 +179,7 @@ float4 ps_main(VSOut inp) : SV_TARGET {
         if (rim_t < 0.02) {
             glass_rgb = body_rgb;
         } else {
-            float2 disp_uv = (-n * (5.2 * dpi_scale * pow(rim_t, 1.35))) * inv;
+            float2 disp_uv = (-n * (5.2 * s * pow(rim_t, 1.35))) * inv;
             float3 c0 = bg_rim_tex.Sample(bg_samp, clamp(uv_c - disp_uv,       float2(0.001, 0.001), float2(0.999, 0.999))).rgb;
             float3 c1 = bg_rim_tex.Sample(bg_samp, clamp(uv_c - disp_uv * 0.5, float2(0.001, 0.001), float2(0.999, 0.999))).rgb;
             float3 c2 = bg_rim_tex.Sample(bg_samp, uv_c).rgb;
@@ -212,15 +213,15 @@ float4 ps_main(VSOut inp) : SV_TARGET {
     glass_rgb = saturate(glass_rgb + float3(0.012, 0.020, 0.032) * (1.0 - luma) * (0.45 + 0.55 * rim_t));
 
     // 4. Razor-sharp thin Fresnel glass specular rim + smooth continuous chromatic bevel dispersion
-    float inner_rim = smoothstep(2.0 * dpi_scale, 0.0, edge);
-    float micro_bevel = smoothstep(8.0 * dpi_scale, 0.0, edge) * (1.0 - inner_rim);
+    float inner_rim = smoothstep(2.0 * s, 0.0, edge);
+    float micro_bevel = smoothstep(8.0 * s, 0.0, edge) * (1.0 - inner_rim);
 
     // Directional top-left highlight & secondary bottom-right refractive caustic bounce
     float top_light = saturate(-n.y * 0.78 - n.x * 0.22);
     float bot_bounce = saturate(n.y * 0.65 + n.x * 0.25);
 
     // True C-infinity Gaussian cursor optics modulated by smooth proximity + temporal `mouse_glow`
-    float2 m_delta = (p - mouse_pos) / max(dpi_scale, 0.5);
+    float2 m_delta = (p - mouse_pos) / s;
     float m_dist2 = dot(m_delta, m_delta);
     float g_halo = exp(-m_dist2 / (155.0 * 155.0)) * mouse_glow;
     float g_core = exp(-m_dist2 / (68.0 * 68.0)) * mouse_glow;
@@ -266,7 +267,7 @@ float4 ps_main(VSOut inp) : SV_TARGET {
     );
 
     // Crisp 1px outer glass refraction edge so the capsule separates cleanly on white backgrounds
-    float outer_line = smoothstep(1.15 * dpi_scale, 0.0, edge);
+    float outer_line = smoothstep(1.15 * s, 0.0, edge);
     glass_rgb *= (1.0 - outer_line * 0.16);
 
     float pill_a = mask * glass_alpha;
@@ -324,11 +325,52 @@ pub struct SharedGpuContext {
     pub fmt_hero_clock: IDWriteTextFormat,
 }
 
+thread_local! {
+    static RECOVERED_SHARED_GPU: std::cell::RefCell<Option<SharedGpuContext>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn sanitize_dpi(dpi: f32) -> f32 {
+    if dpi.is_finite() {
+        dpi.clamp(48.0, 480.0)
+    } else {
+        96.0
+    }
+}
+
+#[inline]
+fn sanitize_f32(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v
+    } else {
+        fallback
+    }
+}
+
 impl SharedGpuContext {
     /// Returns `true` if the underlying D3D11 device has been removed/reset (TDR, driver update,
     /// dock/eGPU disconnect) so callers like `ScreenshotManager` can transparently recreate it.
     pub fn is_device_lost(&self) -> bool {
         unsafe { self.d3d_device.GetDeviceRemovedReason().is_err() }
+    }
+
+    /// Reuses a single healthy recovered `SharedGpuContext` across all UI windows on this thread
+    /// when a TDR / device-loss storm triggers concurrent recreations.
+    pub fn acquire_recovered(failed_device: &ID3D11Device) -> windows::core::Result<Self> {
+        let failed_raw = failed_device.as_raw();
+        if let Some(existing) = RECOVERED_SHARED_GPU.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .filter(|ctx| ctx.d3d_device.as_raw() != failed_raw && !ctx.is_device_lost())
+                .cloned()
+        }) {
+            return Ok(existing);
+        }
+        let fresh = Self::new()?;
+        RECOVERED_SHARED_GPU.with(|cell| {
+            *cell.borrow_mut() = Some(fresh.clone());
+        });
+        Ok(fresh)
     }
 }
 
@@ -633,6 +675,9 @@ pub struct LiquidGlassRenderer {
     pub width_px: u32,
     pub height_px: u32,
     pub dpi: f32,
+    needs_recreate: bool,
+    last_recreate_attempt: Option<Instant>,
+    reset_since_last_draw: bool,
 }
 
 impl LiquidGlassRenderer {
@@ -655,6 +700,7 @@ impl LiquidGlassRenderer {
     ) -> windows::core::Result<Self> {
         let w = width_px.max(8);
         let h = height_px.max(8);
+        let dpi = sanitize_dpi(dpi);
 
         unsafe {
             let swap_desc = DXGI_SWAP_CHAIN_DESC1 {
@@ -831,6 +877,9 @@ impl LiquidGlassRenderer {
                 width_px: w,
                 height_px: h,
                 dpi,
+                needs_recreate: false,
+                last_recreate_attempt: None,
+                reset_since_last_draw: false,
             };
             r.bind_targets()?;
             Ok(r)
@@ -867,7 +916,19 @@ impl LiquidGlassRenderer {
     pub fn resize(&mut self, width_px: u32, height_px: u32, dpi: f32) -> windows::core::Result<()> {
         let w = width_px.max(8);
         let h = height_px.max(8);
+        let dpi = sanitize_dpi(dpi);
         self.dpi = dpi;
+        if self.needs_recreate {
+            self.width_px = w;
+            self.height_px = h;
+            if self.try_recreate_with_backoff() {
+                self.reset_since_last_draw = true;
+                return Ok(());
+            }
+            return Err(windows::core::Error::from(
+                windows::Win32::Foundation::E_FAIL,
+            ));
+        }
         unsafe {
             self.d2d_ctx.SetDpi(dpi, dpi);
         }
@@ -895,7 +956,9 @@ impl LiquidGlassRenderer {
                 if is_device_lost_hr(e.code().0 as u32) {
                     self.width_px = w;
                     self.height_px = h;
-                    if self.recreate_device() {
+                    self.needs_recreate = true;
+                    if self.try_recreate_with_backoff() {
+                        self.reset_since_last_draw = true;
                         return Ok(());
                     }
                     return Err(e);
@@ -1343,7 +1406,7 @@ impl LiquidGlassRenderer {
                     // Only clear exponential failure streak once a real AcquireNextFrame succeeds!
                     self.dupl_fail_streak = 0;
                     if info.LastPresentTime != 0 && info.AccumulatedFrames > 0 {
-                        if let Some(res) = resource {
+                        if let Some(res) = resource.take() {
                             if let Ok(desktop_tex) = res.cast::<ID3D11Texture2D>() {
                                 let mut ddesc = D3D11_TEXTURE2D_DESC::default();
                                 desktop_tex.GetDesc(&mut ddesc);
@@ -1389,6 +1452,9 @@ impl LiquidGlassRenderer {
                             }
                         }
                     }
+                    // DXGI contract: release the acquired frame resource BEFORE ReleaseFrame()
+                    // even on pointer-only updates where `LastPresentTime == 0`.
+                    drop(resource.take());
                     let _ = dupl.ReleaseFrame();
                 }
                 Err(e) => {
@@ -1616,13 +1682,18 @@ impl LiquidGlassRenderer {
         tint_boost: f32,
     ) {
         // Re-blur the tiny 1/2 & 1/4 res cached pyramid ONLY if `bg_tex` actually updated!
+        let blur_scale = sanitize_f32(blur_scale, 1.0).clamp(0.5, 4.0);
         self.rebuild_blur_pyramid_if_needed(blur_scale);
 
-        let scale = self.dpi / 96.0;
-        let cx = ((pill_rect_dip.left + pill_rect_dip.right) * 0.5) * scale;
-        let cy = ((pill_rect_dip.top + pill_rect_dip.bottom) * 0.5) * scale;
-        let hw = ((pill_rect_dip.right - pill_rect_dip.left) * 0.5).max(1.0) * scale;
-        let hh = ((pill_rect_dip.bottom - pill_rect_dip.top) * 0.5).max(1.0) * scale;
+        let scale = (sanitize_dpi(self.dpi) / 96.0).max(0.5);
+        let left = sanitize_f32(pill_rect_dip.left, 0.0);
+        let top = sanitize_f32(pill_rect_dip.top, 0.0);
+        let right = sanitize_f32(pill_rect_dip.right, left + 2.0);
+        let bottom = sanitize_f32(pill_rect_dip.bottom, top + 2.0);
+        let cx = ((left + right) * 0.5) * scale;
+        let cy = ((top + bottom) * 0.5) * scale;
+        let hw = ((right - left) * 0.5).max(1.0) * scale;
+        let hh = ((bottom - top) * 0.5).max(1.0) * scale;
         let rim_srv = self.bg_rim_tex.as_ref().map(|(_, _, s)| s.clone());
         let body_srv = self.bg_body_tex.as_ref().map(|(_, _, s)| s.clone());
         let have_blurred = self.has_bg_frame && rim_srv.is_some() && body_srv.is_some();
@@ -1631,14 +1702,17 @@ impl LiquidGlassRenderer {
             canvas_size: [self.width_px as f32, self.height_px as f32],
             pill_center: [cx, cy],
             pill_half: [hw, hh],
-            pill_radius: pill_radius_dip * scale,
-            glass_alpha: glass_alpha.clamp(0.0, 1.0),
-            mouse_pos: [mouse_dip.0 * scale, mouse_dip.1 * scale],
+            pill_radius: sanitize_f32(pill_radius_dip, 16.0).max(0.0) * scale,
+            glass_alpha: sanitize_f32(glass_alpha, 1.0).clamp(0.0, 1.0),
+            mouse_pos: [
+                sanitize_f32(mouse_dip.0, -9999.0) * scale,
+                sanitize_f32(mouse_dip.1, -9999.0) * scale,
+            ],
             bg_size: [self.width_px as f32, self.height_px as f32],
             dpi_scale: scale,
             has_bg: if have_blurred { 1.0 } else { 0.0 },
-            mouse_glow: mouse_glow.clamp(0.0, 1.0),
-            tint_boost,
+            mouse_glow: sanitize_f32(mouse_glow, 0.0).clamp(0.0, 1.0),
+            tint_boost: sanitize_f32(tint_boost, 0.0).clamp(-0.5, 1.0),
         };
 
         unsafe {
@@ -1715,27 +1789,52 @@ impl LiquidGlassRenderer {
     /// Returns `true` if GPU device loss (`D2DERR_RECREATE_TARGET` / `DXGI_ERROR_DEVICE_REMOVED`)
     /// triggered an automatic self-healing device recreation.
     pub fn end_frame(&mut self) -> bool {
-        let mut needs_recreate = false;
+        let reset_by_resize = std::mem::take(&mut self.reset_since_last_draw);
+        if self.needs_recreate || self.target_bitmap.is_none() || self.rtv.is_none() {
+            unsafe {
+                let _ = self.d2d_ctx.EndDraw(None, None);
+            }
+            self.needs_recreate = true;
+            return self.try_recreate_with_backoff();
+        }
+        let mut device_lost = false;
         unsafe {
             if let Err(e) = self.d2d_ctx.EndDraw(None, None) {
                 if is_device_lost_hr(e.code().0 as u32) {
-                    needs_recreate = true;
+                    device_lost = true;
                 }
             }
-            if !needs_recreate {
+            if !device_lost {
                 let hr = self.swap_chain.Present(0, DXGI_PRESENT(0));
                 if is_device_lost_hr(hr.0 as u32) {
-                    needs_recreate = true;
+                    device_lost = true;
                 }
             }
         }
-        if needs_recreate {
-            return self.recreate_device();
+        if device_lost {
+            self.needs_recreate = true;
+            return self.try_recreate_with_backoff();
         }
-        false
+        reset_by_resize
+    }
+
+    fn try_recreate_with_backoff(&mut self) -> bool {
+        if let Some(last) = self.last_recreate_attempt {
+            if last.elapsed() < Duration::from_millis(250) {
+                return false;
+            }
+        }
+        self.last_recreate_attempt = Some(Instant::now());
+        if self.recreate_device() {
+            true
+        } else {
+            self.needs_recreate = true;
+            false
+        }
     }
 
     fn recreate_device(&mut self) -> bool {
+        self.needs_recreate = true;
         self.dupl = None;
         self.dupl_deferred = false;
         self.bg_srv = None;
@@ -1758,7 +1857,7 @@ impl LiquidGlassRenderer {
         self.dcomp_device = None;
 
         let saved_static_backdrop = self.static_backdrop_only;
-        if let Ok(fresh_shared) = SharedGpuContext::new() {
+        if let Ok(fresh_shared) = SharedGpuContext::acquire_recovered(&self.d3d_device) {
             if let Ok(mut fresh) = Self::new_with_shared(
                 &fresh_shared,
                 self.hwnd,

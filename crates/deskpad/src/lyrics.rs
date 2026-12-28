@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -71,7 +71,7 @@ const MIN_CANDIDATE_SCORE: i32 = 50;
 
 static LYRIC_CACHE: OnceLock<Mutex<HashMap<String, LyricCacheEntry>>> = OnceLock::new();
 static LYRIC_IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-static LYRIC_WORKER: OnceLock<(Mutex<Option<LyricFetchJob>>, Condvar)> = OnceLock::new();
+static LYRIC_WORKER: OnceLock<Arc<(Mutex<Option<LyricFetchJob>>, Condvar)>> = OnceLock::new();
 
 fn cache_map() -> &'static Mutex<HashMap<String, LyricCacheEntry>> {
     LYRIC_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -82,83 +82,85 @@ fn in_flight_set() -> &'static Mutex<HashSet<String>> {
 }
 
 fn ensure_lyric_worker() -> &'static (Mutex<Option<LyricFetchJob>>, Condvar) {
-    LYRIC_WORKER.get_or_init(|| {
-        let _ = std::thread::Builder::new()
-            .name("deskpad-lyrics-worker".to_string())
-            .spawn(|| {
-                let Some((lock, cv)) = LYRIC_WORKER.get() else {
-                    return;
-                };
-                loop {
-                    let job = {
-                        let Ok(mut slot) = lock.lock() else {
-                            return;
+    LYRIC_WORKER
+        .get_or_init(|| {
+            let worker_state = Arc::new((Mutex::new(None::<LyricFetchJob>), Condvar::new()));
+            let thread_state = Arc::clone(&worker_state);
+            let _ = std::thread::Builder::new()
+                .name("deskpad-lyrics-worker".to_string())
+                .spawn(move || {
+                    let (ref lock, ref cv) = *thread_state;
+                    loop {
+                        let job = {
+                            let Ok(mut slot) = lock.lock() else {
+                                return;
+                            };
+                            while slot.is_none() {
+                                match cv.wait(slot) {
+                                    Ok(next) => slot = next,
+                                    Err(_) => return,
+                                }
+                            }
+                            slot.take()
                         };
-                        while slot.is_none() {
-                            match cv.wait(slot) {
-                                Ok(next) => slot = next,
-                                Err(_) => return,
-                            }
-                        }
-                        slot.take()
-                    };
-                    let Some(job) = job else {
-                        continue;
-                    };
+                        let Some(job) = job else {
+                            continue;
+                        };
 
-                    struct InFlightGuard(String);
-                    impl Drop for InFlightGuard {
-                        fn drop(&mut self) {
-                            if let Ok(mut s) = in_flight_set().lock() {
-                                s.remove(&self.0);
+                        struct InFlightGuard(String);
+                        impl Drop for InFlightGuard {
+                            fn drop(&mut self) {
+                                if let Ok(mut s) = in_flight_set().lock() {
+                                    s.remove(&self.0);
+                                }
                             }
                         }
-                    }
-                    let _guard = InFlightGuard(job.key.clone());
+                        let _guard = InFlightGuard(job.key.clone());
 
-                    let fetched = fetch_lyrics_sync(
-                        job.provider,
-                        job.song_id,
-                        &job.title,
-                        &job.artist,
-                    );
-                    let now = Instant::now();
-                    if let Ok(mut g) = cache_map().lock() {
-                        if g.len() >= 120 {
-                            let mut by_age: Vec<(String, Instant)> = g
-                                .iter()
-                                .map(|(k, v)| (k.clone(), v.last_used))
-                                .collect();
-                            by_age.sort_by_key(|(_, ts)| *ts);
-                            let remove_n = by_age.len().saturating_sub(96);
-                            for (old_k, _) in by_age.into_iter().take(remove_n) {
-                                g.remove(&old_k);
-                            }
-                        }
-                        g.insert(
-                            job.key.clone(),
-                            LyricCacheEntry {
-                                lyrics: fetched,
-                                stored_at: now,
-                                last_used: now,
-                            },
+                        let fetched = fetch_lyrics_sync(
+                            job.provider,
+                            job.song_id,
+                            &job.title,
+                            &job.artist,
                         );
-                    }
-                    drop(_guard);
-                    if job.raw_hwnd != 0 {
-                        unsafe {
-                            let _ = PostMessageW(
-                                HWND(job.raw_hwnd as *mut _),
-                                WM_MEDIA_UPDATED,
-                                WPARAM(0),
-                                LPARAM(0),
+                        let now = Instant::now();
+                        if let Ok(mut g) = cache_map().lock() {
+                            if g.len() >= 120 {
+                                let mut by_age: Vec<(String, Instant)> = g
+                                    .iter()
+                                    .map(|(k, v)| (k.clone(), v.last_used))
+                                    .collect();
+                                by_age.sort_by_key(|(_, ts)| *ts);
+                                let remove_n = by_age.len().saturating_sub(96);
+                                for (old_k, _) in by_age.into_iter().take(remove_n) {
+                                    g.remove(&old_k);
+                                }
+                            }
+                            g.insert(
+                                job.key.clone(),
+                                LyricCacheEntry {
+                                    lyrics: fetched,
+                                    stored_at: now,
+                                    last_used: now,
+                                },
                             );
                         }
+                        drop(_guard);
+                        if job.raw_hwnd != 0 {
+                            unsafe {
+                                let _ = PostMessageW(
+                                    HWND(job.raw_hwnd as *mut _),
+                                    WM_MEDIA_UPDATED,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        }
                     }
-                }
-            });
-        (Mutex::new(None), Condvar::new())
-    })
+                });
+            worker_state
+        })
+        .as_ref()
 }
 
 pub fn make_lyric_cache_key(

@@ -142,6 +142,10 @@ impl LongStitcher {
         self.body_h + self.footer_h
     }
 
+    pub fn max_height(&self) -> usize {
+        self.max_height
+    }
+
     pub fn reset(&mut self, fresh_frame_bgra: Vec<u8>) {
         let expected = self.width * self.frame_h * 4;
         if fresh_frame_bgra.len() < expected {
@@ -385,7 +389,18 @@ impl LongStitcher {
         max_dst_h: u32,
         src_y_offset: usize,
     ) -> (IconPixels, usize, usize) {
-        let total_h = self.total_height().max(1);
+        let total_h = self.total_height();
+        if total_h == 0 || self.width == 0 {
+            return (
+                IconPixels {
+                    width: 0,
+                    height: 0,
+                    bgra: Vec::new(),
+                },
+                0,
+                0,
+            );
+        }
         let dw = dst_w.max(16) as usize;
         let max_dh = max_dst_h.max(16) as usize;
         let scale = dw as f32 / self.width as f32;
@@ -1104,7 +1119,10 @@ impl LongCaptureSessionInner {
             StitchOutcome::ReachedMaxHeight => {
                 self.stop_auto_scroll();
                 self.status_is_warn = true;
-                self.status_hint = format!("已达最大高度 {} px，可直接保存/复制", DEFAULT_MAX_HEIGHT);
+                self.status_hint = format!(
+                    "已达最大高度 {} px，可直接保存/复制",
+                    self.stitcher.max_height()
+                );
                 self.render_border();
                 self.render_panel();
             }
@@ -1271,12 +1289,20 @@ impl LongCaptureSessionInner {
         let (px, actual_y, max_y) = self.stitcher.build_preview_pbgra(dst_w, max_dh, req_y);
         self.preview_scroll_src_y = actual_y;
         self.preview_max_scroll_src = max_y;
+        if px.width == 0 || px.height == 0 {
+            self.preview_size = (1, 1);
+            self.preview_dirty = false;
+            return;
+        }
         self.preview_size = (px.width, px.height);
         self.panel_renderer.set_icon("long:preview", &px);
         self.preview_dirty = false;
     }
 
     fn render_border(&mut self) {
+        if self.finished {
+            return;
+        }
         let bw = self.border_renderer.width_dip();
         let bh = self.border_renderer.height_dip();
         self.border_renderer.begin_transparent_overlay_frame();
@@ -1296,10 +1322,17 @@ impl LongCaptureSessionInner {
             1.0,
             rgba(1.0, 1.0, 1.0, 0.35),
         );
-        let _ = self.border_renderer.end_frame();
+        if self.border_renderer.end_frame() {
+            let _ = unsafe {
+                windows::Win32::Graphics::Gdi::InvalidateRect(self.border_hwnd, None, false)
+            };
+        }
     }
 
     fn render_panel(&mut self) {
+        if self.finished {
+            return;
+        }
         if self.preview_dirty {
             self.rebuild_preview_texture();
         }
@@ -1486,7 +1519,7 @@ impl LongCaptureSessionInner {
     }
 
     fn on_preview_wheel(&mut self, delta: i16) {
-        if self.preview_max_scroll_src == 0 {
+        if self.finished || self.preview_max_scroll_src == 0 {
             return;
         }
         let step = (self.stitcher.total_height() / 10).clamp(60, 480);
@@ -1555,7 +1588,9 @@ unsafe extern "system" fn long_panel_wnd_proc(
         match msg {
             WM_PAINT => {
                 let _ = ValidateRect(hwnd, None);
-                s.render_panel();
+                if !s.finished {
+                    s.render_panel();
+                }
                 return LRESULT(0);
             }
             WM_DWMCOMPOSITIONCHANGED => {
@@ -1572,6 +1607,9 @@ unsafe extern "system" fn long_panel_wnd_proc(
                 return LRESULT(0);
             }
             WM_MOUSEMOVE => {
+                if s.finished {
+                    return LRESULT(0);
+                }
                 let scale = 96.0 / s.dpi;
                 let x = ((lparam.0 & 0xFFFF) as i16 as f32) * scale;
                 let y = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32) * scale;
@@ -1583,6 +1621,9 @@ unsafe extern "system" fn long_panel_wnd_proc(
                 return LRESULT(0);
             }
             WM_LBUTTONUP => {
+                if s.finished {
+                    return LRESULT(0);
+                }
                 let scale = 96.0 / s.dpi;
                 let x = ((lparam.0 & 0xFFFF) as i16 as f32) * scale;
                 let y = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32) * scale;
@@ -1592,6 +1633,9 @@ unsafe extern "system" fn long_panel_wnd_proc(
                 return LRESULT(0);
             }
             WM_MOUSEWHEEL => {
+                if s.finished {
+                    return LRESULT(0);
+                }
                 let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
                 s.on_preview_wheel(delta);
                 return LRESULT(0);
@@ -2046,5 +2090,12 @@ mod tests {
         let (fw, fh, buf) = st.take_final_bgra();
         assert_eq!((fw, fh), (w as u32, view_h as u32));
         assert_eq!(buf.len(), w * view_h * 4);
+
+        // Regression H-11: preview build AFTER consuming take_final_bgra() must never panic!
+        assert_eq!(st.total_height(), 0);
+        let (preview, start_y, max_y) = st.build_preview_pbgra(200, 300, 0);
+        assert_eq!((preview.width, preview.height, start_y, max_y), (0, 0, 0, 0));
+        assert!(preview.bgra.is_empty());
+        assert_eq!(st.max_height(), 340);
     }
 }

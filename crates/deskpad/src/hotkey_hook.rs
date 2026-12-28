@@ -1,5 +1,5 @@
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
-use std::sync::{mpsc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::thread::JoinHandle;
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
@@ -34,12 +34,16 @@ const VK_MENU_MASK: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
 /// `KBDLLHOOKSTRUCT.flags` bit indicating the Alt context key is down for this event.
 const LLKHF_ALTDOWN: u32 = 0x20;
 
+const STATE_WIN_DOWN: u8 = 0x01;
+const STATE_WIN_COMBO_USED: u8 = 0x02;
+const STATE_SPOTLIGHT_SPACE_HELD: u8 = 0x04;
+
 static WIN_KEY_ENABLED: AtomicBool = AtomicBool::new(false);
 static SPOTLIGHT_HOTKEY_ENABLED: AtomicBool = AtomicBool::new(false);
 static IPC_TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
-static WIN_DOWN: AtomicBool = AtomicBool::new(false);
-static WIN_COMBO_USED: AtomicBool = AtomicBool::new(false);
-static SPOTLIGHT_SPACE_HELD: AtomicBool = AtomicBool::new(false);
+/// Packed hook key state (`STATE_WIN_DOWN | STATE_WIN_COMBO_USED | STATE_SPOTLIGHT_SPACE_HELD`)
+/// updated via atomic CAS so `reset_state()` and transitions never observe torn flag pairs.
+static KEY_STATE: AtomicU8 = AtomicU8::new(0);
 /// Monotonic `GetTickCount64()` timestamp of the last `Alt+Space` triggered by `WH_KEYBOARD_LL`
 /// so the kernel `RegisterHotKey` fallback (kept for elevated Admin windows) can never double-toggle.
 static LAST_SPOTLIGHT_LL_TRIGGER_MS: AtomicU64 = AtomicU64::new(0);
@@ -61,13 +65,11 @@ pub fn ms_since_last_spotlight_trigger() -> u64 {
     unsafe { GetTickCount64().saturating_sub(last) }
 }
 
-/// Resets cached Win-key & Spotlight key flags (called immediately on lock/unlock/wake so a
-/// `Win+L` lock whose `WM_KEYUP` was swallowed by the Winlogon Secure Desktop can never poison
+/// Resets cached Win-key & Spotlight key flags atomically (called immediately on lock/unlock/wake
+/// so a `Win+L` lock whose `WM_KEYUP` was swallowed by the Winlogon Secure Desktop can never poison
 /// the very first `Win` or `Alt+Space` press after unlocking!).
 pub fn reset_state() {
-    WIN_DOWN.store(false, Ordering::SeqCst);
-    WIN_COMBO_USED.store(false, Ordering::SeqCst);
-    SPOTLIGHT_SPACE_HELD.store(false, Ordering::SeqCst);
+    KEY_STATE.store(0, Ordering::SeqCst);
 }
 
 /// Pure testable `Alt + Space` Spotlight state transition shared by `low_level_keyboard_proc`.
@@ -119,11 +121,12 @@ fn should_ignore_ll_event(vk: VIRTUAL_KEY, extra_info: usize) -> bool {
 /// Pure testable Win-key state transition shared by `low_level_keyboard_proc`.
 /// Returns `true` when a standalone Win-key release should open DeskPad Launchpad and suppress
 /// the Windows Start Menu.
-fn transition_key_event(
+fn transition_key_event_with_mods(
     win_down: &mut bool,
     combo_used: &mut bool,
     msg: u32,
     is_win: bool,
+    other_mod_held: bool,
     game_fullscreen: bool,
 ) -> bool {
     match msg {
@@ -136,7 +139,11 @@ fn transition_key_event(
                 // `WM_KEYDOWN(Win)` while `combo_used == true` guarantees a brand-new physical press.
                 if !*win_down || *combo_used {
                     *win_down = true;
-                    *combo_used = false;
+                    // If Ctrl/Shift/Alt was ALREADY held before Win went down (e.g. Ctrl+Win),
+                    // treat this Win press as a chord from the start so releasing Win never pops Launchpad.
+                    *combo_used = other_mod_held;
+                } else if other_mod_held {
+                    *combo_used = true;
                 }
             } else if *win_down {
                 // User is pressing a Win+<Key> combo (Win+E, Win+V, Win+Shift+S, etc.) -> let Windows handle natively!
@@ -148,13 +155,24 @@ fn transition_key_event(
             if is_win {
                 let was_down = std::mem::replace(win_down, false);
                 let was_combo = std::mem::replace(combo_used, false);
-                was_down && !was_combo && !game_fullscreen
+                was_down && !was_combo && !other_mod_held && !game_fullscreen
             } else {
                 false
             }
         }
         _ => false,
     }
+}
+
+#[cfg(test)]
+fn transition_key_event(
+    win_down: &mut bool,
+    combo_used: &mut bool,
+    msg: u32,
+    is_win: bool,
+    game_fullscreen: bool,
+) -> bool {
+    transition_key_event_with_mods(win_down, combo_used, msg, is_win, false, game_fullscreen)
 }
 
 /// Dedicated-thread `WH_KEYBOARD_LL` hook host:
@@ -165,7 +183,8 @@ fn transition_key_event(
 /// - Intercepts pure `Alt + Space` for DeskPad Spotlight BEFORE foreground apps can swallow it.
 /// - Stays 100% silent inside fullscreen 3D games.
 pub struct WinKeyHook {
-    thread_id: AtomicU32,
+    thread_id: Arc<AtomicU32>,
+    stop_flag: Arc<AtomicBool>,
     join_handle: Option<JoinHandle<()>>,
 }
 
@@ -179,6 +198,10 @@ impl WinKeyHook {
         // after startup has zero thread-spawn latency.
         let _ = mask_sender();
 
+        let thread_id = Arc::new(AtomicU32::new(0));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let tid_worker = Arc::clone(&thread_id);
+        let stop_worker = Arc::clone(&stop_flag);
         let (ready_tx, ready_rx) = mpsc::channel::<u32>();
         let handle = std::thread::Builder::new()
             .name("deskpad-hotkey-hook".to_string())
@@ -189,13 +212,19 @@ impl WinKeyHook {
                     let mut dummy = MSG::default();
                     let _ = PeekMessageW(&mut dummy, None, 0, 0, PM_NOREMOVE);
                     let tid = GetCurrentThreadId();
+                    tid_worker.store(tid, Ordering::Release);
                     let _ = ready_tx.send(tid);
+                    if stop_worker.load(Ordering::Acquire) {
+                        return;
+                    }
 
                     let mut hook = HHOOK::default();
                     sync_hook_on_thread(&mut hook);
 
                     let mut msg = MSG::default();
-                    while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                    while !stop_worker.load(Ordering::Acquire)
+                        && GetMessageW(&mut msg, None, 0, 0).0 > 0
+                    {
                         match msg.message {
                             WM_HOOK_SYNC => sync_hook_on_thread(&mut hook),
                             WM_HOOK_REINSTALL => reinstall_hook_on_thread(&mut hook),
@@ -214,12 +243,11 @@ impl WinKeyHook {
             })
             .ok();
 
-        let tid = ready_rx
-            .recv_timeout(std::time::Duration::from_secs(2))
-            .unwrap_or(0);
+        let _ = ready_rx.recv_timeout(std::time::Duration::from_secs(2));
 
         Self {
-            thread_id: AtomicU32::new(tid),
+            thread_id,
+            stop_flag,
             join_handle: handle,
         }
     }
@@ -235,14 +263,13 @@ impl WinKeyHook {
 
     pub fn set_enabled(&mut self, enabled: bool) {
         WIN_KEY_ENABLED.store(enabled, Ordering::SeqCst);
-        WIN_DOWN.store(false, Ordering::SeqCst);
-        WIN_COMBO_USED.store(false, Ordering::SeqCst);
+        KEY_STATE.fetch_and(!(STATE_WIN_DOWN | STATE_WIN_COMBO_USED), Ordering::SeqCst);
         self.post_control(WM_HOOK_SYNC);
     }
 
     pub fn set_spotlight_enabled(&mut self, enabled: bool) {
         SPOTLIGHT_HOTKEY_ENABLED.store(enabled, Ordering::SeqCst);
-        SPOTLIGHT_SPACE_HELD.store(false, Ordering::SeqCst);
+        KEY_STATE.fetch_and(!STATE_SPOTLIGHT_SPACE_HELD, Ordering::SeqCst);
         self.post_control(WM_HOOK_SYNC);
     }
 
@@ -266,7 +293,8 @@ impl WinKeyHook {
         if !Self::needs_hook() {
             return;
         }
-        if WIN_DOWN.load(Ordering::Relaxed) || SPOTLIGHT_SPACE_HELD.load(Ordering::Relaxed) {
+        let st = KEY_STATE.load(Ordering::Relaxed);
+        if (st & (STATE_WIN_DOWN | STATE_SPOTLIGHT_SPACE_HELD)) != 0 {
             return;
         }
         self.post_control(WM_HOOK_PROMOTE);
@@ -313,8 +341,8 @@ unsafe fn promote_hook_on_thread(hook: &mut HHOOK) {
     if !WinKeyHook::needs_hook() {
         return;
     }
-    if WIN_DOWN.load(Ordering::SeqCst)
-        || SPOTLIGHT_SPACE_HELD.load(Ordering::SeqCst)
+    let st = KEY_STATE.load(Ordering::SeqCst);
+    if (st & (STATE_WIN_DOWN | STATE_SPOTLIGHT_SPACE_HELD)) != 0
         || (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0
         || (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0
     {
@@ -332,13 +360,27 @@ impl Drop for WinKeyHook {
     fn drop(&mut self) {
         WIN_KEY_ENABLED.store(false, Ordering::SeqCst);
         SPOTLIGHT_HOTKEY_ENABLED.store(false, Ordering::SeqCst);
-        let tid = self.thread_id.swap(0, Ordering::AcqRel);
+        IPC_TARGET_HWND.store(0, Ordering::SeqCst);
+        reset_state();
+        self.stop_flag.store(true, Ordering::Release);
+        // Handle both normal shutdown and slow-boot startup where `tid` wasn't ready in `new()`.
+        let mut tid = self.thread_id.load(Ordering::Acquire);
+        if tid == 0 {
+            for _ in 0..20 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                tid = self.thread_id.load(Ordering::Acquire);
+                if tid != 0 {
+                    break;
+                }
+            }
+        }
         if tid != 0 {
             unsafe {
                 let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
             }
         }
         if let Some(h) = self.join_handle.take() {
+            // If tid was still published right after our poll, wait briefly or let stop_flag exit.
             let _ = h.join();
         }
     }
@@ -459,10 +501,29 @@ fn inject_start_menu_mask_and_release_win(win_vk: VIRTUAL_KEY, scan_code: u16) {
         },
     ];
     unsafe {
-        let sent = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-        if sent == 0 {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-            let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        let mut total_sent = 0usize;
+        for attempt in 0..3 {
+            let remaining = &inputs[total_sent..];
+            if remaining.is_empty() {
+                break;
+            }
+            let sent = SendInput(remaining, std::mem::size_of::<INPUT>() as i32) as usize;
+            total_sent = total_sent.saturating_add(sent).min(inputs.len());
+            if total_sent >= inputs.len() {
+                break;
+            }
+            if attempt < 2 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        // Final safeguard: verify Windows actually sees `win_vk` released so partial sends or
+        // transient focus/UIPI transitions never leave the Win modifier stuck down!
+        for _ in 0..2 {
+            if (GetAsyncKeyState(win_vk.0 as i32) as u16 & 0x8000) == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let _ = SendInput(&inputs[2..3], std::mem::size_of::<INPUT>() as i32);
         }
     }
 }
@@ -490,7 +551,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
                     let alt_down = (kb.flags.0 & LLKHF_ALTDOWN) != 0;
                     // Only check modifier keys on actual Alt+Space down (zero overhead on all other keys!)
                     let other_mod_down = if is_space && alt_down {
-                        WIN_DOWN.load(Ordering::Relaxed)
+                        (KEY_STATE.load(Ordering::Relaxed) & STATE_WIN_DOWN) != 0
                             || (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0
                             || (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0
                             || (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0
@@ -498,17 +559,28 @@ unsafe extern "system" fn low_level_keyboard_proc(
                     } else {
                         false
                     };
-                    let mut space_held = SPOTLIGHT_SPACE_HELD.load(Ordering::SeqCst);
-                    let (trigger_sp, swallow_sp) = transition_spotlight_alt_space(
-                        &mut space_held,
-                        msg,
-                        is_space,
-                        is_alt,
-                        alt_down,
-                        other_mod_down,
-                        game_fs,
-                    );
-                    SPOTLIGHT_SPACE_HELD.store(space_held, Ordering::SeqCst);
+                    let mut trigger_sp = false;
+                    let mut swallow_sp = false;
+                    let _ = KEY_STATE.try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                        let mut space_held = (cur & STATE_SPOTLIGHT_SPACE_HELD) != 0;
+                        let (t, sw) = transition_spotlight_alt_space(
+                            &mut space_held,
+                            msg,
+                            is_space,
+                            is_alt,
+                            alt_down,
+                            other_mod_down,
+                            game_fs,
+                        );
+                        trigger_sp = t;
+                        swallow_sp = sw;
+                        let next = if space_held {
+                            cur | STATE_SPOTLIGHT_SPACE_HELD
+                        } else {
+                            cur & !STATE_SPOTLIGHT_SPACE_HELD
+                        };
+                        Some(next)
+                    });
 
                     if trigger_sp {
                         LAST_SPOTLIGHT_LL_TRIGGER_MS.store(GetTickCount64(), Ordering::SeqCst);
@@ -532,17 +604,34 @@ unsafe extern "system" fn low_level_keyboard_proc(
 
                 if win_enabled {
                     let is_win = vk == VK_LWIN || vk == VK_RWIN;
-                    let mut win_down = WIN_DOWN.load(Ordering::SeqCst);
-                    let mut combo_used = WIN_COMBO_USED.load(Ordering::SeqCst);
-                    let trigger = transition_key_event(
-                        &mut win_down,
-                        &mut combo_used,
-                        msg,
-                        is_win,
-                        game_fs,
-                    );
-                    WIN_DOWN.store(win_down, Ordering::SeqCst);
-                    WIN_COMBO_USED.store(combo_used, Ordering::SeqCst);
+                    let other_mod_held = if is_win {
+                        (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0
+                            || (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0
+                            || (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0
+                    } else {
+                        false
+                    };
+                    let mut trigger = false;
+                    let _ = KEY_STATE.try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                        let mut win_down = (cur & STATE_WIN_DOWN) != 0;
+                        let mut combo_used = (cur & STATE_WIN_COMBO_USED) != 0;
+                        trigger = transition_key_event_with_mods(
+                            &mut win_down,
+                            &mut combo_used,
+                            msg,
+                            is_win,
+                            other_mod_held,
+                            game_fs,
+                        );
+                        let mut next = cur & !(STATE_WIN_DOWN | STATE_WIN_COMBO_USED);
+                        if win_down {
+                            next |= STATE_WIN_DOWN;
+                        }
+                        if combo_used {
+                            next |= STATE_WIN_COMBO_USED;
+                        }
+                        Some(next)
+                    });
 
                     if trigger {
                         // Swallow the hardware `Win UP` (`return LRESULT(1)`) and atomically send
@@ -695,5 +784,28 @@ mod tests {
         let mut combo = false;
         assert!(!transition_key_event(&mut down, &mut combo, WM_KEYUP, true, false));
         assert!(!down && !combo);
+    }
+
+    #[test]
+    fn modifier_held_before_win_key_never_triggers_launchpad() {
+        let mut down = false;
+        let mut combo = false;
+        // User holds Ctrl first, then presses and releases Win (e.g. aborted Ctrl+Win+Left)
+        assert!(!transition_key_event_with_mods(
+            &mut down, &mut combo, WM_KEYDOWN, true, true, false
+        ));
+        assert!(down && combo);
+        assert!(!transition_key_event_with_mods(
+            &mut down, &mut combo, WM_KEYUP, true, true, false
+        ));
+        assert!(!down && !combo);
+
+        // Even if Ctrl was released slightly before Win UP, combo_used remembers the chord!
+        assert!(!transition_key_event_with_mods(
+            &mut down, &mut combo, WM_KEYDOWN, true, true, false
+        ));
+        assert!(!transition_key_event_with_mods(
+            &mut down, &mut combo, WM_KEYUP, true, false, false
+        ));
     }
 }

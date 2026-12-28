@@ -1137,8 +1137,10 @@ unsafe fn get_shell_item_prop_string(item: &IShellItem2, key: &PROPERTYKEY) -> O
 pub fn launch_apps_folder_app(aumid: &str, target_path: Option<&Path>, as_admin: bool) {
     // 0. Virtual Shell namespace CLSIDs (e.g. "此电脑", "回收站") open cleanly via Explorer (unelevated)
     if aumid.starts_with("::{") {
-        let shell_arg = format!("shell:{}", aumid);
-        shortcuts::shell_execute_smart("explorer.exe", Some(&shell_arg), None, false);
+        let explorer = crate::win32_util::windows_exe("explorer.exe");
+        let explorer_str = explorer.to_string_lossy();
+        let shell_arg = shortcuts::quote_windows_arg(&format!("shell:{}", aumid));
+        shortcuts::shell_execute_smart(&explorer_str, Some(&shell_arg), None, false);
         return;
     }
 
@@ -1165,8 +1167,10 @@ pub fn launch_apps_folder_app(aumid: &str, target_path: Option<&Path>, as_admin:
     // 2. When DeskPad itself is elevated (High integrity), delegate via Explorer's unelevated
     // IShellDispatch2 so UWP/Store/Win32 apps NEVER inherit Admin privileges!
     if shortcuts::is_current_process_elevated() {
-        let shell_arg = format!("shell:AppsFolder\\{}", aumid);
-        shortcuts::shell_execute_smart("explorer.exe", Some(&shell_arg), None, false);
+        let explorer = crate::win32_util::windows_exe("explorer.exe");
+        let explorer_str = explorer.to_string_lossy();
+        let shell_arg = shortcuts::quote_windows_arg(&format!("shell:AppsFolder\\{}", aumid));
+        shortcuts::shell_execute_smart(&explorer_str, Some(&shell_arg), None, false);
         return;
     }
 
@@ -1193,8 +1197,11 @@ pub fn launch_apps_folder_app(aumid: &str, target_path: Option<&Path>, as_admin:
         };
         if !activated {
             // 4. Universal fallback via shell:AppsFolder\<AUMID>
-            let shell_arg = format!("shell:AppsFolder\\{}", aumid_owned);
-            shortcuts::shell_execute_smart_blocking("explorer.exe", Some(&shell_arg), None, false);
+            let explorer = crate::win32_util::windows_exe("explorer.exe");
+            let explorer_str = explorer.to_string_lossy();
+            let shell_arg =
+                shortcuts::quote_windows_arg(&format!("shell:AppsFolder\\{}", aumid_owned));
+            shortcuts::shell_execute_smart_blocking(&explorer_str, Some(&shell_arg), None, false);
         }
     });
 }

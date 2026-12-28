@@ -149,9 +149,12 @@ impl PdhGpuHandle {
 
             let count_usize = item_count as usize;
             let needed_bytes = count_usize.checked_mul(std::mem::size_of::<PdhFmtCounterValueItemW>())?;
-            if needed_bytes > storage.len().checked_mul(8)? {
+            let storage_bytes = storage.len().checked_mul(8)?;
+            if needed_bytes > storage_bytes {
                 return None;
             }
+            let buf_start = storage.as_ptr() as usize;
+            let buf_end = buf_start.checked_add(storage_bytes)?;
             let items = std::slice::from_raw_parts(
                 storage.as_ptr() as *const PdhFmtCounterValueItemW,
                 count_usize,
@@ -162,7 +165,7 @@ impl PdhGpuHandle {
                 if (st == PDH_CSTATUS_VALID_DATA || st == PDH_CSTATUS_NEW_DATA)
                     && item.fmt_value.double_value.is_finite()
                 {
-                    if let Some(name) = wide_ptr_to_string(item.sz_name) {
+                    if let Some(name) = wide_ptr_to_string(item.sz_name, buf_start, buf_end) {
                         samples.push((name, item.fmt_value.double_value));
                     }
                 }
@@ -178,6 +181,7 @@ struct PerfSampler {
     pdh_gpu: Option<PdhGpuHandle>,
     pdh_init_attempted: bool,
     pdh_seeded: bool,
+    generation: u64,
 }
 
 impl PerfSampler {
@@ -190,7 +194,8 @@ impl PerfSampler {
 
     /// Prepares CPU & PDH baselines and returns `true` if the caller should sleep 180ms OUTSIDE
     /// the mutex before calling `finish_sample()`.
-    fn begin_sample(&mut self) -> bool {
+    fn begin_sample(&mut self, gen: u64) -> bool {
+        self.generation = gen;
         let mut need_seed_wait = false;
         if self.prev_cpu.is_none() {
             self.prev_cpu = read_system_cpu_times();
@@ -211,7 +216,7 @@ impl PerfSampler {
 
     #[cfg(test)]
     fn sample_now(&mut self) -> PerfSnapshot {
-        if self.begin_sample() {
+        if self.begin_sample(1) {
             std::thread::sleep(std::time::Duration::from_millis(180));
         }
         self.finish_sample()
@@ -275,16 +280,20 @@ pub fn get_cached_snapshot() -> PerfSnapshot {
 /// Releases the persistent PDH GPU query handle asynchronously without ever blocking the UI
 /// thread, and bumps `GENERATION` so in-flight workers cannot re-open or leak PDH handles!
 pub fn shutdown() {
-    GENERATION.fetch_add(1, Ordering::SeqCst);
+    let shutdown_gen = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     if let Ok(mut g) = snapshot_store().lock() {
         *g = PerfSnapshot::default();
     }
     if let Ok(mut s) = sampler_store().try_lock() {
-        s.reset();
+        if s.generation < shutdown_gen {
+            s.reset();
+        }
     } else {
-        std::thread::spawn(|| {
+        std::thread::spawn(move || {
             if let Ok(mut s) = sampler_store().lock() {
-                s.reset();
+                if s.generation < shutdown_gen {
+                    s.reset();
+                }
             }
         });
     }
@@ -317,10 +326,12 @@ pub fn request_async_refresh(notify_hwnd: HWND) {
             .lock()
             .map(|mut s| {
                 if GENERATION.load(Ordering::SeqCst) != gen {
-                    s.reset();
+                    if s.generation <= gen {
+                        s.reset();
+                    }
                     false
                 } else {
-                    s.begin_sample()
+                    s.begin_sample(gen)
                 }
             })
             .unwrap_or(false);
@@ -331,7 +342,9 @@ pub fn request_async_refresh(notify_hwnd: HWND) {
 
         if GENERATION.load(Ordering::SeqCst) != gen {
             if let Ok(mut s) = sampler_store().lock() {
-                s.reset();
+                if s.generation <= gen {
+                    s.reset();
+                }
             }
             return;
         }
@@ -340,7 +353,9 @@ pub fn request_async_refresh(notify_hwnd: HWND) {
             .lock()
             .map(|mut s| {
                 if GENERATION.load(Ordering::SeqCst) != gen {
-                    s.reset();
+                    if s.generation <= gen {
+                        s.reset();
+                    }
                     PerfSnapshot::default()
                 } else {
                     s.finish_sample()
@@ -421,12 +436,20 @@ fn read_memory_load_percent() -> u8 {
     }
 }
 
-unsafe fn wide_ptr_to_string(ptr: *const u16) -> Option<String> {
+unsafe fn wide_ptr_to_string(ptr: *const u16, buf_start: usize, buf_end: usize) -> Option<String> {
     if ptr.is_null() {
         return None;
     }
+    let addr = ptr as usize;
+    if addr < buf_start || addr >= buf_end || (addr % std::mem::align_of::<u16>()) != 0 {
+        return None;
+    }
+    let max_u16 = ((buf_end - addr) / std::mem::size_of::<u16>()).min(512);
+    if max_u16 == 0 {
+        return None;
+    }
     let mut len = 0usize;
-    while len < 512 && *ptr.add(len) != 0 {
+    while len < max_u16 && *ptr.add(len) != 0 {
         len += 1;
     }
     if len == 0 {
@@ -517,6 +540,30 @@ mod tests {
         assert!(snap.mem_percent > 0 && snap.mem_percent <= 100);
         if let Some(g) = snap.gpu_percent {
             assert!(g <= 100);
+        }
+    }
+
+    #[test]
+    fn wide_ptr_to_string_enforces_buffer_bounds_and_alignment() {
+        let buf: [u16; 6] = [b'g' as u16, b'p' as u16, b'u' as u16, 0, b'x' as u16, b'y' as u16];
+        let start = buf.as_ptr() as usize;
+        let end = start + std::mem::size_of_val(&buf);
+        unsafe {
+            assert_eq!(
+                wide_ptr_to_string(buf.as_ptr(), start, end).as_deref(),
+                Some("gpu")
+            );
+            // Unterminated slice truncated cleanly at `buf_end`
+            assert_eq!(
+                wide_ptr_to_string(buf.as_ptr().add(4), start, end).as_deref(),
+                Some("xy")
+            );
+            // Pointer outside buffer or misaligned must be rejected safely
+            assert_eq!(wide_ptr_to_string(buf.as_ptr(), start + 2, end), None);
+            assert_eq!(
+                wide_ptr_to_string((start + 1) as *const u16, start, end),
+                None
+            );
         }
     }
 }

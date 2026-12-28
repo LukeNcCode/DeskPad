@@ -63,8 +63,9 @@ fn set_run_key(enabled: bool) -> bool {
 
 fn is_scheduled_task_enabled() -> bool {
     let schtasks = win32_util::system32_exe("schtasks.exe");
+    // Query locale-independent XML definition (`<Enabled>false</Enabled>`) rather than localized strings!
     let Ok(out) = Command::new(&schtasks)
-        .args(["/Query", "/TN", TASK_NAME, "/FO", "LIST"])
+        .args(["/Query", "/TN", TASK_NAME, "/XML"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
     else {
@@ -73,9 +74,9 @@ fn is_scheduled_task_enabled() -> bool {
     if !out.status.success() {
         return false;
     }
-    // Decode GBK/CP936 or UTF-8 accurately so localized Chinese `"已禁用"` always matches!
-    let text = win32_util::decode_windows_output(&out.stdout).to_lowercase();
-    !text.contains("disabled") && !text.contains("已禁用")
+    let text = win32_util::decode_windows_output(&out.stdout).to_ascii_lowercase();
+    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    !compact.contains("<enabled>false</enabled>")
 }
 
 fn delete_scheduled_task() -> bool {

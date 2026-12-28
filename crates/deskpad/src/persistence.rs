@@ -40,10 +40,28 @@ fn is_transient_sharing_err(err: &io::Error) -> bool {
     matches!(err.raw_os_error(), Some(5 | 32 | 33))
 }
 
+const MAX_JSON_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
 fn read_string_with_retry(path: &Path) -> io::Result<String> {
+    if win32_util::has_reparse_point_in_ancestors(path) {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "refusing to read JSON through a reparse point",
+        ));
+    }
     let delays = [15u64, 30, 60, 100];
     let mut last_err = None;
     for attempt in 0..=delays.len() {
+        match fs::metadata(path) {
+            Ok(meta) if meta.len() > MAX_JSON_FILE_BYTES => {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "JSON file exceeds 16 MiB safety limit",
+                ));
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
         match fs::read_to_string(path) {
             Ok(s) => return Ok(s),
             Err(e) if e.kind() == ErrorKind::NotFound => return Err(e),
@@ -58,17 +76,31 @@ fn read_string_with_retry(path: &Path) -> io::Result<String> {
 }
 
 fn backup_corrupt_file(path: &Path) -> Option<PathBuf> {
+    if win32_util::has_reparse_point_in_ancestors(path) {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    if bytes.len() as u64 > MAX_JSON_FILE_BYTES {
+        return None;
+    }
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let fname = path.file_name()?.to_string_lossy();
-    let backup = path.with_file_name(format!("{}.corrupt.{}.bak", fname, ts));
-    if fs::copy(path, &backup).is_ok() {
-        Some(backup)
-    } else {
-        None
+    let backup = path.with_file_name(format!("{}.corrupt.{}.{}.bak", fname, ts, seq));
+    if win32_util::is_reparse_point(&backup) {
+        return None;
     }
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&backup)
+        .ok()?;
+    f.write_all(&bytes).ok()?;
+    let _ = f.sync_all();
+    Some(backup)
 }
 
 /// Loads and deserializes a JSON file without silently conflating missing files, transient sharing
@@ -116,19 +148,13 @@ pub fn load_json_with_backup<T: DeserializeOwned>(path: &Path) -> LoadOutcome<T>
 pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-        if win32_util::is_reparse_point(parent) {
-            return Err(io::Error::new(
-                ErrorKind::PermissionDenied,
-                "refusing to write into reparse-point directory",
-            ));
+            win32_util::safe_create_dir_all(parent)?;
         }
     }
-    if win32_util::is_reparse_point(path) {
+    if win32_util::has_reparse_point_in_ancestors(path) {
         return Err(io::Error::new(
             ErrorKind::PermissionDenied,
-            "refusing to overwrite reparse-point file",
+            "refusing to overwrite reparse-point file or ancestor",
         ));
     }
 

@@ -1,26 +1,59 @@
-param(
+﻿param(
     [Parameter(Mandatory = $true)]
     [string]$InstallDir,
-    [string]$UserName = ""
+    [string]$UserName = "",
+    [switch]$HardenAclOnly
 )
 
 $ErrorActionPreference = "Stop"
 
+$InstallDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
 $exe = Join-Path $InstallDir "deskpad.exe"
-if (-not (Test-Path $exe)) {
+if (-not (Test-Path -LiteralPath $exe)) {
     exit 1
 }
 
-# Refuse reparse-point install directories or executables when registering a Highest-IL task
-$dirItem = Get-Item -LiteralPath $InstallDir -Force
-$exeItem = Get-Item -LiteralPath $exe -Force
-if (($dirItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
-    ($exeItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+function Test-HasReparseAncestor {
+    param([string]$TargetPath)
+    $cur = [IO.Path]::GetFullPath($TargetPath)
+    while ($cur) {
+        if (Test-Path -LiteralPath $cur) {
+            $item = Get-Item -LiteralPath $cur -Force -ErrorAction SilentlyContinue
+            if ($item -and (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+                return $true
+            }
+        }
+        $parent = Split-Path -Path $cur -Parent
+        if (-not $parent -or $parent -eq $cur) { break }
+        $cur = $parent
+    }
+    return $false
+}
+
+function Test-HasReparseDescendant {
+    param([string]$RootDir)
+    $children = Get-ChildItem -LiteralPath $RootDir -Recurse -Force -ErrorAction SilentlyContinue
+    foreach ($child in $children) {
+        if (($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            return $true
+        }
+    }
+    return $false
+}
+
+# Refuse any reparse-point ancestor, descendant, install directory, or executable before hardening or registering
+if ((Test-HasReparseAncestor -TargetPath $InstallDir) -or
+    (Test-HasReparseAncestor -TargetPath $exe) -or
+    (Test-HasReparseDescendant -RootDir $InstallDir)) {
     exit 1
 }
 
-# If installed outside Program Files, harden ACL on the DeskPad install folder so non-admin
-# processes cannot overwrite the elevated `deskpad.exe` binary or sideload DLLs.
+# If installed outside Program Files, transfer ownership to Administrators (revoking the original
+# standard-user owner's implicit WRITE_DAC!) AND harden ACLs strictly, failing closed on error.
+# IMPORTANT: NEVER combine `/inheritance:r /grant:r "...:(OI)(CI)..."` with `/T` directly — on
+# Windows, `icacls` strips inherited ACEs on files via `/inheritance:r` and silently ignores
+# container-inherit `(OI)(CI)` grants on files, leaving every file with an empty DACL (Access Denied)!
+# Instead: set the explicit inheritable ACL on `$normDir` ONLY, then `/reset /T` its children.
 $normDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
 $pf = [IO.Path]::GetFullPath($env:ProgramFiles).TrimEnd('\')
 $pfx86 = if (${env:ProgramFiles(x86)}) { [IO.Path]::GetFullPath(${env:ProgramFiles(x86)}).TrimEnd('\') } else { "" }
@@ -28,9 +61,25 @@ $inProgramFiles = $normDir.StartsWith($pf + "\", [StringComparison]::OrdinalIgno
                   ($pfx86 -and $normDir.StartsWith($pfx86 + "\", [StringComparison]::OrdinalIgnoreCase))
 if (-not $inProgramFiles) {
     $icacls = Join-Path $env:SystemRoot "System32\icacls.exe"
-    if (Test-Path $icacls) {
-        & $icacls $normDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" | Out-Null
+    if (-not (Test-Path -LiteralPath $icacls)) {
+        exit 1
     }
+    & $icacls $normDir /setowner "*S-1-5-32-544" /T /L /C /Q | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        exit 1
+    }
+    & $icacls $normDir /inheritance:r /remove:g "*S-1-5-11" /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" "*S-1-15-2-1:(OI)(CI)RX" /Q | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        exit 1
+    }
+    & $icacls "$normDir\*" /reset /T /C /Q | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        exit 1
+    }
+}
+
+if ($HardenAclOnly) {
+    exit 0
 }
 
 if ([string]::IsNullOrWhiteSpace($UserName)) {

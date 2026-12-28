@@ -2,48 +2,70 @@ param(
     [string]$InstallDir = ""
 )
 
-$ErrorActionPreference = "SilentlyContinue"
+$ErrorActionPreference = "Continue"
+
+function Test-HasReparseAncestor {
+    param([string]$TargetPath)
+    $cur = [IO.Path]::GetFullPath($TargetPath)
+    while ($cur) {
+        if (Test-Path -LiteralPath $cur) {
+            $item = Get-Item -LiteralPath $cur -Force -ErrorAction SilentlyContinue
+            if ($item -and (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+                return $true
+            }
+        }
+        $parent = Split-Path -Path $cur -Parent
+        if (-not $parent -or $parent -eq $cur) { break }
+        $cur = $parent
+    }
+    return $false
+}
 
 if ($InstallDir) {
+    $InstallDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
     $exe = Join-Path $InstallDir "deskpad.exe"
-    if (Test-Path $exe) {
-        # Restores Original Desktop + exact layout + rescues any Clean Desktop files safely
-        & $exe --uninstall-restore
-        Start-Sleep -Milliseconds 300
+    if ((Test-Path -LiteralPath $exe) -and -not (Test-HasReparseAncestor -TargetPath $exe)) {
+        # Safe fallback in case user-context `--uninstall-restore` didn't already exit DeskPad
         & $exe --quit
         Start-Sleep -Milliseconds 300
     }
 }
 
-Get-Process -Name "deskpad" | Stop-Process -Force
+Get-Process -Name "deskpad" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 
 # Remove Sparse MSIX package across all user accounts (handles split-token / different-admin UAC)
-$allPkgs = Get-AppxPackage -AllUsers -Name "DeskPad.Launchpad"
+$allPkgs = Get-AppxPackage -AllUsers -Name "DeskPad.Launchpad" -ErrorAction SilentlyContinue
 if ($allPkgs) {
     foreach ($p in $allPkgs) {
         Remove-AppxPackage -Package $p.PackageFullName -AllUsers -ErrorAction SilentlyContinue
         Remove-AppxPackage -Package $p.PackageFullName -ErrorAction SilentlyContinue
     }
 } else {
-    $pkg = Get-AppxPackage -Name "DeskPad.Launchpad"
+    $pkg = Get-AppxPackage -Name "DeskPad.Launchpad" -ErrorAction SilentlyContinue
     if ($pkg) {
-        Remove-AppxPackage -Package $pkg.PackageFullName
+        Remove-AppxPackage -Package $pkg.PackageFullName -ErrorAction SilentlyContinue
     }
 }
 
 Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "DeskPad" -ErrorAction SilentlyContinue
 Unregister-ScheduledTask -TaskName "DeskPadAutoStart" -Confirm:$false -ErrorAction SilentlyContinue
 
-# Clean up persisted clipboard history secrets on uninstall
-$clipDir = Join-Path $env:LOCALAPPDATA "DeskPad\Clipboard"
-if (Test-Path $clipDir) {
-    Remove-Item -LiteralPath $clipDir -Recurse -Force -ErrorAction SilentlyContinue
-}
+# Note: User-profile `Clipboard` and `Logs` cleanup is performed safely in Rust under
+# `runasoriginaluser` (`deskpad.exe --uninstall-restore`) with strict non-reparse traversal
+# instead of elevated PowerShell 5.1 `Remove-Item -Recurse` (which follows directory junctions!).
 
-# Revert Windows Developer Mode ONLY if DeskPad's installer originally enabled it
+# Revert Windows Developer Mode ONLY if DeskPad's installer originally enabled it, and clean empty key
 $markerPath = "HKLM:\SOFTWARE\DeskPad"
 $enabledByDeskPad = (Get-ItemProperty -Path $markerPath -Name "EnabledDevMode" -ErrorAction SilentlyContinue).EnabledDevMode
 if ($enabledByDeskPad -eq 1) {
     Set-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock" -Name "AllowDevelopmentWithoutDevLicense" -Value 0 -Type DWord -ErrorAction SilentlyContinue
     Remove-ItemProperty -Path $markerPath -Name "EnabledDevMode" -ErrorAction SilentlyContinue
+}
+if (Test-Path -LiteralPath $markerPath) {
+    $props = Get-ItemProperty -Path $markerPath -ErrorAction SilentlyContinue
+    $hasValues = $props -and (($props.PSObject.Properties | Where-Object { $_.Name -notlike 'PS*' }).Count -gt 0)
+    $hasSubkeys = (Get-ChildItem -Path $markerPath -ErrorAction SilentlyContinue).Count -gt 0
+    if (-not $hasValues -and -not $hasSubkeys) {
+        Remove-Item -LiteralPath $markerPath -ErrorAction SilentlyContinue
+    }
 }

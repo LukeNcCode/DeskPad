@@ -11,6 +11,7 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,9 +23,9 @@ use windows::Win32::Graphics::Dwm::{
     DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITORINFO, MONITOR_DEFAULTTONEAREST, MonitorFromPoint, ValidateRect,
+    GetMonitorInfoW, InvalidateRect, MONITORINFO, MONITOR_DEFAULTTONEAREST, MonitorFromPoint,
+    ValidateRect,
 };
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Controls::MARGINS;
@@ -110,6 +111,14 @@ struct PendingFileBatch {
     icons: Vec<(String, IconPixels)>,
 }
 
+enum SpotlightWorkerJob {
+    FileQuery {
+        gen_id: u64,
+        query: String,
+    },
+    AppIcons(Vec<(String, LaunchTarget, IconSource)>),
+}
+
 pub struct SpotlightBar {
     pub hwnd: HWND,
     inner: std::rc::Rc<std::cell::RefCell<SpotlightBarInner>>,
@@ -152,6 +161,7 @@ struct SpotlightBarInner {
     pending_app_icons: Arc<Mutex<Vec<(String, IconPixels)>>>,
     pending_commands: Arc<Mutex<Vec<SpotlightCommandId>>>,
     index_mgr: Arc<FileIndexManager>,
+    worker_tx: Option<Sender<SpotlightWorkerJob>>,
 }
 
 impl SpotlightBar {
@@ -251,6 +261,7 @@ impl SpotlightBar {
                 pending_app_icons: Arc::new(Mutex::new(Vec::new())),
                 pending_commands: Arc::new(Mutex::new(Vec::new())),
                 index_mgr: FileIndexManager::new(),
+                worker_tx: None,
             }));
 
             let hwnd = owned_hwnd.disarm();
@@ -291,6 +302,7 @@ impl Drop for SpotlightBar {
         }
         if let Ok(mut b) = self.inner.try_borrow_mut() {
             b.close();
+            b.worker_tx = None;
             b.index_mgr.unload_immediately();
         }
         unsafe {
@@ -694,6 +706,82 @@ impl SpotlightBarInner {
         self.render();
     }
 
+    fn ensure_worker_tx(&mut self) -> Option<&Sender<SpotlightWorkerJob>> {
+        if self.worker_tx.is_none() {
+            let (tx, rx) = mpsc::channel::<SpotlightWorkerJob>();
+            let gen_arc = Arc::clone(&self.file_query_gen);
+            let mgr = Arc::clone(&self.index_mgr);
+            let files_slot = Arc::clone(&self.pending_files);
+            let icons_slot = Arc::clone(&self.pending_app_icons);
+            let raw_hwnd = self.hwnd.0 as isize;
+            let spawned = std::thread::Builder::new()
+                .name("deskpad-spotlight-worker".to_string())
+                .spawn(move || {
+                    let _com = crate::win32_util::ComGuard::init_sta();
+                    while let Ok(job) = rx.recv() {
+                        match job {
+                            SpotlightWorkerJob::FileQuery { gen_id, query } => {
+                                if gen_arc.load(Ordering::Relaxed) != gen_id {
+                                    continue;
+                                }
+                                let hits = mgr.search(&query, 5);
+                                if gen_arc.load(Ordering::Relaxed) != gen_id {
+                                    continue;
+                                }
+                                let mut icons = Vec::new();
+                                for h in &hits {
+                                    if gen_arc.load(Ordering::Relaxed) != gen_id {
+                                        break;
+                                    }
+                                    let key = file_icon_key(&h.path);
+                                    let px = icon_loader::load_path_icon(&h.path);
+                                    icons.push((key, px));
+                                }
+                                if gen_arc.load(Ordering::Relaxed) != gen_id {
+                                    continue;
+                                }
+                                if let Ok(mut g) = files_slot.lock() {
+                                    *g = Some(PendingFileBatch { gen_id, hits, icons });
+                                }
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        HWND(raw_hwnd as *mut _),
+                                        WM_SPOTLIGHT_FILES_READY,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
+                                }
+                            }
+                            SpotlightWorkerJob::AppIcons(items) => {
+                                let mut loaded = Vec::with_capacity(items.len());
+                                for (key, target, src) in items {
+                                    let px = icon_loader::load_app_icon(&target, &src);
+                                    loaded.push((key, px));
+                                }
+                                if !loaded.is_empty() {
+                                    if let Ok(mut g) = icons_slot.lock() {
+                                        g.extend(loaded);
+                                    }
+                                    unsafe {
+                                        let _ = PostMessageW(
+                                            HWND(raw_hwnd as *mut _),
+                                            WM_SPOTLIGHT_ICON_READY,
+                                            WPARAM(0),
+                                            LPARAM(0),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            if spawned.is_ok() {
+                self.worker_tx = Some(tx);
+            }
+        }
+        self.worker_tx.as_ref()
+    }
+
     fn trigger_file_query(&mut self) {
         unsafe {
             let _ = KillTimer(self.hwnd, SPOTLIGHT_FILE_DEBOUNCE_TIMER);
@@ -714,46 +802,14 @@ impl SpotlightBarInner {
         }
 
         let gen_id = self.file_query_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        let gen_arc = Arc::clone(&self.file_query_gen);
-        let mgr = Arc::clone(&self.index_mgr);
-        let slot = Arc::clone(&self.pending_files);
-        let raw_hwnd = self.hwnd.0 as isize;
-        std::thread::spawn(move || {
-            let hits = mgr.search(&q, 5);
-            if gen_arc.load(Ordering::Relaxed) != gen_id {
-                return;
+        if let Some(tx) = self.ensure_worker_tx() {
+            if tx
+                .send(SpotlightWorkerJob::FileQuery { gen_id, query: q })
+                .is_err()
+            {
+                self.worker_tx = None;
             }
-            // Extract icons on the background worker thread so UI thread stays 100% silky!
-            let mut icons = Vec::new();
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            }
-            for h in &hits {
-                if gen_arc.load(Ordering::Relaxed) != gen_id {
-                    break;
-                }
-                let key = file_icon_key(&h.path);
-                let px = icon_loader::load_path_icon(&h.path);
-                icons.push((key, px));
-            }
-            unsafe {
-                CoUninitialize();
-            }
-            if gen_arc.load(Ordering::Relaxed) != gen_id {
-                return;
-            }
-            if let Ok(mut g) = slot.lock() {
-                *g = Some(PendingFileBatch { gen_id, hits, icons });
-            }
-            unsafe {
-                let _ = PostMessageW(
-                    HWND(raw_hwnd as *mut _),
-                    WM_SPOTLIGHT_FILES_READY,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
-            }
-        });
+        }
     }
 
     fn handle_index_ready(&mut self) {
@@ -871,32 +927,11 @@ impl SpotlightBarInner {
         }
 
         if !to_load_icons.is_empty() {
-            let slot = Arc::clone(&self.pending_app_icons);
-            let raw_hwnd = self.hwnd.0 as isize;
-            std::thread::spawn(move || {
-                unsafe {
-                    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            if let Some(tx) = self.ensure_worker_tx() {
+                if tx.send(SpotlightWorkerJob::AppIcons(to_load_icons)).is_err() {
+                    self.worker_tx = None;
                 }
-                let mut loaded = Vec::with_capacity(to_load_icons.len());
-                for (key, target, src) in to_load_icons {
-                    let px = icon_loader::load_app_icon(&target, &src);
-                    loaded.push((key, px));
-                }
-                unsafe {
-                    CoUninitialize();
-                }
-                if let Ok(mut g) = slot.lock() {
-                    g.extend(loaded);
-                }
-                unsafe {
-                    let _ = PostMessageW(
-                        HWND(raw_hwnd as *mut _),
-                        WM_SPOTLIGHT_ICON_READY,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
-            });
+            }
         }
 
         // 4. Everything Local Files
@@ -1342,7 +1377,13 @@ impl SpotlightBarInner {
             );
         }
 
-        let _ = self.renderer.end_frame();
+        if self.renderer.end_frame() {
+            self.loaded_icons.clear();
+            self.pending_icon_loads.clear();
+            apply_spotlight_acrylic(self.hwnd, self.is_light);
+            self.rebuild_entries();
+            let _ = unsafe { InvalidateRect(self.hwnd, None, false) };
+        }
     }
 
     fn update_ime_pos(&self) {
@@ -1392,15 +1433,22 @@ impl SpotlightBarInner {
                     let byte_cap = (u16_len * 2) as u32;
                     if byte_cap > 0 {
                         let mut buf = vec![0u16; u16_len];
-                        ImmGetCompositionStringW(
+                        let got = ImmGetCompositionStringW(
                             himc,
                             GCS_RESULTSTR,
                             Some(buf.as_mut_ptr() as *mut _),
                             byte_cap,
                         );
-                        let res = String::from_utf16_lossy(&buf);
+                        let actual_u16 = if got > 0 {
+                            ((got as usize) / 2).min(u16_len)
+                        } else {
+                            0
+                        };
+                        let res = String::from_utf16_lossy(&buf[..actual_u16]);
                         self.ime_comp.clear();
-                        self.insert_text_at_caret(&res);
+                        if !res.is_empty() {
+                            self.insert_text_at_caret(&res);
+                        }
                     }
                 }
             }
@@ -1411,13 +1459,18 @@ impl SpotlightBarInner {
                     let byte_cap = (u16_len * 2) as u32;
                     if byte_cap > 0 {
                         let mut buf = vec![0u16; u16_len];
-                        ImmGetCompositionStringW(
+                        let got = ImmGetCompositionStringW(
                             himc,
                             GCS_COMPSTR,
                             Some(buf.as_mut_ptr() as *mut _),
                             byte_cap,
                         );
-                        self.ime_comp = String::from_utf16_lossy(&buf);
+                        let actual_u16 = if got > 0 {
+                            ((got as usize) / 2).min(u16_len)
+                        } else {
+                            0
+                        };
+                        self.ime_comp = String::from_utf16_lossy(&buf[..actual_u16]);
                     } else {
                         self.ime_comp.clear();
                     }

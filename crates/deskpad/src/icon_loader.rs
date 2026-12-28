@@ -6,9 +6,13 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDIBits, GetObjectW, HBITMAP, SelectObject,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDIBits, GetObjectW, HBITMAP, SelectObject,
 };
-use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICImagingFactory,
+    WICBitmapDitherTypeNone, WICBitmapPaletteTypeMedianCut, WICDecodeMetadataCacheOnLoad,
+};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::UI::Shell::{
     FOLDERID_AppsFolder, IShellItemImageFactory, KF_FLAG_DEFAULT, SHCreateItemFromIDList,
     SHCreateItemFromParsingName, SHCreateItemInKnownFolder, SHGetStockIconInfo, SHGSI_ICON,
@@ -42,11 +46,15 @@ pub fn load_app_icon(target: &LaunchTarget, source: &IconSource) -> IconPixels {
     match target {
         LaunchTarget::File(p) => load_shortcut_icon(p, source),
         LaunchTarget::AppsFolder { aumid, target_path } => {
-            if let Some(px) = extract_via_apps_folder(aumid, TARGET_ICON_SIZE) {
+            if let Some(px) =
+                extract_via_apps_folder(aumid, TARGET_ICON_SIZE).filter(has_visible_pixels)
+            {
                 return px;
             }
             if let Some(tp) = target_path {
-                if let Some(px) = extract_via_shell_factory_path(tp, TARGET_ICON_SIZE) {
+                if let Some(px) =
+                    extract_via_shell_factory_path(tp, TARGET_ICON_SIZE).filter(has_visible_pixels)
+                {
                     return px;
                 }
             }
@@ -91,6 +99,11 @@ pub fn load_shortcut_icon(shortcut_path: &Path, source: &IconSource) -> IconPixe
                     return px;
                 }
                 if let Some(px) = extract_via_shell_factory_path(file, TARGET_ICON_SIZE)
+                    .filter(has_visible_pixels)
+                {
+                    return px;
+                }
+                if let Some(px) = extract_ico_via_wic(file, TARGET_ICON_SIZE as u32)
                     .filter(has_visible_pixels)
                 {
                     return px;
@@ -160,15 +173,111 @@ pub fn load_shortcut_icon(shortcut_path: &Path, source: &IconSource) -> IconPixe
     make_fallback_icon(64)
 }
 
+const MAX_ICON_FILE_BYTES: u64 = 32 * 1024 * 1024;
+
 fn load_raster_icon_file(path: &Path) -> Option<IconPixels> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() == 0 || meta.len() > MAX_ICON_FILE_BYTES {
+        return None;
+    }
     let bytes = std::fs::read(path).ok()?;
     let (width, height, mut bgra) = crate::image_codec::decode_png_to_bgra(&bytes)?;
+    let cap = TARGET_ICON_SIZE as u32;
+    if width > cap || height > cap {
+        let (dw, dh, scaled_pbgra) =
+            crate::image_codec::make_thumbnail_pbgra(width, height, &bgra, cap, cap);
+        return Some(IconPixels {
+            width: dw,
+            height: dh,
+            bgra: scaled_pbgra,
+        });
+    }
     premultiply_bgra(&mut bgra);
     Some(IconPixels {
         width,
         height,
         bgra,
     })
+}
+
+/// WIC-backed `.ico` fallback that handles long paths (>260 chars) and multi-frame PNG-compressed
+/// `.ico` files by selecting the highest-resolution frame and scaling to `<= max_size`.
+fn extract_ico_via_wic(path: &Path, max_size: u32) -> Option<IconPixels> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() == 0 || meta.len() > MAX_ICON_FILE_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_ALL).ok()?;
+        let stream = factory.CreateStream().ok()?;
+        stream.InitializeFromMemory(&bytes).ok()?;
+        let decoder = factory
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)
+            .ok()?;
+        let count = decoder.GetFrameCount().ok()?.min(32);
+        if count == 0 {
+            return None;
+        }
+        let mut best_idx = 0u32;
+        let mut best_score = 0u64;
+        for i in 0..count {
+            if let Ok(frame) = decoder.GetFrame(i) {
+                let mut w = 0u32;
+                let mut h = 0u32;
+                if frame.GetSize(&mut w, &mut h).is_ok() && w > 0 && h > 0 {
+                    let score = ((w.min(h) as u64) << 32) | ((w as u64).saturating_mul(h as u64) & 0xFFFF_FFFF);
+                    if score > best_score {
+                        best_score = score;
+                        best_idx = i;
+                    }
+                }
+            }
+        }
+        let frame = decoder.GetFrame(best_idx).ok()?;
+        let mut w = 0u32;
+        let mut h = 0u32;
+        frame.GetSize(&mut w, &mut h).ok()?;
+        if w == 0 || h == 0 || w > 16384 || h > 32768 {
+            return None;
+        }
+        let stride = w.checked_mul(4)?;
+        let len = (stride as usize).checked_mul(h as usize)?;
+        if len > crate::image_codec::MAX_DECODED_BYTES {
+            return None;
+        }
+        let conv = factory.CreateFormatConverter().ok()?;
+        conv.Initialize(
+            &frame,
+            &GUID_WICPixelFormat32bppBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeMedianCut,
+        )
+        .ok()?;
+        let mut bgra = vec![0u8; len];
+        conv.CopyPixels(std::ptr::null(), stride, &mut bgra).ok()?;
+        if w > max_size || h > max_size {
+            let (dw, dh, scaled_pbgra) =
+                crate::image_codec::make_thumbnail_pbgra(w, h, &bgra, max_size, max_size);
+            return Some(IconPixels {
+                width: dw,
+                height: dh,
+                bgra: scaled_pbgra,
+            });
+        }
+        premultiply_bgra(&mut bgra);
+        Some(IconPixels {
+            width: w,
+            height: h,
+            bgra,
+        })
+    }
 }
 
 fn extract_ico_via_load_image(path: &Path, size: i32) -> Option<IconPixels> {
@@ -443,19 +552,24 @@ fn hicon_to_pixels(hicon: HICON) -> Option<IconPixels> {
             let mut color_px = hbitmap_to_pixels(color_bmp.raw(), false)?;
             // If all alpha bytes are zero (legacy 24-bit icon), reconstruct alpha from hbmMask
             let has_alpha = color_px.bgra.chunks_exact(4).any(|p| p[3] != 0);
-            if !has_alpha && mask_bmp.is_valid() {
-                if let Some(mask_px) = hbitmap_to_pixels(mask_bmp.raw(), false) {
-                    if mask_px.width == color_px.width && mask_px.height == color_px.height {
-                        for (c, m) in color_px
-                            .bgra
-                            .chunks_exact_mut(4)
-                            .zip(mask_px.bgra.chunks_exact(4))
-                        {
-                            // In AND mask, white (255) = transparent, black (0) = opaque
-                            c[3] = if m[0] > 127 { 0 } else { 255 };
+            if !has_alpha {
+                let mut applied_mask = false;
+                if mask_bmp.is_valid() {
+                    if let Some(mask_px) = hbitmap_to_pixels(mask_bmp.raw(), false) {
+                        if mask_px.width == color_px.width && mask_px.height == color_px.height {
+                            for (c, m) in color_px
+                                .bgra
+                                .chunks_exact_mut(4)
+                                .zip(mask_px.bgra.chunks_exact(4))
+                            {
+                                // In AND mask, white (255) = transparent, black (0) = opaque
+                                c[3] = if m[0] > 127 { 0 } else { 255 };
+                            }
+                            applied_mask = true;
                         }
                     }
-                } else {
+                }
+                if !applied_mask {
                     for c in color_px.bgra.chunks_exact_mut(4) {
                         c[3] = 255;
                     }
@@ -472,9 +586,11 @@ fn hicon_to_pixels(hicon: HICON) -> Option<IconPixels> {
     }
 }
 
-/// Fallback HICON rasterizer using `DrawIconEx` onto a 32-bit top-down DIB for monochrome/DDB icons.
+/// Fallback HICON rasterizer using dual-background (black + white) `DrawIconEx` onto 32-bit
+/// top-down DIBs so pure-black monochrome glyphs recover exact alpha without being erased.
 fn draw_hicon_via_dib(hicon: HICON, size: u32) -> Option<IconPixels> {
-    unsafe {
+    let byte_len = (size as usize).checked_mul(size as usize)?.checked_mul(4)?;
+    unsafe fn render_on_bg(hicon: HICON, size: u32, byte_len: usize, bg_fill: u8) -> Option<Vec<u8>> {
         let hdc = CreateCompatibleDC(None);
         if hdc.is_invalid() {
             return None;
@@ -492,13 +608,12 @@ fn draw_hicon_via_dib(hicon: HICON, size: u32) -> Option<IconPixels> {
             let _ = DeleteDC(hdc);
             return None;
         };
-        let byte_len = (size as usize) * (size as usize) * 4;
         if bits.is_null() {
             let _ = DeleteObject(hbmp);
             let _ = DeleteDC(hdc);
             return None;
         }
-        std::ptr::write_bytes(bits as *mut u8, 0, byte_len);
+        std::ptr::write_bytes(bits as *mut u8, bg_fill, byte_len);
         let old = SelectObject(hdc, hbmp);
         let ok = DrawIconEx(
             hdc,
@@ -512,32 +627,55 @@ fn draw_hicon_via_dib(hicon: HICON, size: u32) -> Option<IconPixels> {
             DI_NORMAL,
         )
         .is_ok();
+        let _ = GdiFlush();
         SelectObject(hdc, old);
 
-        let mut buf = if ok {
-            std::slice::from_raw_parts(bits as *const u8, byte_len).to_vec()
+        let buf = if ok {
+            Some(std::slice::from_raw_parts(bits as *const u8, byte_len).to_vec())
         } else {
-            Vec::new()
+            None
         };
         let _ = DeleteObject(hbmp);
         let _ = DeleteDC(hdc);
+        buf
+    }
 
-        if !ok {
-            return None;
+    unsafe {
+        let mut black = render_on_bg(hicon, size, byte_len, 0x00)?;
+        let any_alpha = black.chunks_exact(4).any(|p| p[3] != 0);
+        if any_alpha {
+            premultiply_bgra(&mut black);
+            return Some(IconPixels {
+                width: size,
+                height: size,
+                bgra: black,
+            });
         }
-        let any_alpha = buf.chunks_exact(4).any(|p| p[3] != 0);
-        if !any_alpha {
-            for p in buf.chunks_exact_mut(4) {
+        if let Some(white) = render_on_bg(hicon, size, byte_len, 0xFF) {
+            for (b_px, w_px) in black.chunks_exact_mut(4).zip(white.chunks_exact(4)) {
+                // `white - black == 255 * (1 - alpha)`; `black` is already premultiplied RGB.
+                let diff = w_px[0]
+                    .saturating_sub(b_px[0])
+                    .max(w_px[1].saturating_sub(b_px[1]))
+                    .max(w_px[2].saturating_sub(b_px[2]));
+                let a = 255u8.saturating_sub(diff);
+                b_px[0] = b_px[0].min(a);
+                b_px[1] = b_px[1].min(a);
+                b_px[2] = b_px[2].min(a);
+                b_px[3] = a;
+            }
+        } else {
+            for p in black.chunks_exact_mut(4) {
                 if p[0] != 0 || p[1] != 0 || p[2] != 0 {
                     p[3] = 255;
                 }
             }
+            premultiply_bgra(&mut black);
         }
-        premultiply_bgra(&mut buf);
         Some(IconPixels {
             width: size,
             height: size,
-            bgra: buf,
+            bgra: black,
         })
     }
 }

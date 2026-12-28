@@ -1051,7 +1051,9 @@ unsafe fn find_underlying_app_window(
     start: HWND,
     exclude_hwnds: &[HWND],
 ) -> Option<(HWND, String)> {
+    use windows::Win32::UI::WindowsAndMessaging::{GW_OWNER, WS_EX_APPWINDOW, WS_EX_TOPMOST};
     let mut cur = start;
+    let mut topmost_fallback: Option<(HWND, String)> = None;
     for _ in 0..256 {
         let Ok(next) = GetWindow(cur, GW_HWNDNEXT) else {
             break;
@@ -1071,7 +1073,7 @@ unsafe fn find_underlying_app_window(
             continue;
         }
         if cls == "Progman" || cls == "WorkerW" {
-            return None;
+            return topmost_fallback;
         }
         if is_shell_or_desktop_class(&cls) {
             continue;
@@ -1080,19 +1082,53 @@ unsafe fn find_underlying_app_window(
         if (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0)) != 0 {
             continue;
         }
+        // Skip owned floating popups unless explicitly marked WS_EX_APPWINDOW
+        if let Ok(owner) = GetWindow(cur, GW_OWNER) {
+            if !owner.is_invalid() && (ex_style & WS_EX_APPWINDOW.0) == 0 {
+                continue;
+            }
+        }
         if is_window_dwm_cloaked(cur) {
             continue;
         }
         let mut rc = RECT::default();
-        if GetWindowRect(cur, &mut rc).is_err()
-            || (rc.right - rc.left) <= 1
-            || (rc.bottom - rc.top) <= 1
-        {
+        if GetWindowRect(cur, &mut rc).is_err() {
             continue;
+        }
+        let w = rc.right - rc.left;
+        let h = rc.bottom - rc.top;
+        if w <= 80 || h <= 60 {
+            continue;
+        }
+        // If this is a non-fullscreen WS_EX_TOPMOST floating widget (PiP, Always-on-Top pin/HUD),
+        // remember it as fallback and keep walking down to inspect any fullscreen video underneath!
+        if (ex_style & WS_EX_TOPMOST.0) != 0 {
+            let hmon = MonitorFromWindow(cur, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let mon = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                mi.rcMonitor
+            } else {
+                RECT::default()
+            };
+            let covers_mon = mon.right > mon.left
+                && mon.bottom > mon.top
+                && rc.left <= mon.left + 8
+                && rc.top <= mon.top + 8
+                && rc.right >= mon.right - 8
+                && rc.bottom >= mon.bottom - 8;
+            if !covers_mon {
+                if topmost_fallback.is_none() {
+                    topmost_fallback = Some((cur, cls));
+                }
+                continue;
+            }
         }
         return Some((cur, cls));
     }
-    None
+    topmost_fallback
 }
 
 /// Classifies the foreground window AND reports which monitor `RECT` it occupies (when fullscreen),

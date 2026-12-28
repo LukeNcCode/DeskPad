@@ -1,6 +1,6 @@
 ﻿#define MyAppName "DeskPad 启动台"
 #define MyAppShortName "DeskPad"
-#define MyAppVersion "4.9.9"
+#define MyAppVersion "4.10.0"
 #define MyAppPublisher "DeskPad"
 #define MyAppExeName "deskpad.exe"
 
@@ -98,29 +98,37 @@ Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingD
 Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock"; ValueType: dword; ValueName: "AllowDevelopmentWithoutDevLicense"; ValueData: "1"; Tasks: contextmenu
 
 [Run]
-; 0. Register zero-delay Task Scheduler logon autostart (elevated, skips Windows 11 ~10s HKCU\Run startup delay!)
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\register_autostart.ps1"" -InstallDir ""{app}"""; Flags: runhidden waituntilterminated; Tasks: autostart
+; 1. Register Win11 modern top-level context menu (and clean up legacy HKCU\Run cleanly without duplicate logon launches) as logged-in user
+;    Runs BEFORE ACL hardening because Windows AppXDeploymentServer (Add-AppxPackage) re-enables folder inheritance!
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\register_shell.ps1"" -InstallDir ""{app}\."" -EnableAutoStart -SkipHkcuRun"; Flags: runasoriginaluser runhidden waituntilterminated; Tasks: contextmenu and autostart
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\register_shell.ps1"" -InstallDir ""{app}\."""; Flags: runasoriginaluser runhidden waituntilterminated; Tasks: contextmenu and not autostart
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\register_shell.ps1"" -InstallDir ""{app}\."" -EnableAutoStart -SkipHkcuRun -SkipContextMenu"; Flags: runasoriginaluser runhidden waituntilterminated; Tasks: not contextmenu and autostart
 
-; 1. Register Win11 modern top-level context menu (and clean up legacy HKCU\Run if fast task exists) as logged-in user
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\register_shell.ps1"" -InstallDir ""{app}"" -EnableAutoStart"; Flags: runasoriginaluser runhidden waituntilterminated; Tasks: contextmenu and autostart
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\register_shell.ps1"" -InstallDir ""{app}"""; Flags: runasoriginaluser runhidden waituntilterminated; Tasks: contextmenu and not autostart
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\register_shell.ps1"" -InstallDir ""{app}"" -EnableAutoStart -SkipContextMenu"; Flags: runasoriginaluser runhidden waituntilterminated; Tasks: not contextmenu and autostart
+; 2. Always harden custom install directory ownership & ACLs AFTER Add-AppxPackage (preserving MSIX AppContainer RX ACEs while stripping Authenticated Users Modify!)
+;    and register zero-delay Task Scheduler logon autostart when selected
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\register_autostart.ps1"" -InstallDir ""{app}\."""; Flags: runhidden waituntilterminated; Tasks: autostart
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\register_autostart.ps1"" -InstallDir ""{app}\."" -HardenAclOnly"; Flags: runhidden waituntilterminated; Tasks: not autostart
 
-; 2. Start silent background resident daemon (via zero-UAC elevated Task Scheduler when autostart is selected so Admin tray apps like EcoPaste are immediately captured & clickable!)
+; 3. Start silent background resident daemon (via zero-UAC elevated Task Scheduler when autostart is selected so Admin tray apps like EcoPaste are immediately captured & clickable!)
 Filename: "{sys}\schtasks.exe"; Parameters: "/Run /TN ""DeskPadAutoStart"""; Flags: runhidden nowait; Tasks: autostart
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--silent"; Flags: runasoriginaluser nowait; Tasks: not autostart
 
-; 3. Optional checkbox on Finish page to immediately open Launchpad
+; 4. Optional checkbox on Finish page to immediately open Launchpad
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--show"; Description: "立即打开 DeskPad 启动台"; Flags: runasoriginaluser nowait postinstall skipifsilent
 
 [UninstallRun]
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\unregister_shell.ps1"" -InstallDir ""{app}"""; Flags: runhidden waituntilterminated; RunOnceId: "UnregisterDeskPadShell"
+; 1. Restore user taskbar, desktop shortcuts, and safely remove user-scoped Clipboard/Logs (non-reparse in Rust)
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--uninstall-restore"; Flags: runhidden waituntilterminated; RunOnceId: "RestoreDeskPadUser"
+; 2. Remove scheduled task, Sparse MSIX package, and optional Developer Mode flag as Administrator
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\unregister_shell.ps1"" -InstallDir ""{app}\."""; Flags: runhidden waituntilterminated; RunOnceId: "UnregisterDeskPadShell"
 
 [Code]
 const
   GWL_EXSTYLE = -20;
   WS_EX_COMPOSITED = $02000000;
   WM_DESKPAD_QUIT = $8006;
+  ATTR_REPARSE_POINT = $0400;
+  ATTR_INVALID = -1;
 
 function GetWindowLongW(hWnd: HWND; nIndex: Integer): Longint;
   external 'GetWindowLongW@user32.dll stdcall';
@@ -130,6 +138,8 @@ function FindWindowW(lpClassName, lpWindowName: String): HWND;
   external 'FindWindowW@user32.dll stdcall';
 function PostMessageW(hWnd: HWND; Msg: Cardinal; wParam, lParam: Longint): BOOL;
   external 'PostMessageW@user32.dll stdcall';
+function GetFileAttributesW(lpFileName: String): Longint;
+  external 'GetFileAttributesW@kernel32.dll stdcall';
 
 procedure EnableComposited(Handle: HWND);
 var
@@ -156,6 +166,8 @@ var
   ResultCode: Integer;
   IpcHwnd: HWND;
   DevVal: Cardinal;
+  AppDir: String;
+  AppAttrs: Longint;
 begin
   Result := '';
   // Record whether Developer Mode was disabled prior to DeskPad install so uninstall can restore it cleanly
@@ -176,4 +188,15 @@ begin
   end;
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM deskpad.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(150);
+  // Repair any broken/empty child file DACLs in an existing install directory before [Files] overwrites them
+  AppDir := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
+  if DirExists(AppDir) then
+  begin
+    AppAttrs := GetFileAttributesW(AppDir);
+    if (AppAttrs <> ATTR_INVALID) and ((AppAttrs and ATTR_REPARSE_POINT) = 0) and
+       (FileExists(AppDir + '\deskpad.exe') or FileExists(AppDir + '\unins000.exe')) then
+    begin
+      Exec(ExpandConstant('{sys}\icacls.exe'), '"' + AppDir + '\*" /reset /T /L /C /Q', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    end;
+  end;
 end;

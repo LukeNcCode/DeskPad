@@ -706,9 +706,24 @@ pub fn tick_live_lyric(notify_hwnd: HWND) -> Option<MediaSnapshot> {
 
     if changed {
         if let Ok(mut g) = cache().lock() {
-            *g = snap.clone();
+            // Only write back live progress/lyric fields if the active track & artwork have NOT
+            // changed concurrently (prevents clobbering a newly switched song from `request_async_refresh`).
+            if g.active
+                && g.provider == snap.provider
+                && g.title == snap.title
+                && g.artist == snap.artist
+                && g.thumb_version == snap.thumb_version
+                && g.player_pid == snap.player_pid
+            {
+                g.playing = snap.playing;
+                g.song_id = snap.song_id;
+                g.duration_secs = snap.duration_secs;
+                g.position_secs = snap.position_secs;
+                g.current_lyric = snap.current_lyric;
+                return Some(g.clone());
+            }
         }
-        Some(snap)
+        None
     } else {
         None
     }

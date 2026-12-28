@@ -408,6 +408,8 @@ pub struct DockConfig {
     /// Persistent keys of system tray icons pinned directly onto the Dock status bar.
     #[serde(default)]
     pub pinned_tray_keys: Vec<String>,
+    #[serde(skip)]
+    pub load_failed_io: bool,
 }
 
 fn default_true() -> bool {
@@ -482,6 +484,7 @@ impl Default for DockConfig {
             original_taskbar_autohide: None,
             pinned: Vec::new(),
             pinned_tray_keys: Vec::new(),
+            load_failed_io: false,
         }
     }
 }
@@ -545,12 +548,21 @@ impl DockConfig {
                 if dirty {
                     cfg.save();
                 }
+                crate::taskbar_guard::cache_original_taskbar_autohide(
+                    cfg.original_taskbar_autohide,
+                );
                 return cfg;
             }
-            crate::persistence::LoadOutcome::Corrupt { .. }
-            | crate::persistence::LoadOutcome::IoError => {
-                // Never overwrite an existing/locked/corrupt user config with a first-run taskbar clone!
+            crate::persistence::LoadOutcome::Corrupt { .. } => {
+                // Never overwrite an existing corrupt user config with a first-run taskbar clone!
                 return Self::default();
+            }
+            crate::persistence::LoadOutcome::IoError => {
+                // Inhibit saves when disk read hit a transient I/O/lock error so we never clobber!
+                return Self {
+                    load_failed_io: true,
+                    ..Self::default()
+                };
             }
             crate::persistence::LoadOutcome::NotFound => {}
         }
@@ -716,12 +728,17 @@ impl DockConfig {
                 continue;
             }
 
-            // 2. Identical live target path
-            let p_live = crate::app_vault::resolve_live_path(p_eff)
-                .to_string_lossy()
-                .to_lowercase();
-            if p_live == cand_live {
-                return true;
+            // 2. Identical live target path (skip for browser proxy exes so two AUMID-less web apps
+            //    both targeting `chrome_proxy.exe` never collapse onto each other!)
+            if !crate::shortcuts::is_browser_proxy_exe(Some(p_eff))
+                && !crate::shortcuts::is_browser_proxy_exe(Some(cand_eff))
+            {
+                let p_live = crate::app_vault::resolve_live_path(p_eff)
+                    .to_string_lossy()
+                    .to_lowercase();
+                if p_live == cand_live {
+                    return true;
+                }
             }
 
             // 3. Same-app executable match (versioned subdirs, launcher/stub exes like Firefox/Douyin/Quark)
@@ -815,6 +832,9 @@ impl DockConfig {
     }
 
     pub fn save(&self) {
+        if self.load_failed_io {
+            return;
+        }
         let path = Self::config_path();
         let _ = crate::persistence::atomic_write_json(&path, self, true);
     }
@@ -1178,6 +1198,11 @@ pub fn non_generic_exe_basename(path: &Path) -> Option<String> {
         "wscript.exe",
         "cscript.exe",
         "msedgewebview2.exe",
+        "chrome_proxy.exe",
+        "msedge_proxy.exe",
+        "brave_proxy.exe",
+        "vivaldi_proxy.exe",
+        "opera_proxy.exe",
     ];
     if GENERIC_HOSTS.contains(&fname.as_str()) {
         return None;
@@ -1190,9 +1215,14 @@ pub fn non_generic_exe_basename_from_key(key: &str) -> Option<String> {
 }
 
 /// Returns true if an `.exe` filename is a known launcher / updater / helper / stub wrapper
-/// (e.g. `douyin_launcher.exe`, `Update.exe`, `steamwebhelper.exe`, `chrome_proxy.exe`,
+/// (e.g. `douyin_launcher.exe`, `Update.exe`, `steamwebhelper.exe`,
 /// `JianyingProLauncher.exe`) that spawns or partners with the main app process.
+/// Explicitly excludes browser PWA proxies (`chrome_proxy.exe` / `msedge_proxy.exe`) so saved
+/// web apps NEVER collapse into the main browser pin or each other!
 pub fn is_launcher_or_helper_exe(path: &Path) -> bool {
+    if crate::shortcuts::is_browser_proxy_exe(Some(path)) {
+        return false;
+    }
     let Some(stem) = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -1477,6 +1507,9 @@ pub fn aumids_are_strictly_separate(
     b_aumid: Option<&str>,
 ) -> bool {
     let is_multi_host = |p: &Path| {
+        if crate::shortcuts::is_browser_proxy_exe(Some(p)) {
+            return true;
+        }
         p.file_name()
             .and_then(|n| n.to_str())
             .map(|n| {
@@ -1517,6 +1550,13 @@ pub fn are_same_app_exes(
     //    (protects Word vs Excel, Chrome vs Chrome PWAs, Calculator vs Settings!).
     if let (Some(aa), Some(bb)) = (na.as_deref(), nb.as_deref()) {
         return aa == bb;
+    }
+    // Browser PWA proxy stubs (`chrome_proxy.exe`, `msedge_proxy.exe`) without matching AUMIDs
+    // must NEVER merge into the main browser or into another saved web app!
+    if crate::shortcuts::is_browser_proxy_exe(Some(a_path))
+        || crate::shortcuts::is_browser_proxy_exe(Some(b_path))
+    {
+        return false;
     }
     // Protect browser PWAs (`Chrome._crx_...` / `MSEdge._crx_...`) from merging into a plain
     // browser pin whose `aumid` is `None` (or vice versa)!
@@ -2245,6 +2285,34 @@ pub fn resolve_lnk_aumid(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_proxy_web_apps_without_aumid_never_merge_with_browser_or_each_other() {
+        let proxy = Path::new(r"c:\program files\google\chrome\application\chrome_proxy.exe");
+        let chrome = Path::new(r"c:\program files\google\chrome\application\chrome.exe");
+        let edge_proxy =
+            Path::new(r"c:\program files (x86)\microsoft\edge\application\msedge_proxy.exe");
+        let edge = Path::new(r"c:\program files (x86)\microsoft\edge\application\msedge.exe");
+
+        assert!(!are_same_app_exes(proxy, None, chrome, None));
+        assert!(!are_same_app_exes(chrome, None, proxy, None));
+        assert!(!are_same_app_exes(proxy, None, proxy, None));
+        assert!(!are_same_app_exes(edge_proxy, None, edge, None));
+        assert!(!are_same_app_exes(edge_proxy, None, edge_proxy, None));
+        // Only matching AUMIDs may unify two proxy windows of the SAME PWA
+        assert!(are_same_app_exes(
+            proxy,
+            Some("chrome._crx_abcdefghijklmno"),
+            proxy,
+            Some("chrome._crx_abcdefghijklmno")
+        ));
+        assert!(!are_same_app_exes(
+            proxy,
+            Some("chrome._crx_abcdefghijklmno"),
+            proxy,
+            Some("chrome._crx_zzzzzzzzzzzzzzz")
+        ));
+    }
 
     #[test]
     fn hotkey_spec_validates_formats_and_roundtrips_json() {

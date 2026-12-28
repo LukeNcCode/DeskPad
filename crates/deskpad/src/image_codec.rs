@@ -121,6 +121,9 @@ pub fn encode_bgra_to_png(width: u32, height: u32, bgra: &[u8]) -> Option<Vec<u8
     }
 }
 
+/// Maximum uncompressed decoded RGBA/BGRA image budget (256 MiB) to defend against image bombs.
+pub const MAX_DECODED_BYTES: usize = 256 * 1024 * 1024;
+
 /// Decodes PNG (or any WIC-supported raster image) bytes into top-down 32-bit straight BGRA pixels.
 pub fn decode_png_to_bgra(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     if bytes.is_empty() {
@@ -141,6 +144,11 @@ pub fn decode_png_to_bgra(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         if w == 0 || h == 0 || w > 16384 || h > 32768 {
             return None;
         }
+        let stride = w.checked_mul(4)?;
+        let len = (stride as usize).checked_mul(h as usize)?;
+        if len > MAX_DECODED_BYTES {
+            return None;
+        }
         let conv = factory.CreateFormatConverter().ok()?;
         conv.Initialize(
             &frame,
@@ -151,8 +159,6 @@ pub fn decode_png_to_bgra(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
             WICBitmapPaletteTypeMedianCut,
         )
         .ok()?;
-        let stride = w.checked_mul(4)?;
-        let len = (stride as usize).checked_mul(h as usize)?;
         let mut buf = vec![0u8; len];
         conv.CopyPixels(std::ptr::null(), stride, &mut buf).ok()?;
         Some((w, h, buf))
@@ -167,7 +173,13 @@ pub fn make_thumbnail_pbgra(
     max_w: u32,
     max_h: u32,
 ) -> (u32, u32, Vec<u8>) {
-    if src_w == 0 || src_h == 0 || bgra.len() < (src_w as usize * src_h as usize * 4) {
+    let Some(expected) = (src_w as usize)
+        .checked_mul(src_h as usize)
+        .and_then(|n| n.checked_mul(4))
+    else {
+        return (1, 1, vec![0, 0, 0, 0]);
+    };
+    if src_w == 0 || src_h == 0 || bgra.len() < expected {
         return (1, 1, vec![0, 0, 0, 0]);
     }
     let scale = (max_w as f32 / src_w as f32)
@@ -293,7 +305,15 @@ unsafe fn clipboard_has_privacy_exclusion() -> bool {
     false
 }
 
+enum LockedClipboardRead {
+    Ready(ClipboardPayload),
+    RawPng(Vec<u8>),
+    RawDib(Vec<u8>),
+}
+
 /// Reads the current Windows clipboard payload, respecting privacy markers & password managers.
+/// Heavy PNG/DIB decoding runs strictly AFTER `CloseClipboard()` so DeskPad never stalls
+/// other apps waiting for the global clipboard lock.
 pub fn read_clipboard_payload(source_exe_lower: Option<&str>) -> Option<ClipboardPayload> {
     if let Some(exe) = source_exe_lower {
         if is_password_manager_exe(exe) {
@@ -303,14 +323,51 @@ pub fn read_clipboard_payload(source_exe_lower: Option<&str>) -> Option<Clipboar
     if !open_clipboard_retry() {
         return None;
     }
-    let result = unsafe { read_clipboard_payload_locked() };
+    let locked = unsafe { read_clipboard_payload_locked(true) };
     unsafe {
         let _ = CloseClipboard();
     }
-    result
+    match locked? {
+        LockedClipboardRead::Ready(p) => Some(p),
+        LockedClipboardRead::RawPng(bytes) => {
+            if let Some((w, h, bgra)) = decode_png_to_bgra(&bytes) {
+                return Some(ClipboardPayload::Image {
+                    width: w,
+                    height: h,
+                    bgra,
+                });
+            }
+            // Rare malformed PNG: fall back to DIB/Bitmap/Text without holding lock during decode
+            if !open_clipboard_retry() {
+                return None;
+            }
+            let fallback = unsafe { read_clipboard_payload_locked(false) };
+            unsafe {
+                let _ = CloseClipboard();
+            }
+            match fallback? {
+                LockedClipboardRead::Ready(p) => Some(p),
+                LockedClipboardRead::RawDib(dib) => {
+                    parse_dib_bytes(&dib).map(|(w, h, bgra)| ClipboardPayload::Image {
+                        width: w,
+                        height: h,
+                        bgra,
+                    })
+                }
+                LockedClipboardRead::RawPng(_) => None,
+            }
+        }
+        LockedClipboardRead::RawDib(dib) => {
+            parse_dib_bytes(&dib).map(|(w, h, bgra)| ClipboardPayload::Image {
+                width: w,
+                height: h,
+                bgra,
+            })
+        }
+    }
 }
 
-unsafe fn read_clipboard_payload_locked() -> Option<ClipboardPayload> {
+unsafe fn read_clipboard_payload_locked(allow_png: bool) -> Option<LockedClipboardRead> {
     if clipboard_has_privacy_exclusion() {
         return None;
     }
@@ -334,45 +391,44 @@ unsafe fn read_clipboard_payload_locked() -> Option<ClipboardPayload> {
                     }
                 }
                 if !paths.is_empty() {
-                    return Some(ClipboardPayload::Files(paths));
+                    return Some(LockedClipboardRead::Ready(ClipboardPayload::Files(paths)));
                 }
             }
         }
     }
 
-    // 2. Registered "PNG" format (preserves full alpha & exact lossless pixels from modern apps)
-    let fmt_png = RegisterClipboardFormatW(w!("PNG"));
-    if fmt_png != 0 && IsClipboardFormatAvailable(fmt_png).is_ok() {
-        if let Ok(h) = GetClipboardData(fmt_png) {
-            let hg = HGLOBAL(h.0);
-            let sz = GlobalSize(hg);
-            if sz > 0 && sz <= 48 * 1024 * 1024 {
-                let ptr = GlobalLock(hg) as *const u8;
-                if !ptr.is_null() {
-                    let bytes = std::slice::from_raw_parts(ptr, sz).to_vec();
-                    let _ = GlobalUnlock(hg);
-                    if let Some((w, h, bgra)) = decode_png_to_bgra(&bytes) {
-                        return Some(ClipboardPayload::Image {
-                            width: w,
-                            height: h,
-                            bgra,
-                        });
+    // 2. Registered "PNG" format: copy raw bytes out under the lock and decode AFTER CloseClipboard()!
+    if allow_png {
+        let fmt_png = RegisterClipboardFormatW(w!("PNG"));
+        if fmt_png != 0 && IsClipboardFormatAvailable(fmt_png).is_ok() {
+            if let Ok(h) = GetClipboardData(fmt_png) {
+                let hg = HGLOBAL(h.0);
+                let sz = GlobalSize(hg);
+                if sz > 0 && sz <= 48 * 1024 * 1024 {
+                    let ptr = GlobalLock(hg) as *const u8;
+                    if !ptr.is_null() {
+                        let bytes = std::slice::from_raw_parts(ptr, sz).to_vec();
+                        let _ = GlobalUnlock(hg);
+                        return Some(LockedClipboardRead::RawPng(bytes));
                     }
                 }
             }
         }
     }
 
-    // 3. CF_DIBV5 / CF_DIB / CF_BITMAP
+    // 3. CF_DIBV5 / CF_DIB (copy raw bytes out and parse AFTER CloseClipboard) / CF_BITMAP
     for fmt in [CF_DIBV5.0 as u32, CF_DIB.0 as u32] {
         if IsClipboardFormatAvailable(fmt).is_ok() {
             if let Ok(h) = GetClipboardData(fmt) {
-                if let Some((w, h, bgra)) = decode_dib_hglobal(HGLOBAL(h.0)) {
-                    return Some(ClipboardPayload::Image {
-                        width: w,
-                        height: h,
-                        bgra,
-                    });
+                let hg = HGLOBAL(h.0);
+                let sz = GlobalSize(hg);
+                if sz >= std::mem::size_of::<BITMAPINFOHEADER>() && sz <= MAX_DECODED_BYTES + 4096 {
+                    let ptr = GlobalLock(hg) as *const u8;
+                    if !ptr.is_null() {
+                        let bytes = std::slice::from_raw_parts(ptr, sz).to_vec();
+                        let _ = GlobalUnlock(hg);
+                        return Some(LockedClipboardRead::RawDib(bytes));
+                    }
                 }
             }
         }
@@ -380,11 +436,11 @@ unsafe fn read_clipboard_payload_locked() -> Option<ClipboardPayload> {
     if IsClipboardFormatAvailable(CF_BITMAP.0 as u32).is_ok() {
         if let Ok(h) = GetClipboardData(CF_BITMAP.0 as u32) {
             if let Some((w, h, bgra)) = decode_hbitmap_to_bgra(HBITMAP(h.0)) {
-                return Some(ClipboardPayload::Image {
+                return Some(LockedClipboardRead::Ready(ClipboardPayload::Image {
                     width: w,
                     height: h,
                     bgra,
-                });
+                }));
             }
         }
     }
@@ -403,7 +459,7 @@ unsafe fn read_clipboard_payload_locked() -> Option<ClipboardPayload> {
                     let text = String::from_utf16_lossy(&slice[..len]);
                     let _ = GlobalUnlock(hg);
                     if !text.trim().is_empty() {
-                        return Some(ClipboardPayload::Text(text));
+                        return Some(LockedClipboardRead::Ready(ClipboardPayload::Text(text)));
                     }
                 }
             }
@@ -411,20 +467,6 @@ unsafe fn read_clipboard_payload_locked() -> Option<ClipboardPayload> {
     }
 
     None
-}
-
-unsafe fn decode_dib_hglobal(hg: HGLOBAL) -> Option<(u32, u32, Vec<u8>)> {
-    let total = GlobalSize(hg);
-    if total < std::mem::size_of::<BITMAPINFOHEADER>() {
-        return None;
-    }
-    let ptr = GlobalLock(hg) as *const u8;
-    if ptr.is_null() {
-        return None;
-    }
-    let res = parse_dib_bytes(std::slice::from_raw_parts(ptr, total));
-    let _ = GlobalUnlock(hg);
-    res
 }
 
 #[inline]
@@ -508,7 +550,11 @@ pub fn parse_dib_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         return None;
     }
 
-    let mut out = vec![0u8; (width as usize).checked_mul(height as usize)?.checked_mul(4)?];
+    let out_bytes = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    if out_bytes > MAX_DECODED_BYTES {
+        return None;
+    }
+    let mut out = vec![0u8; out_bytes];
     let mut any_non_zero_alpha = false;
     for y in 0..height as usize {
         let src_y = if top_down {
@@ -593,6 +639,10 @@ unsafe fn decode_hbitmap_to_bgra(hbmp: HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
     if w <= 0 || h <= 0 || w > 16384 || h > 32768 {
         return None;
     }
+    let out_bytes = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    if out_bytes > MAX_DECODED_BYTES {
+        return None;
+    }
     let hdc = CreateCompatibleDC(None);
     if hdc.is_invalid() {
         return None;
@@ -609,7 +659,7 @@ unsafe fn decode_hbitmap_to_bgra(hbmp: HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
         },
         ..Default::default()
     };
-    let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
+    let mut out = vec![0u8; out_bytes];
     let lines = GetDIBits(
         hdc,
         hbmp,

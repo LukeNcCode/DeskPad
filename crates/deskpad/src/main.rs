@@ -43,7 +43,7 @@ mod wallpaper;
 mod win32_util;
 mod window_tracker;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -114,18 +114,61 @@ fn parse_mode() -> LaunchMode {
     }
 }
 
+static PANIC_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+static PANIC_RESTORE_ARMED: AtomicBool = AtomicBool::new(false);
+
 fn install_panic_safety_hook() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        // Under `panic = "abort"`, Drop never runs — always restore the native Windows 11
-        // taskbar and desktop icons, and persist full panic + backtrace to `crash.log`!
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            logger::log_panic(info);
-            taskbar_guard::restore_native_taskbar_from_saved_config();
+        if PANIC_IN_PROGRESS.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // Under `panic = "abort"`, Drop never runs — restore the native Windows 11 taskbar and
+        // desktop icons FIRST using lock-free cached state (only when this process is the primary
+        // daemon), THEN persist full panic + backtrace to `crash.log`!
+        if PANIC_RESTORE_ARMED.load(Ordering::Acquire) {
+            taskbar_guard::restore_native_taskbar_lock_free();
             desktop_icons::set_desktop_icons_visible(true);
-        }));
+        }
+        logger::log_panic(info);
         prev(info);
     }));
+}
+
+/// Safely removes DeskPad's local user-scoped transient folders (`Clipboard`, `Logs`) during
+/// uninstall without EVER traversing directory junctions / reparse points.
+fn cleanup_user_uninstall_dirs() {
+    let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else {
+        return;
+    };
+    let root = local.join("DeskPad");
+    if win32_util::has_reparse_point_in_ancestors(&root) {
+        return;
+    }
+    for sub in ["Clipboard", "Logs"] {
+        let dir = root.join(sub);
+        remove_dir_non_reparse(&root, &dir, 0);
+    }
+}
+
+fn remove_dir_non_reparse(base: &Path, dir: &Path, depth: u32) {
+    if depth > 6 || !dir.exists() || win32_util::has_reparse_point_under(base, dir) {
+        return;
+    }
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if win32_util::has_reparse_point_under(base, &p) {
+                continue;
+            }
+            if p.is_dir() {
+                remove_dir_non_reparse(base, &p, depth + 1);
+            } else {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
 }
 
 fn main() {
@@ -158,9 +201,20 @@ fn main() {
         }
         LaunchMode::UninstallRestore => {
             let _ = ipc::notify_existing_instance(WM_DESKPAD_QUIT);
-            std::thread::sleep(std::time::Duration::from_millis(250));
+            // Wait cleanly for any running daemon instance to release its single-instance mutex
+            // (up to 3s) instead of a blind fixed sleep that races with `restore_on_exit()`.
+            let wait_start = std::time::Instant::now();
+            let mut _held_guard = None;
+            while wait_start.elapsed() < std::time::Duration::from_secs(3) {
+                if let Ok(Some(g)) = SingleInstanceGuard::try_acquire() {
+                    _held_guard = Some(g);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
             taskbar_guard::restore_native_taskbar_from_saved_config();
             app_vault::prepare_uninstall_restore();
+            cleanup_user_uninstall_dirs();
             return;
         }
         LaunchMode::RestoreTaskbar => {
@@ -195,7 +249,13 @@ fn main() {
         Ok(Some(g)) => g,
         Ok(None) | Err(_) => {
             if let Some(msg) = forward_msg {
-                let _ = ipc::notify_existing_instance(msg);
+                // Retry briefly in case Instance A is still finishing logon/GPU init before creating IPC HWND
+                for _ in 0..12 {
+                    if ipc::notify_existing_instance(msg) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
             }
             return;
         }
@@ -205,6 +265,8 @@ fn main() {
         return;
     }
 
+    PANIC_RESTORE_ARMED.store(true, Ordering::Release);
+    logger::arm_crash_taskbar_restore();
     logger::init(&format!("{:?}", mode));
 
     // During logon boot (--silent), wait passively until Explorer finishes dismissing the Welcome
@@ -368,6 +430,7 @@ mod tests {
             original_taskbar_autohide: None,
             pinned: Vec::new(),
             pinned_tray_keys: Vec::new(),
+            load_failed_io: false,
         };
         let t_silent = std::time::Instant::now();
         let app = launchpad::LaunchpadApp::create_for_test(test_dock_cfg, true)

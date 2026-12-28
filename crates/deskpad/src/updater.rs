@@ -1,14 +1,15 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use windows::core::{PCWSTR, w};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{ERROR_MORE_DATA, GENERIC_READ, HWND, LPARAM, WPARAM};
 use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_ADDREQ_FLAG_ADD,
     WINHTTP_ADDREQ_FLAG_REPLACE, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
@@ -19,7 +20,8 @@ use windows::Win32::Networking::WinHttp::{
     WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
 };
 use windows::Win32::Storage::FileSystem::{
-    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL, WM_APP};
@@ -169,6 +171,20 @@ impl UpdateSnapshot {
 static STATE: OnceLock<Mutex<UpdateSnapshot>> = OnceLock::new();
 static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
+struct InFlightGuard;
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        IN_FLIGHT.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Computes lowercase hex FIPS 180-4 SHA-256 digest of `data` (shared with clipboard dedup).
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(data);
+    h.finalize_hex()
+}
+
 fn state_cell() -> &'static Mutex<UpdateSnapshot> {
     STATE.get_or_init(|| Mutex::new(UpdateSnapshot::default()))
 }
@@ -225,16 +241,22 @@ fn notify(hwnd: HWND) {
 
 /// Removes leftover `.part` or old downloaded installers from `%LOCALAPPDATA%\DeskPad\Updates\`.
 pub fn cleanup_old_installers() {
+    if IN_FLIGHT.load(Ordering::Acquire) {
+        return;
+    }
     let dir = updates_dir();
-    if win32_util::is_reparse_point(&dir) {
+    if win32_util::has_reparse_point_in_ancestors(&dir) {
         return;
     }
     let Ok(rd) = fs::read_dir(&dir) else {
         return;
     };
     for entry in rd.flatten() {
+        if IN_FLIGHT.load(Ordering::Acquire) {
+            return;
+        }
         let p = entry.path();
-        if win32_util::is_reparse_point(&p) || p.is_dir() {
+        if win32_util::has_reparse_point_under(&dir, &p) || p.is_dir() {
             continue;
         }
         let name = p
@@ -273,6 +295,7 @@ pub fn check_for_updates_async(notify_hwnd: HWND, silent: bool) {
     }
     let raw_hwnd = notify_hwnd.0 as isize;
     std::thread::spawn(move || {
+        let _guard = InFlightGuard;
         let hwnd = HWND(raw_hwnd as *mut _);
         match fetch_latest_release() {
             Ok((rel, node_name, prefix, exclude_dl)) => {
@@ -338,7 +361,6 @@ pub fn check_for_updates_async(notify_hwnd: HWND, silent: bool) {
                 }
             }
         }
-        IN_FLIGHT.store(false, Ordering::SeqCst);
     });
 }
 
@@ -359,34 +381,45 @@ pub fn download_and_install_async(notify_hwnd: HWND) {
             installer_path,
             sha256,
         } if installer_path.exists() && !check_is_stale => {
-            update_phase(
-                notify_hwnd,
-                UpdatePhase::Installing {
-                    version: version.clone(),
-                },
-                None,
-            );
-            match launch_installer(&installer_path, &sha256) {
-                LaunchInstallerOutcome::Launched => {}
-                LaunchInstallerOutcome::CancelledOrBlocked => {
-                    update_phase(
-                        notify_hwnd,
-                        UpdatePhase::ReadyToInstall {
-                            version,
-                            installer_path,
-                            sha256,
-                        },
-                        None,
-                    );
-                }
-                LaunchInstallerOutcome::IntegrityFailed => {
-                    update_phase(
-                        notify_hwnd,
-                        UpdatePhase::Error("安装包完整性校验失败，请重新下载".to_string()),
-                        None,
-                    );
-                }
+            if IN_FLIGHT
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return;
             }
+            let raw_hwnd = notify_hwnd.0 as isize;
+            std::thread::spawn(move || {
+                let _guard = InFlightGuard;
+                let hwnd = HWND(raw_hwnd as *mut _);
+                update_phase(
+                    hwnd,
+                    UpdatePhase::Installing {
+                        version: version.clone(),
+                    },
+                    None,
+                );
+                match launch_installer(&installer_path, &sha256) {
+                    LaunchInstallerOutcome::Launched => {}
+                    LaunchInstallerOutcome::CancelledOrBlocked => {
+                        update_phase(
+                            hwnd,
+                            UpdatePhase::ReadyToInstall {
+                                version,
+                                installer_path,
+                                sha256,
+                            },
+                            None,
+                        );
+                    }
+                    LaunchInstallerOutcome::IntegrityFailed => {
+                        update_phase(
+                            hwnd,
+                            UpdatePhase::Error("安装包完整性校验失败，请重新下载".to_string()),
+                            None,
+                        );
+                    }
+                }
+            });
             return;
         }
         UpdatePhase::ReadyToInstall {
@@ -403,9 +436,11 @@ pub fn download_and_install_async(notify_hwnd: HWND) {
             let preferred = snap.preferred_prefix.clone();
             let raw_hwnd = notify_hwnd.0 as isize;
             std::thread::spawn(move || {
+                let _guard = InFlightGuard;
                 let hwnd = HWND(raw_hwnd as *mut _);
+                let live_probe = fetch_latest_release();
                 // Re-check live releases before launching a cached older `.exe` so we jump straight to latest!
-                if let Ok((fresh, _node, fresh_pref, fresh_excl)) = fetch_latest_release() {
+                if let Ok((ref fresh, _, ref fresh_pref, ref fresh_excl)) = live_probe {
                     if is_newer_version(&version, &fresh.version) {
                         crate::logger::log_info(
                             "updater",
@@ -424,7 +459,6 @@ pub fn download_and_install_async(notify_hwnd: HWND) {
                             Some(fresh_pref.as_str()),
                             fresh_excl.as_deref(),
                         );
-                        IN_FLIGHT.store(false, Ordering::SeqCst);
                         return;
                     }
                 }
@@ -457,7 +491,7 @@ pub fn download_and_install_async(notify_hwnd: HWND) {
                             );
                         }
                     }
-                } else if let Ok((fresh, _node, fresh_pref, fresh_excl)) = fetch_latest_release() {
+                } else if let Ok((fresh, _node, fresh_pref, fresh_excl)) = live_probe {
                     run_download_and_launch(
                         hwnd,
                         &fresh.version,
@@ -475,7 +509,6 @@ pub fn download_and_install_async(notify_hwnd: HWND) {
                         None,
                     );
                 }
-                IN_FLIGHT.store(false, Ordering::SeqCst);
             });
         }
         UpdatePhase::Available {
@@ -496,6 +529,7 @@ pub fn download_and_install_async(notify_hwnd: HWND) {
             let mut exclude_dl = snap.exclude_download_prefix.clone();
             let raw_hwnd = notify_hwnd.0 as isize;
             std::thread::spawn(move || {
+                let _guard = InFlightGuard;
                 let hwnd = HWND(raw_hwnd as *mut _);
                 if check_is_stale {
                     update_phase(hwnd, UpdatePhase::Checking, None);
@@ -528,7 +562,6 @@ pub fn download_and_install_async(notify_hwnd: HWND) {
                     preferred.as_deref(),
                     exclude_dl.as_deref(),
                 );
-                IN_FLIGHT.store(false, Ordering::SeqCst);
             });
         }
         _ => {
@@ -646,18 +679,39 @@ struct GhAssetJson {
     digest: Option<String>,
 }
 
+fn is_safe_url_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && !seg.contains("..")
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
 /// Strictly validates that a download URL points over HTTPS to the official DeskPad GitHub
-/// Releases path (defeating mirror URL injection & `http://` downgrade attacks).
+/// Releases path with strictly two clean path segments `<tag>/<asset>` (defeating mirror URL
+/// injection, percent-encoding traversal `%2e%2e`/`%2f`, query/fragment smuggling & HTTP downgrade).
 fn is_trusted_release_download_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
     let expected_prefix = format!(
         "https://github.com/{}/releases/download/",
         GITHUB_REPO.to_ascii_lowercase()
     );
-    lower.starts_with(&expected_prefix)
-        && !lower.contains("..")
-        && !lower.contains('@')
-        && !lower.contains('\\')
+    let Some(rest) = lower.strip_prefix(&expected_prefix) else {
+        return false;
+    };
+    let mut parts = rest.split('/');
+    let Some(tag) = parts.next() else {
+        return false;
+    };
+    let Some(asset) = parts.next() else {
+        return false;
+    };
+    if parts.next().is_some() {
+        return false;
+    }
+    is_safe_url_segment(tag) && is_safe_url_segment(asset) && asset.ends_with(".exe")
 }
 
 fn parse_sha256_token(raw: &str) -> Option<String> {
@@ -675,15 +729,30 @@ fn parse_sha256_token(raw: &str) -> Option<String> {
 
 fn extract_sha256_from_body(body: &str, asset_name: &str) -> Option<String> {
     let asset_lower = asset_name.to_ascii_lowercase();
+    let scan_line = |line: &str| -> Option<String> {
+        for token in line.split(|c: char| {
+            c.is_whitespace() || matches!(c, '`' | '|' | ',' | ';' | ':' | '：' | '(' | ')')
+        }) {
+            if let Some(h) = parse_sha256_token(token) {
+                return Some(h);
+            }
+        }
+        None
+    };
+    // Pass 1: strictly prefer lines explicitly naming this installer asset (prevents multi-asset mismatch)
+    for line in body.lines() {
+        if line.to_ascii_lowercase().contains(&asset_lower) {
+            if let Some(h) = scan_line(line) {
+                return Some(h);
+            }
+        }
+    }
+    // Pass 2: fallback to generic SHA-256 lines when release notes contain a single digest
     for line in body.lines() {
         let lower = line.to_ascii_lowercase();
-        if lower.contains("sha256") || lower.contains("sha-256") || lower.contains(&asset_lower) {
-            for token in line.split(|c: char| {
-                c.is_whitespace() || matches!(c, '`' | '|' | ',' | ';' | ':' | '：' | '(' | ')')
-            }) {
-                if let Some(h) = parse_sha256_token(token) {
-                    return Some(h);
-                }
+        if lower.contains("sha256") || lower.contains("sha-256") {
+            if let Some(h) = scan_line(line) {
+                return Some(h);
             }
         }
     }
@@ -700,18 +769,22 @@ fn build_mirrored_url(prefix: &str, raw_url: &str) -> String {
     }
 }
 
+fn canonical_stable_version_from_tag(tag: &str) -> Option<String> {
+    let trimmed = tag.trim();
+    if !is_safe_url_segment(trimmed) || trimmed.contains('-') || trimmed.contains('+') {
+        return None;
+    }
+    let (maj, min, pat) = parse_semver(trimmed)?;
+    Some(format!("{}.{}.{}", maj, min, pat))
+}
+
 fn extract_release_info(parsed: &GhReleaseJson) -> Result<ReleaseInfo, String> {
     if parsed.draft || parsed.prerelease {
         return Err("暂无正式版发布".to_string());
     }
-    let version = parsed
-        .tag_name
-        .trim()
-        .trim_start_matches(['v', 'V'])
-        .to_string();
-    if parse_semver(&version).is_none() {
+    let Some(version) = canonical_stable_version_from_tag(&parsed.tag_name) else {
         return Err("无法解析最新版本号".to_string());
-    }
+    };
     let asset = parsed
         .assets
         .iter()
@@ -805,12 +878,10 @@ fn parse_releases_atom(xml: &str) -> Result<ReleaseInfo, String> {
         let Some(tag) = tag_opt else {
             continue;
         };
-        // Skip pre-release tags such as `v4.9.9-beta.1`
-        if tag.contains('-') {
+        let Some(version) = canonical_stable_version_from_tag(tag) else {
             continue;
-        }
-        let version = tag.trim_start_matches(['v', 'V']);
-        let Some(sv) = parse_semver(version) else {
+        };
+        let Some(sv) = parse_semver(&version) else {
             continue;
         };
         let asset_name = format!("DeskPad-Setup-{}.exe", version);
@@ -833,25 +904,40 @@ fn parse_releases_atom(xml: &str) -> Result<ReleaseInfo, String> {
                     .replace("&amp;", "&");
                 let mut plain = String::with_capacity(decoded.len());
                 let mut in_tag = false;
+                let mut tag_buf = String::new();
                 for ch in decoded.chars() {
                     match ch {
                         '<' => {
                             in_tag = true;
-                            plain.push(' ');
+                            tag_buf.clear();
                         }
                         '>' => {
                             in_tag = false;
-                            plain.push(' ');
+                            let tl = tag_buf.trim().to_ascii_lowercase();
+                            if tl.starts_with("br")
+                                || tl.starts_with("/li")
+                                || tl.starts_with("/p")
+                                || tl.starts_with("/tr")
+                                || tl.starts_with("/div")
+                            {
+                                plain.push('\n');
+                            } else {
+                                plain.push(' ');
+                            }
                         }
-                        c if !in_tag => plain.push(c),
-                        _ => {}
+                        c if in_tag => {
+                            if tag_buf.len() < 16 {
+                                tag_buf.push(c);
+                            }
+                        }
+                        c => plain.push(c),
                     }
                 }
                 extract_sha256_from_body(&plain, &asset_name)
             });
 
         let info = ReleaseInfo {
-            version: version.to_string(),
+            version,
             asset_name,
             download_url,
             size_bytes: 0,
@@ -887,71 +973,47 @@ fn select_highest_release(
         .filter(|(info, _, _, _)| {
             parse_semver(&info.version).is_some()
                 && is_trusted_release_download_url(&info.download_url)
+                && info.sha256.is_some()
         })
         .collect();
     if valid.is_empty() {
         return None;
     }
 
-    let pick_best_for =
-        |target_ver: &str, target_url: &str, corroborated: bool| -> (ReleaseInfo, String, String, Option<String>) {
-            let mut best_info: Option<&ReleaseInfo> = None;
-            let mut best_mirror: Option<(&str, &str, usize)> = None;
-            let mut fallback_node: Option<(&str, &str, usize)> = None;
-            for (info, node, pref, idx) in &valid {
-                if info.version == target_ver && info.download_url == target_url {
-                    let score = |r: &ReleaseInfo| {
-                        (r.sha256.is_some() as u8) * 2 + (r.size_bytes > 0) as u8
-                    };
-                    if best_info.map(|cur| score(info) > score(cur)).unwrap_or(true) {
-                        best_info = Some(info);
-                    }
-                    if !pref.is_empty() {
-                        if best_mirror.map(|(_, _, bidx)| *idx < bidx).unwrap_or(true) {
-                            best_mirror = Some((node.as_str(), pref.as_str(), *idx));
-                        }
-                    } else if fallback_node.map(|(_, _, bidx)| *idx < bidx).unwrap_or(true) {
-                        fallback_node = Some((node.as_str(), pref.as_str(), *idx));
-                    }
-                }
-            }
-            let info = best_info.unwrap().clone();
-            let (node, pref, _) = best_mirror.or(fallback_node).unwrap();
-            // Cross-mirror cryptographic corroboration: if only 1 mirror saw this version while
-            // other mirrors are reachable, forbid downloading the `.exe` from that same mirror.
-            let exclude_dl = if !corroborated && !pref.is_empty() && valid.len() >= 2 {
-                Some(pref.to_string())
-            } else {
-                None
-            };
-            let dl_pref = if let Some(ref excluded) = exclude_dl {
-                valid
-                    .iter()
-                    .filter(|(_, _, p, _)| !p.is_empty() && p != excluded)
-                    .min_by_key(|(_, _, _, idx)| *idx)
-                    .map(|(_, _, p, _)| p.clone())
-                    .unwrap_or_default()
-            } else {
-                pref.to_string()
-            };
-            (info, node.to_string(), dl_pref, exclude_dl)
-        };
-
-    // 1. Authoritative GitHub Direct path (immune to mirror version spoofing!)
+    // 1. Authoritative GitHub Direct path: NEVER allow any mirror to override Direct's sha256 or
+    //    size_bytes! Only pick a China mirror for fast download when it matches Direct's EXACT
+    //    (version, download_url, sha256).
     let best_direct = valid
         .iter()
         .filter(|(_, _, pref, _)| pref.is_empty())
-        .filter_map(|(info, _, _, _)| parse_semver(&info.version).map(|sv| (sv, info)))
-        .max_by_key(|(sv, _)| *sv);
-    if let Some((_, direct_info)) = best_direct {
-        return Some(pick_best_for(
-            &direct_info.version,
-            &direct_info.download_url,
-            true,
-        ));
+        .filter_map(|(info, node, _, _)| {
+            parse_semver(&info.version).map(|sv| (sv, info, node.as_str()))
+        })
+        .max_by_key(|(sv, _, _)| *sv);
+    if let Some((_, direct_info, direct_node)) = best_direct {
+        let mut chosen_info = direct_info.clone();
+        let agreeing_mirror = valid
+            .iter()
+            .filter(|(info, _, pref, _)| {
+                !pref.is_empty()
+                    && info.version == direct_info.version
+                    && info.download_url == direct_info.download_url
+                    && info.sha256 == direct_info.sha256
+            })
+            .min_by_key(|(_, _, _, idx)| *idx);
+        if let Some((m_info, m_node, m_pref, _)) = agreeing_mirror {
+            if chosen_info.size_bytes == 0 && m_info.size_bytes > 0 {
+                chosen_info.size_bytes = m_info.size_bytes;
+            }
+            return Some((chosen_info, m_node.clone(), m_pref.clone(), None));
+        }
+        return Some((chosen_info, direct_node.to_string(), String::new(), None));
     }
 
-    // 2. GitHub Direct unreachable: jump directly to highest verified release (never held back by stale mirrors!)
+    // 2. GitHub Direct unreachable: require valid 64-hex SHA-256 ALWAYS; jump straight to the
+    //    strictly highest semver. Multi-mirror quorum requires exact (version, download_url, sha256)
+    //    agreement; any single-mirror release ALWAYS excludes the claiming mirror from `.exe`
+    //    download so an independent node MUST cryptographically corroborate that exact SHA-256!
     let mut best_verified: Option<((u32, u32, u32), bool, usize, &ReleaseInfo)> = None;
     for (info, _, _, idx) in &valid {
         let Some(sv) = parse_semver(&info.version) else {
@@ -960,35 +1022,60 @@ fn select_highest_release(
         let agree_count = valid
             .iter()
             .filter(|(other, _, _, _)| {
-                other.version == info.version && other.download_url == info.download_url
+                other.version == info.version
+                    && other.download_url == info.download_url
+                    && other.sha256 == info.sha256
             })
             .count();
         let has_quorum = agree_count >= 2;
-        if !has_quorum && info.sha256.is_none() {
-            continue;
-        }
         let take = match best_verified {
             None => true,
             Some((bsv, bq, bidx, _)) => {
-                sv > bsv || (sv == bsv && ((has_quorum && !bq) || (has_quorum == bq && *idx < bidx)))
+                sv > bsv
+                    || (sv == bsv && ((has_quorum && !bq) || (has_quorum == bq && *idx < bidx)))
             }
         };
         if take {
             best_verified = Some((sv, has_quorum, *idx, info));
         }
     }
-    if let Some((_, has_quorum, _, info)) = best_verified {
-        return Some(pick_best_for(&info.version, &info.download_url, has_quorum));
-    }
+    let (_, has_quorum, _, target_info) = best_verified?;
 
-    // 3. Final fallback if all responding mirrors lacked SHA-256 (legacy releases): pick highest semver
-    valid
-        .iter()
-        .filter_map(|(info, _, _, idx)| {
-            parse_semver(&info.version).map(|sv| (sv, std::cmp::Reverse(*idx), info))
-        })
-        .max_by_key(|(sv, ridx, _)| (*sv, *ridx))
-        .map(|(_, _, info)| pick_best_for(&info.version, &info.download_url, false))
+    let mut best_info = target_info.clone();
+    let mut best_mirror: Option<(&str, &str, usize)> = None;
+    for (info, node, pref, idx) in &valid {
+        if info.version == target_info.version
+            && info.download_url == target_info.download_url
+            && info.sha256 == target_info.sha256
+        {
+            if best_info.size_bytes == 0 && info.size_bytes > 0 {
+                best_info.size_bytes = info.size_bytes;
+            }
+            if !pref.is_empty() && best_mirror.map(|(_, _, bidx)| *idx < bidx).unwrap_or(true) {
+                best_mirror = Some((node.as_str(), pref.as_str(), *idx));
+            }
+        }
+    }
+    let (node, pref, _) = best_mirror?;
+    // Cross-mirror cryptographic corroboration: ANY uncorroborated single-mirror claim (even if
+    // `valid.len() == 1`) MUST download the `.exe` from a DIFFERENT node so a single rogue mirror
+    // can NEVER supply both the forged metadata/SHA-256 and a matching malicious `.exe`!
+    let exclude_dl = if !has_quorum {
+        Some(pref.to_string())
+    } else {
+        None
+    };
+    let dl_pref = if let Some(ref excluded) = exclude_dl {
+        valid
+            .iter()
+            .filter(|(_, _, p, _)| !p.is_empty() && p != excluded)
+            .min_by_key(|(_, _, _, idx)| *idx)
+            .map(|(_, _, p, _)| p.clone())
+            .unwrap_or_default()
+    } else {
+        pref.to_string()
+    };
+    Some((best_info, node.to_string(), dl_pref, exclude_dl))
 }
 
 enum NodeProbeOutcome {
@@ -1020,25 +1107,36 @@ fn fetch_latest_release() -> Result<(ReleaseInfo, String, String, Option<String>
     // Query ALL acceleration nodes + GitHub Direct IN PARALLEL (JSON API with zero-rate-limit
     // `releases.atom` fallback!) so we ALWAYS jump straight to the latest version in 1 hop.
     let (tx, rx) = mpsc::channel::<NodeProbeOutcome>();
+    let cancel = Arc::new(AtomicBool::new(false));
     let total_nodes = API_MIRROR_NODES.len();
     for (idx, &(node_name, prefix)) in API_MIRROR_NODES.iter().enumerate() {
         let tx = tx.clone();
+        let cancel_flag = Arc::clone(&cancel);
         let list_url = build_mirrored_url(prefix, &list_api_url);
         let atom_url = build_mirrored_url(prefix, &atom_url_raw);
         let latest_url = build_mirrored_url(prefix, &latest_api_url);
         std::thread::spawn(move || {
             let mut last_http_code: Option<u32> = None;
-            let found = match winhttp_get_text(&list_url, 4200, "application/vnd.github+json", use_sys_proxy) {
-                Ok((200, body)) => parse_release_json(&body).ok(),
-                Ok((code, _)) => {
-                    last_http_code = Some(code);
-                    None
+            let mut found = if cancel_flag.load(Ordering::Acquire) {
+                None
+            } else {
+                match winhttp_get_text(&list_url, 3600, "application/vnd.github+json", use_sys_proxy) {
+                    Ok((200, body)) => parse_release_json(&body).ok(),
+                    Ok((code, _)) => {
+                        last_http_code = Some(code);
+                        None
+                    }
+                    Err(()) => None,
                 }
-                Err(()) => None,
-            }
-            .or_else(|| {
+            };
+            if found.is_none() && !cancel_flag.load(Ordering::Acquire) {
                 // Zero-rate-limit Atom feed fallback (defeats shared-IP 60 req/hr GitHub API 403!)
-                match winhttp_get_text(&atom_url, 3800, "application/atom+xml, application/xml, */*", use_sys_proxy) {
+                found = match winhttp_get_text(
+                    &atom_url,
+                    3200,
+                    "application/atom+xml, application/xml, */*",
+                    use_sys_proxy,
+                ) {
                     Ok((200, xml)) => parse_releases_atom(&xml).ok(),
                     Ok((code, _)) => {
                         if last_http_code.is_none() {
@@ -1047,18 +1145,23 @@ fn fetch_latest_release() -> Result<(ReleaseInfo, String, String, Option<String>
                         None
                     }
                     Err(()) => None,
-                }
-            })
-            .or_else(|| {
-                match winhttp_get_text(&latest_url, 3200, "application/vnd.github+json", use_sys_proxy) {
+                };
+            }
+            if found.is_none() && !cancel_flag.load(Ordering::Acquire) {
+                found = match winhttp_get_text(
+                    &latest_url,
+                    2800,
+                    "application/vnd.github+json",
+                    use_sys_proxy,
+                ) {
                     Ok((200, body2)) => parse_release_json(&body2).ok(),
                     Ok((code, _)) => {
                         last_http_code = Some(code);
                         None
                     }
                     Err(()) => None,
-                }
-            });
+                };
+            }
 
             let outcome = if let Some(info) = found {
                 NodeProbeOutcome::Found(info, node_name.to_string(), prefix.to_string(), idx)
@@ -1091,6 +1194,7 @@ fn fetch_latest_release() -> Result<(ReleaseInfo, String, String, Option<String>
             Err(_) => break,
         }
     }
+    cancel.store(true, Ordering::Release);
 
     if !found.is_empty() {
         let summary: Vec<String> = found
@@ -1140,7 +1244,7 @@ fn download_installer_with_mirrors(
     notify_hwnd: HWND,
     version: &str,
     raw_download_url: &str,
-    asset_name: &str,
+    _asset_name: &str,
     expected_size: u64,
     expected_sha256: Option<&str>,
     preferred_prefix: Option<&str>,
@@ -1149,24 +1253,22 @@ fn download_installer_with_mirrors(
     if !is_trusted_release_download_url(raw_download_url) {
         return Err("更新下载地址未通过安全校验".to_string());
     }
+    let Some(expected_sha) = expected_sha256.filter(|s| parse_sha256_token(s).is_some()) else {
+        return Err("更新元数据缺少有效的 SHA-256 校验值".to_string());
+    };
+    let Some((maj, min, pat)) = parse_semver(version) else {
+        return Err("更新版本号格式非法".to_string());
+    };
     let dir = updates_dir();
-    let _ = fs::create_dir_all(&dir);
-    if win32_util::is_reparse_point(&dir) {
+    if win32_util::safe_create_dir_all(&dir).is_err() {
         return Err("更新缓存目录异常（符号链接）".to_string());
     }
-    let safe_name: String = asset_name
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-        .collect();
-    let final_name = if safe_name.to_ascii_lowercase().starts_with("deskpad-setup-")
-        && safe_name.to_ascii_lowercase().ends_with(".exe")
-        && !safe_name.contains("..")
-    {
-        safe_name
-    } else {
-        format!("DeskPad-Setup-{}.exe", version)
-    };
+    // Always derive the output filename strictly from canonical numeric semver (defeats traversal tags!)
+    let final_name = format!("DeskPad-Setup-{}.{}.{}.exe", maj, min, pat);
     let final_path = dir.join(&final_name);
+    if final_path.parent() != Some(dir.as_path()) || win32_util::has_reparse_point_under(&dir, &final_path) {
+        return Err("更新目标路径异常".to_string());
+    }
     let part_path = dir.join(format!("{}.{}.part", final_name, std::process::id()));
 
     let nodes = build_download_node_order(preferred_prefix, exclude_download_prefix);
@@ -1187,7 +1289,7 @@ fn download_installer_with_mirrors(
             &url,
             &part_path,
             expected_size,
-            expected_sha256,
+            expected_sha,
             |downloaded, total| {
                 update_phase(
                     notify_hwnd,
@@ -1201,7 +1303,7 @@ fn download_installer_with_mirrors(
                 );
             },
         ) {
-            if win32_util::is_reparse_point(&final_path) {
+            if win32_util::has_reparse_point_under(&dir, &final_path) {
                 let _ = fs::remove_file(&part_path);
                 return Err("更新目标路径异常".to_string());
             }
@@ -1225,24 +1327,35 @@ fn download_installer_with_mirrors(
     Err("所有加速节点下载或完整性校验失败，请稍后重试".to_string())
 }
 
-fn verify_pe_and_sha256_file(path: &Path, expected_sha256: &str) -> bool {
-    if win32_util::is_reparse_point(path) {
-        return false;
+/// Opens `path` with `FILE_SHARE_READ` ONLY (forbidding concurrent write/delete/rename by any
+/// local process) and `FILE_FLAG_OPEN_REPARSE_POINT`, verifies PE header & SHA-256 over the
+/// locked handle, and returns the open `File` lock so callers can hold it across `ShellExecuteW`
+/// to eliminate local verification-to-execution TOCTOU swapping!
+fn verify_and_lock_installer_file(path: &Path, expected_sha256: &str) -> Option<File> {
+    if win32_util::has_reparse_point_in_ancestors(path) {
+        return None;
     }
-    if let Some(parent) = path.parent() {
-        if win32_util::is_reparse_point(parent) {
-            return false;
+    let wide = win32_util::path_to_wide(path);
+    let mut f = unsafe {
+        let h = CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            GENERIC_READ.0,
+            FILE_SHARE_READ,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+        .ok()?;
+        if h.is_invalid() {
+            return None;
         }
-    }
-    let Ok(mut f) = File::open(path) else {
-        return false;
+        File::from_raw_handle(h.0 as *mut std::ffi::c_void)
     };
-    let Ok(meta) = f.metadata() else {
-        return false;
-    };
+    let meta = f.metadata().ok()?;
     let len = meta.len();
     if !(MIN_INSTALLER_SIZE..=MAX_INSTALLER_SIZE).contains(&len) {
-        return false;
+        return None;
     }
     let mut header = Vec::with_capacity(4096);
     let mut hasher = Sha256::new();
@@ -1257,13 +1370,17 @@ fn verify_pe_and_sha256_file(path: &Path, expected_sha256: &str) -> bool {
                 }
                 hasher.update(&buf[..n]);
             }
-            Err(_) => return false,
+            Err(_) => return None,
         }
     }
     if !is_valid_pe_header(&header) {
-        return false;
+        return None;
     }
-    hasher.finalize_hex().eq_ignore_ascii_case(expected_sha256)
+    if hasher.finalize_hex().eq_ignore_ascii_case(expected_sha256) {
+        Some(f)
+    } else {
+        None
+    }
 }
 
 fn is_valid_pe_header(head: &[u8]) -> bool {
@@ -1282,10 +1399,11 @@ enum LaunchInstallerOutcome {
 }
 
 fn launch_installer(installer_path: &Path, expected_sha256: &str) -> LaunchInstallerOutcome {
-    // Re-verify PE structure and SHA-256 right before execution to defeat local TOCTOU tampering!
-    if !verify_pe_and_sha256_file(installer_path, expected_sha256) {
+    // Re-verify PE structure and SHA-256 while holding a `FILE_SHARE_READ`-only lock handle across
+    // `ShellExecuteW` so no local process can write, delete, or swap the installer mid-launch!
+    let Some(_locked_file) = verify_and_lock_installer_file(installer_path, expected_sha256) else {
         return LaunchInstallerOutcome::IntegrityFailed;
-    }
+    };
     let file_w: Vec<u16> = installer_path
         .as_os_str()
         .encode_wide()
@@ -1308,6 +1426,7 @@ fn launch_installer(installer_path: &Path, expected_sha256: &str) -> LaunchInsta
         );
         hinst.0 as usize > 32
     };
+    drop(_locked_file);
     if ok {
         LaunchInstallerOutcome::Launched
     } else {
@@ -1510,6 +1629,7 @@ impl Drop for WinHttpHandle {
 fn open_winhttp_request(
     url: &str,
     timeout_ms: i32,
+    receive_timeout_ms: i32,
     accept_header: &str,
     use_auto_proxy: bool,
 ) -> Result<(WinHttpHandle, WinHttpHandle, WinHttpHandle, u32, u64), ()> {
@@ -1546,7 +1666,7 @@ fn open_winhttp_request(
             timeout_ms,
             timeout_ms,
             timeout_ms,
-            timeout_ms.max(15_000),
+            receive_timeout_ms,
         );
 
         let conn_raw = WinHttpConnect(session.0, PCWSTR(host_w.as_ptr()), port, 0);
@@ -1656,7 +1776,7 @@ fn has_windows_system_proxy() -> bool {
         }
         let mut pac_buf = [0u16; 260];
         let mut pac_bytes = (pac_buf.len() * 2) as u32;
-        if RegGetValueW(
+        let pac_rc = RegGetValueW(
             HKEY_CURRENT_USER,
             subkey,
             w!("AutoConfigURL"),
@@ -1664,11 +1784,8 @@ fn has_windows_system_proxy() -> bool {
             None,
             Some(pac_buf.as_mut_ptr() as *mut _),
             Some(&mut pac_bytes),
-        )
-        .is_ok()
-            && pac_bytes > 2
-            && pac_buf[0] != 0
-        {
+        );
+        if pac_rc == ERROR_MORE_DATA || (pac_rc.is_ok() && pac_bytes > 2 && pac_buf[0] != 0) {
             return true;
         }
     }
@@ -1678,14 +1795,17 @@ fn has_windows_system_proxy() -> bool {
 fn open_winhttp_smart(
     url: &str,
     timeout_ms: i32,
+    receive_timeout_ms: i32,
     accept_header: &str,
     prefer_sys_proxy: bool,
 ) -> Result<(WinHttpHandle, WinHttpHandle, WinHttpHandle, u32, u64), ()> {
     if prefer_sys_proxy {
-        open_winhttp_request(url, timeout_ms, accept_header, true)
-            .or_else(|_| open_winhttp_request(url, timeout_ms, accept_header, false))
+        open_winhttp_request(url, timeout_ms, receive_timeout_ms, accept_header, true)
+            .or_else(|_| {
+                open_winhttp_request(url, timeout_ms, receive_timeout_ms, accept_header, false)
+            })
     } else {
-        open_winhttp_request(url, timeout_ms, accept_header, false)
+        open_winhttp_request(url, timeout_ms, receive_timeout_ms, accept_header, false)
     }
 }
 
@@ -1696,26 +1816,30 @@ fn winhttp_get_text(
     prefer_sys_proxy: bool,
 ) -> Result<(u32, String), ()> {
     let (_s, _c, req, status, _) =
-        open_winhttp_smart(url, timeout_ms, accept_header, prefer_sys_proxy)?;
+        open_winhttp_smart(url, timeout_ms, timeout_ms, accept_header, prefer_sys_proxy)?;
 
     let mut body = Vec::with_capacity(8192);
     let mut chunk = [0u8; 8192];
     unsafe {
         loop {
             let mut avail: u32 = 0;
-            if WinHttpQueryDataAvailable(req.0, &mut avail).is_err() || avail == 0 {
+            if WinHttpQueryDataAvailable(req.0, &mut avail).is_err() {
+                return Err(());
+            }
+            if avail == 0 {
                 break;
             }
             let want = (avail as usize).min(chunk.len()) as u32;
             let mut got: u32 = 0;
-            if WinHttpReadData(req.0, chunk.as_mut_ptr() as *mut _, want, &mut got).is_err()
-                || got == 0
-            {
+            if WinHttpReadData(req.0, chunk.as_mut_ptr() as *mut _, want, &mut got).is_err() {
+                return Err(());
+            }
+            if got == 0 {
                 break;
             }
             body.extend_from_slice(&chunk[..got as usize]);
             if body.len() > 2 * 1024 * 1024 {
-                break;
+                return Err(());
             }
         }
     }
@@ -1726,12 +1850,17 @@ fn winhttp_download_pe_file<F: FnMut(u64, u64)>(
     url: &str,
     dest_path: &Path,
     expected_size: u64,
-    expected_sha256: Option<&str>,
+    expected_sha256: &str,
     mut on_progress: F,
 ) -> Result<String, ()> {
     let use_sys_proxy = has_windows_system_proxy();
-    let (_s, _c, req, status, resp_len) =
-        open_winhttp_smart(url, 8000, "application/octet-stream", use_sys_proxy)?;
+    let (_s, _c, req, status, resp_len) = open_winhttp_smart(
+        url,
+        8000,
+        15_000,
+        "application/octet-stream",
+        use_sys_proxy,
+    )?;
     if status != 200 {
         return Err(());
     }
@@ -1801,14 +1930,15 @@ fn winhttp_download_pe_file<F: FnMut(u64, u64)>(
     if !is_valid_pe_header(&header_buf) || written < MIN_INSTALLER_SIZE {
         return Err(());
     }
+    if resp_len > 0 && written != resp_len {
+        return Err(());
+    }
     if expected_size > 0 && written != expected_size {
         return Err(());
     }
     let actual_sha = hasher.finalize_hex();
-    if let Some(exp) = expected_sha256 {
-        if !actual_sha.eq_ignore_ascii_case(exp) {
-            return Err(());
-        }
+    if !actual_sha.eq_ignore_ascii_case(expected_sha256) {
+        return Err(());
     }
     Ok(actual_sha)
 }
@@ -1897,6 +2027,18 @@ mod tests {
         );
         assert_eq!(parse_http_url("http://127.0.0.1:7897/test"), None);
         assert!(!is_trusted_release_download_url("https://evil.example.com/DeskPad-Setup-9.9.9.exe"));
+        assert!(!is_trusted_release_download_url(
+            "https://github.com/LukeNcCode/DeskPad/releases/download/v4.9.4/%2e%2e/evil.exe"
+        ));
+        assert!(!is_trusted_release_download_url(
+            "https://github.com/LukeNcCode/DeskPad/releases/download/v4.9.4/DeskPad-Setup-4.9.4.exe?x=1"
+        ));
+        assert!(canonical_stable_version_from_tag(r"v9.9.9+\..\..\Windows\pwn").is_none());
+        assert!(canonical_stable_version_from_tag(r"v9.9.9-\..\..\Windows\pwn").is_none());
+        assert_eq!(
+            canonical_stable_version_from_tag("v4.9.9"),
+            Some("4.9.9".to_string())
+        );
         assert!(is_trusted_release_download_url(
             "https://github.com/LukeNcCode/DeskPad/releases/download/v4.9.4/DeskPad-Setup-4.9.4.exe"
         ));
@@ -1939,41 +2081,50 @@ mod tests {
         let highest = parse_release_json(list_json).expect("releases array must pick highest stable release");
         assert_eq!(highest.version, "4.9.3");
 
-        let mk = |ver: &str| ReleaseInfo {
+        let mk = |ver: &str, sha: Option<&str>| ReleaseInfo {
             version: ver.to_string(),
             asset_name: format!("DeskPad-Setup-{ver}.exe"),
             download_url: format!("https://github.com/LukeNcCode/DeskPad/releases/download/v{ver}/DeskPad-Setup-{ver}.exe"),
             size_bytes: 3_190_000,
-            sha256: None,
+            sha256: sha.map(String::from),
         };
-        // Rogue mirror 0 returns fake v9.9.9, direct (idx 4) returns real v4.9.3, mirror 2 agrees on v4.9.3
-        // -> MUST trust GitHub Direct (v4.9.3), reject rogue v9.9.9, and prefer agreeing China mirror 2!
+        let real_493_sha = "1111111111111111111111111111111111111111111111111111111111111111";
+        let rogue_sha = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        // Rogue mirror 0 arrives FIRST with SAME version + URL as Direct but FORGED sha256,
+        // and another rogue mirror returns v9.9.9 -> MUST keep GitHub Direct's EXACT sha256 and
+        // prefer ONLY a mirror matching Direct's exact sha256!
+        let mut direct_493_atom = mk("4.9.3", Some(real_493_sha));
+        direct_493_atom.size_bytes = 0; // simulate Direct Atom fallback (score=2 vs rogue score=3)
         let picked = select_highest_release(vec![
-            (mk("9.9.9"), "GH-Proxy 加速".into(), "https://gh-proxy.com/".into(), 0),
-            (mk("4.9.1"), "GH-Proxy 备用".into(), "https://gh-proxy.org/".into(), 1),
-            (mk("4.9.3"), "GitHub 直连".into(), "".into(), 4),
-            (mk("4.9.3"), "GH-Proxy 香港".into(), "https://hk.gh-proxy.com/".into(), 2),
+            (mk("4.9.3", Some(rogue_sha)), "GH-Proxy 加速".into(), "https://gh-proxy.com/".into(), 0),
+            (mk("9.9.9", Some(rogue_sha)), "GH-Proxy 备用".into(), "https://gh-proxy.org/".into(), 1),
+            (direct_493_atom, "GitHub 直连".into(), "".into(), 4),
+            (mk("4.9.3", Some(real_493_sha)), "GH-Proxy 香港".into(), "https://hk.gh-proxy.com/".into(), 2),
         ])
         .expect("must select authoritative release");
         assert_eq!(picked.0.version, "4.9.3");
+        assert_eq!(picked.0.sha256.as_deref(), Some(real_493_sha));
         assert_eq!(picked.1, "GH-Proxy 香港");
 
-        // Without GitHub Direct: rogue lone UNSIGNED mirror v9.9.9 MUST lose to quorum of 2 mirrors agreeing on v4.9.3!
+        // Without GitHub Direct: unsigned candidates are strictly rejected; quorum agrees on (ver, url, sha256)
         let quorum = select_highest_release(vec![
-            (mk("9.9.9"), "GH-Proxy 加速".into(), "https://gh-proxy.com/".into(), 0),
-            (mk("4.9.3"), "GH-Proxy 备用".into(), "https://gh-proxy.org/".into(), 1),
-            (mk("4.9.3"), "GH-Proxy 香港".into(), "https://hk.gh-proxy.com/".into(), 2),
+            (mk("9.9.9", None), "GH-Proxy 加速".into(), "https://gh-proxy.com/".into(), 0),
+            (mk("4.9.3", Some(real_493_sha)), "GH-Proxy 备用".into(), "https://gh-proxy.org/".into(), 1),
+            (mk("4.9.3", Some(real_493_sha)), "GH-Proxy 香港".into(), "https://hk.gh-proxy.com/".into(), 2),
         ])
         .expect("must pick quorum release");
         assert_eq!(quorum.0.version, "4.9.3");
+        assert_eq!(quorum.3, None);
 
         // Stale CDN cache on 2 mirrors (v4.9.7) vs 1 fresh mirror with SHA-256 (v4.9.8) -> MUST jump straight to v4.9.8!
-        let mut fresh_498 = mk("4.9.8");
-        fresh_498.sha256 =
-            Some("60ef44b5dae0b2aa80bf2d489d7b52ed69ca08d59c605307041f5a7f9e2c6f61".to_string());
-        let mut stale_497 = mk("4.9.7");
-        stale_497.sha256 =
-            Some("8b7de6bc66d0dfb0714fba3f77693dc1cc47429498b51ee1be4e94b8b3e762ca".to_string());
+        let fresh_498 = mk(
+            "4.9.8",
+            Some("60ef44b5dae0b2aa80bf2d489d7b52ed69ca08d59c605307041f5a7f9e2c6f61"),
+        );
+        let stale_497 = mk(
+            "4.9.7",
+            Some("8b7de6bc66d0dfb0714fba3f77693dc1cc47429498b51ee1be4e94b8b3e762ca"),
+        );
         let jump = select_highest_release(vec![
             (stale_497.clone(), "GH-Proxy 加速".into(), "https://gh-proxy.com/".into(), 0),
             (stale_497.clone(), "GH-Proxy 备用".into(), "https://gh-proxy.org/".into(), 1),
@@ -1988,6 +2139,16 @@ mod tests {
         let cross_dl = build_download_node_order(Some(jump.2.as_str()), jump.3.as_deref());
         assert_eq!(cross_dl[0].1, "https://gh-proxy.com/");
         assert!(!cross_dl.iter().any(|(_, p)| *p == "https://hk.gh-proxy.com/"));
+
+        // Even when ONLY 1 mirror responds, it STILL excludes itself from `.exe` download!
+        let lone = select_highest_release(vec![(
+            fresh_498.clone(),
+            "GH-Proxy 香港".into(),
+            "https://hk.gh-proxy.com/".into(),
+            2,
+        )])
+        .expect("lone verified mirror must cross-download from another node");
+        assert_eq!(lone.3.as_deref(), Some("https://hk.gh-proxy.com/"));
 
         // Even with only 2 disagreeing mirrors (1 stale + 1 fresh), NEVER return None!
         let two_disagree = select_highest_release(vec![
@@ -2038,5 +2199,49 @@ mod tests {
             info.sha256.as_deref(),
             Some("60ef44b5dae0b2aa80bf2d489d7b52ed69ca08d59c605307041f5a7f9e2c6f61")
         );
+    }
+
+    #[test]
+    fn verify_and_lock_installer_file_blocks_concurrent_modification() {
+        let dir = std::env::temp_dir().join(format!(
+            "deskpad_updater_lock_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("DeskPad-Setup-4.10.0.exe");
+
+        // Build a synthetic valid PE payload meeting MIN_INSTALLER_SIZE
+        let mut payload = vec![0u8; MIN_INSTALLER_SIZE as usize];
+        payload[0..2].copy_from_slice(b"MZ");
+        payload[60..64].copy_from_slice(&0x80u32.to_le_bytes());
+        payload[0x80..0x84].copy_from_slice(b"PE\0\0");
+        let digest = sha256_hex(&payload);
+        fs::write(&file_path, &payload).unwrap();
+
+        // Wrong SHA-256 must be rejected
+        assert!(verify_and_lock_installer_file(
+            &file_path,
+            "0000000000000000000000000000000000000000000000000000000000000000"
+        )
+        .is_none());
+
+        // Valid SHA-256 locks out concurrent writers & deletion until dropped (H-07 TOCTOU defense!)
+        let locked = verify_and_lock_installer_file(&file_path, &digest)
+            .expect("valid PE + SHA-256 must lock cleanly");
+        assert!(
+            fs::OpenOptions::new().write(true).open(&file_path).is_err(),
+            "concurrent write MUST fail while FILE_SHARE_READ-only lock is held"
+        );
+        assert!(
+            fs::remove_file(&file_path).is_err(),
+            "concurrent delete MUST fail while FILE_SHARE_READ-only lock is held"
+        );
+        // Concurrent read (e.g. Windows loader / ShellExecuteW) MUST still succeed!
+        assert!(fs::File::open(&file_path).is_ok());
+
+        drop(locked);
+        fs::remove_file(&file_path).expect("file unlocks cleanly after drop");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

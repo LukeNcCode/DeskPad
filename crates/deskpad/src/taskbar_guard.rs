@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{BOOL, CloseHandle, FILETIME, HWND, LPARAM};
@@ -21,6 +21,19 @@ use crate::dock_config::DockConfig;
 
 static SUPPRESS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TRAY_PEEK_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Lock-free cache of `DockConfig::original_taskbar_autohide` for zero-alloc / zero-lock
+/// emergency restoration inside panic hooks and Win32 SEH crash filters:
+/// `0 = unknown/none`, `1 = Some(false)`, `2 = Some(true)`.
+static CACHED_ORIG_AUTOHIDE: AtomicU8 = AtomicU8::new(0);
+
+pub fn cache_original_taskbar_autohide(orig: Option<bool>) {
+    let encoded = match orig {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    CACHED_ORIG_AUTOHIDE.store(encoded, Ordering::Release);
+}
 
 pub struct TaskbarGuard {
     hook_show: HWINEVENTHOOK,
@@ -61,6 +74,7 @@ impl TaskbarGuard {
             cfg.original_taskbar_autohide = Some(get_native_taskbar_autohide());
             cfg.save();
         }
+        cache_original_taskbar_autohide(cfg.original_taskbar_autohide);
 
         set_native_taskbar_autohide(true);
         SUPPRESS_ACTIVE.store(true, Ordering::SeqCst);
@@ -160,6 +174,7 @@ impl TaskbarGuard {
             set_native_taskbar_autohide(orig_autohide);
             cfg.save();
         }
+        cache_original_taskbar_autohide(None);
         self.active = false;
     }
 }
@@ -173,6 +188,20 @@ impl Drop for TaskbarGuard {
     }
 }
 
+/// Zero-allocation, lock-free emergency taskbar restoration safe to invoke from Rust panic hooks
+/// and Win32 SEH `SetUnhandledExceptionFilter` (never touches `DockConfig::load()`, `serde_json`,
+/// heap allocators, or logger mutexes!).
+pub fn restore_native_taskbar_lock_free() {
+    SUPPRESS_ACTIVE.store(false, Ordering::SeqCst);
+    TRAY_PEEK_ACTIVE.store(false, Ordering::SeqCst);
+    show_all_native_taskbars();
+    match CACHED_ORIG_AUTOHIDE.swap(0, Ordering::AcqRel) {
+        1 => set_native_taskbar_autohide(false),
+        2 => set_native_taskbar_autohide(true),
+        _ => {}
+    }
+}
+
 /// Static emergency/uninstall restore callable even without an active `TaskbarGuard`.
 pub fn restore_native_taskbar_from_saved_config() {
     SUPPRESS_ACTIVE.store(false, Ordering::SeqCst);
@@ -183,6 +212,7 @@ pub fn restore_native_taskbar_from_saved_config() {
         set_native_taskbar_autohide(orig);
         cfg.save();
     }
+    cache_original_taskbar_autohide(None);
 }
 
 /// Waits passively (0% CPU / 0% GPU / 0 COM / 0 SendMessage) during Windows logon until

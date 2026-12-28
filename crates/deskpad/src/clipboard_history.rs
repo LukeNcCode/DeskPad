@@ -286,7 +286,10 @@ pub struct ClipboardStore {
     pub entries: Vec<ClipboardEntry>,
     retention_days: u32,
     ignore_until: Option<Instant>,
+    load_failed_io: bool,
 }
+
+const MAX_CLIPBOARD_IMAGE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 impl ClipboardStore {
     pub fn default_root() -> PathBuf {
@@ -301,23 +304,35 @@ impl ClipboardStore {
     }
 
     pub fn load_from(root_dir: PathBuf, retention_days: u32) -> Self {
-        let _ = fs::create_dir_all(root_dir.join("images"));
+        let _ = win32_util::safe_create_dir_all(&root_dir.join("images"));
         let path = root_dir.join("history.json");
         let mut migrated_from_legacy = false;
+        let mut load_failed_io = false;
         let mut entries: Vec<ClipboardEntry> =
             match persistence::load_json_with_backup::<ClipboardDiskEnvelope>(&path) {
                 LoadOutcome::Loaded(ClipboardDiskEnvelope::Encrypted { dpapi_hex }) => {
-                    win32_util::decode_hex(&dpapi_hex)
+                    match win32_util::decode_hex(&dpapi_hex)
                         .and_then(|ct| win32_util::dpapi_unprotect(&ct))
                         .and_then(|pt| serde_json::from_slice::<ClipboardDiskFormat>(&pt).ok())
-                        .map(|d| d.entries)
-                        .unwrap_or_default()
+                    {
+                        Some(d) => d.entries,
+                        None => {
+                            crate::logger::log_warn(
+                                "clipboard",
+                                "DPAPI decrypt failed for history.json; inhibiting overwrite to preserve disk file",
+                            );
+                            load_failed_io = true;
+                            Vec::new()
+                        }
+                    }
                 }
                 LoadOutcome::Loaded(ClipboardDiskEnvelope::PlainLegacy(d)) => {
                     migrated_from_legacy = true;
                     d.entries
                 }
-                LoadOutcome::NotFound | LoadOutcome::Corrupt { .. } | LoadOutcome::IoError => {
+                LoadOutcome::NotFound | LoadOutcome::Corrupt { .. } => Vec::new(),
+                LoadOutcome::IoError => {
+                    load_failed_io = true;
                     Vec::new()
                 }
             };
@@ -347,11 +362,40 @@ impl ClipboardStore {
             entries,
             retention_days,
             ignore_until: None,
+            load_failed_io,
         };
-        if store.prune() || migrated_from_legacy {
-            store.save();
+        if !store.load_failed_io {
+            store.gc_orphan_images();
+            if store.prune() || migrated_from_legacy {
+                store.save();
+            }
         }
         store
+    }
+
+    fn gc_orphan_images(&self) {
+        let dir = self.images_dir();
+        if win32_util::has_reparse_point_in_ancestors(&dir) {
+            return;
+        }
+        let referenced: std::collections::HashSet<String> = self
+            .entries
+            .iter()
+            .filter_map(|e| e.image_file.as_deref().map(|s| s.to_ascii_lowercase()))
+            .collect();
+        let Ok(rd) = fs::read_dir(&dir) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if win32_util::has_reparse_point_under(&dir, &p) || p.is_dir() {
+                continue;
+            }
+            let fname = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if is_safe_image_filename(&fname) && !referenced.contains(&fname) {
+                let _ = fs::remove_file(&p);
+            }
+        }
     }
 
     pub fn retention_days(&self) -> u32 {
@@ -404,19 +448,30 @@ impl ClipboardStore {
     }
 
     pub fn save(&self) {
-        let _ = fs::create_dir_all(&self.root_dir);
+        if self.load_failed_io {
+            return;
+        }
+        if win32_util::safe_create_dir_all(&self.root_dir).is_err() {
+            return;
+        }
         let path = self.root_dir.join("history.json");
         let payload = ClipboardDiskFormat {
             entries: self.entries.clone(),
         };
-        if let Ok(json_bytes) = serde_json::to_vec(&payload) {
-            if let Some(ct) = win32_util::dpapi_protect(&json_bytes) {
+        if let Ok(mut json_bytes) = serde_json::to_vec(&payload) {
+            // Fail closed: NEVER silently downgrade clipboard secrets to plaintext on DPAPI failure!
+            let encrypted = win32_util::dpapi_protect(&json_bytes);
+            win32_util::zeroize_bytes(&mut json_bytes);
+            if let Some(ct) = encrypted {
                 let env = ClipboardDiskEnvelope::Encrypted {
                     dpapi_hex: win32_util::encode_hex(&ct),
                 };
                 let _ = persistence::atomic_write_json(&path, &env, false);
             } else {
-                let _ = persistence::atomic_write_bytes(&path, &json_bytes);
+                crate::logger::log_warn(
+                    "clipboard",
+                    "dpapi_protect failed; refusing plaintext fallback for history.json",
+                );
             }
         }
     }
@@ -438,11 +493,11 @@ impl ClipboardStore {
                     text.truncate(end);
                 }
                 let hash = image_codec::fnv1a_64(text.as_bytes());
-                if let Some(pos) = self
-                    .entries
-                    .iter()
-                    .position(|e| e.kind == ClipboardKind::Text && e.content_hash == hash)
-                {
+                if let Some(pos) = self.entries.iter().position(|e| {
+                    e.kind == ClipboardKind::Text
+                        && e.content_hash == hash
+                        && e.text.as_deref() == Some(text.as_str())
+                }) {
                     let mut item = self.entries.remove(pos);
                     item.created_unix = now;
                     if !source_app.is_empty() {
@@ -478,11 +533,11 @@ impl ClipboardStore {
                     .collect::<Vec<_>>()
                     .join("\n");
                 let hash = image_codec::fnv1a_64(joined.as_bytes());
-                if let Some(pos) = self
-                    .entries
-                    .iter()
-                    .position(|e| e.kind == ClipboardKind::Files && e.content_hash == hash)
-                {
+                if let Some(pos) = self.entries.iter().position(|e| {
+                    e.kind == ClipboardKind::Files
+                        && e.content_hash == hash
+                        && e.files == files
+                }) {
                     let mut item = self.entries.remove(pos);
                     item.created_unix = now;
                     if !source_app.is_empty() {
@@ -522,24 +577,20 @@ impl ClipboardStore {
                 if width == 0 || height == 0 || bgra.len() < expected_bytes {
                     return false;
                 }
-                let mut hash_input = Vec::with_capacity(8 + bgra.len().min(65536));
-                hash_input.extend_from_slice(&width.to_le_bytes());
-                hash_input.extend_from_slice(&height.to_le_bytes());
-                // Stride-sample across full image + include tail bytes to avoid stride collisions
-                let step = (expected_bytes / 16384).max(1);
-                let mut i = 0;
-                while i < expected_bytes {
-                    hash_input.push(bgra[i]);
-                    i += step;
-                }
-                let tail_start = expected_bytes.saturating_sub(256);
-                hash_input.extend_from_slice(&bgra[tail_start..expected_bytes]);
-                let hash = image_codec::fnv1a_64(&hash_input);
-                if let Some(pos) = self
-                    .entries
-                    .iter()
-                    .position(|e| e.kind == ClipboardKind::Image && e.content_hash == hash)
-                {
+                // Full-buffer cryptographic SHA-256 over dimensions + every pixel eliminates
+                // stride-sampling hash collisions (e.g. two screenshots differing only in an OTP code!).
+                let mut hash_buf = Vec::with_capacity(8 + expected_bytes);
+                hash_buf.extend_from_slice(&width.to_le_bytes());
+                hash_buf.extend_from_slice(&height.to_le_bytes());
+                hash_buf.extend_from_slice(&bgra[..expected_bytes]);
+                let sha_hex = crate::updater::sha256_hex(&hash_buf);
+                let hash = u64::from_str_radix(&sha_hex[..16], 16).unwrap_or(0);
+                if let Some(pos) = self.entries.iter().position(|e| {
+                    e.kind == ClipboardKind::Image
+                        && e.content_hash == hash
+                        && e.img_w == width
+                        && e.img_h == height
+                }) {
                     let mut item = self.entries.remove(pos);
                     item.created_unix = now;
                     if !source_app.is_empty() {
@@ -547,22 +598,28 @@ impl ClipboardStore {
                     }
                     self.entries.insert(0, item);
                 } else {
-                    let Some(png) = image_codec::encode_bgra_to_png(width, height, &bgra) else {
+                    let Some(mut png) = image_codec::encode_bgra_to_png(width, height, &bgra) else {
                         return false;
                     };
                     let id = next_entry_id(now);
                     let fname = format!("{}.png", id);
                     let img_dir = self.images_dir();
-                    let _ = fs::create_dir_all(&img_dir);
+                    if win32_util::safe_create_dir_all(&img_dir).is_err() {
+                        return false;
+                    }
                     let dest = img_dir.join(&fname);
-                    let disk_bytes = if let Some(enc) = win32_util::dpapi_protect(&png) {
-                        let mut out = Vec::with_capacity(DPAPI_IMAGE_MAGIC.len() + enc.len());
-                        out.extend_from_slice(DPAPI_IMAGE_MAGIC);
-                        out.extend_from_slice(&enc);
-                        out
-                    } else {
-                        png
+                    let Some(enc) = win32_util::dpapi_protect(&png) else {
+                        win32_util::zeroize_bytes(&mut png);
+                        crate::logger::log_warn(
+                            "clipboard",
+                            "dpapi_protect failed; refusing plaintext screenshot write",
+                        );
+                        return false;
                     };
+                    win32_util::zeroize_bytes(&mut png);
+                    let mut disk_bytes = Vec::with_capacity(DPAPI_IMAGE_MAGIC.len() + enc.len());
+                    disk_bytes.extend_from_slice(DPAPI_IMAGE_MAGIC);
+                    disk_bytes.extend_from_slice(&enc);
                     if persistence::atomic_write_bytes(&dest, &disk_bytes).is_err() {
                         return false;
                     }
@@ -631,10 +688,21 @@ impl ClipboardStore {
 
     pub fn load_entry_bgra(&self, entry: &ClipboardEntry) -> Option<(u32, u32, Vec<u8>)> {
         let path = self.image_path(entry)?;
-        let raw = fs::read(path).ok()?;
+        let meta = fs::metadata(&path).ok()?;
+        if meta.len() > MAX_CLIPBOARD_IMAGE_FILE_BYTES {
+            return None;
+        }
+        let raw = fs::read(&path).ok()?;
         let png_bytes = if raw.starts_with(DPAPI_IMAGE_MAGIC) {
             win32_util::dpapi_unprotect(&raw[DPAPI_IMAGE_MAGIC.len()..])?
         } else {
+            // Transparently migrate legacy plaintext `.png` archive to DPAPI-encrypted at rest
+            if let Some(enc) = win32_util::dpapi_protect(&raw) {
+                let mut disk_bytes = Vec::with_capacity(DPAPI_IMAGE_MAGIC.len() + enc.len());
+                disk_bytes.extend_from_slice(DPAPI_IMAGE_MAGIC);
+                disk_bytes.extend_from_slice(&enc);
+                let _ = persistence::atomic_write_bytes(&path, &disk_bytes);
+            }
             raw
         };
         image_codec::decode_png_to_bgra(&png_bytes)
@@ -2280,6 +2348,40 @@ mod tests {
         // Verify on-disk history.json is encrypted with DPAPI (plaintext secret not visible!)
         let disk_raw = fs::read_to_string(root.join("history.json")).unwrap();
         assert!(!disk_raw.contains("Hello DeskPad"), "clipboard history must be DPAPI-encrypted at rest");
+
+        // Regression M-04: Full SHA-256 distinguishes same-size images differing by a single pixel,
+        // and orphan PNGs inside `images/` are garbage-collected cleanly!
+        let img_a = vec![0x40u8; 64 * 64 * 4];
+        let mut img_b = img_a.clone();
+        // Flip a single pixel right in the middle (missed by coarse stride hashing!)
+        img_b[(32 * 64 + 31) * 4] = 0xFE;
+        assert!(store.record_payload(
+            ClipboardPayload::Image {
+                width: 64,
+                height: 64,
+                bgra: img_a.clone(),
+            },
+            "Snip".into()
+        ));
+        assert!(store.record_payload(
+            ClipboardPayload::Image {
+                width: 64,
+                height: 64,
+                bgra: img_b,
+            },
+            "Snip".into()
+        ));
+        let img_count = store
+            .entries
+            .iter()
+            .filter(|e| e.kind == ClipboardKind::Image)
+            .count();
+        assert_eq!(img_count, 2, "distinct same-dimension screenshots must not collide");
+
+        let orphan = root.join("images").join("orphan_999.png");
+        fs::write(&orphan, b"stale").unwrap();
+        let _reloaded_gc = ClipboardStore::load_from(root.clone(), 7);
+        assert!(!orphan.exists(), "orphan image file must be garbage-collected on load");
 
         let _ = fs::remove_dir_all(&root);
     }

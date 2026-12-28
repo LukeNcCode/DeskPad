@@ -26,7 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, SetCursor, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, WA_ACTIVE, WA_CLICKACTIVE, WA_INACTIVE,
     WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY,
-    WM_DWMCOMPOSITIONCHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
+    WM_DWMCOMPOSITIONCHANGED, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
     WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
     WM_SETCURSOR, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
@@ -905,6 +905,7 @@ impl StatusFlyoutInner {
         self.renderer
             .retain_icons(|k| k == "media:cover" || live_keys.contains(k));
         if self.is_open_kind(FlyoutKind::Tray) {
+            self.reposition_if_size_changed();
             self.request_render();
         }
     }
@@ -963,6 +964,7 @@ impl StatusFlyoutInner {
         mon_rect: RECT,
         dpi: f32,
     ) {
+        let switched_kind = self.kind != kind;
         self.kind = kind;
         self.anchor_edge = anchor_edge;
         self.anchor_screen_cx = anchor_screen_cx;
@@ -979,6 +981,10 @@ impl StatusFlyoutInner {
         self.wifi_pwd_reveal = false;
         if self.recording_hotkey.take().is_some() {
             self.push_settings_action(SettingsAction::SetHotkeyRecording(false));
+        }
+        if kind == FlyoutKind::Clock && (self.vis == FlyoutVis::Hidden || switched_kind) {
+            self.cal_year = self.status.year;
+            self.cal_month = self.status.month;
         }
         self.refresh_data();
         self.vol_spring.snap(if self.status.muted {
@@ -5615,6 +5621,21 @@ unsafe extern "system" fn flyout_wnd_proc(
                     f.on_key_down(VIRTUAL_KEY(wparam.0 as u16));
                 }
                 return LRESULT(0);
+            }
+            WM_KEYUP => {
+                // On Windows, PrintScreen (VK_SNAPSHOT) only delivers WM_KEYUP, never WM_KEYDOWN!
+                if VIRTUAL_KEY(wparam.0 as u16) == windows::Win32::UI::Input::KeyboardAndMouse::VK_SNAPSHOT {
+                    let is_rec = rc
+                        .try_borrow()
+                        .map(|f| f.recording_hotkey.is_some())
+                        .unwrap_or(false);
+                    if is_rec {
+                        if let Ok(mut f) = rc.try_borrow_mut() {
+                            f.on_key_down(windows::Win32::UI::Input::KeyboardAndMouse::VK_SNAPSHOT);
+                        }
+                        return LRESULT(0);
+                    }
+                }
             }
             WM_SYSKEYDOWN => {
                 let is_rec = rc

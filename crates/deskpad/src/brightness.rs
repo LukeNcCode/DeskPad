@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::core::{w, BSTR, PCWSTR, VARIANT};
@@ -15,12 +15,13 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Wmi::{
     IWbemClassObject, IWbemLocator, IWbemServices, WBEM_FLAG_FORWARD_ONLY,
-    WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_INFINITE, WbemLocator,
+    WBEM_FLAG_RETURN_IMMEDIATELY, WbemLocator,
 };
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 const RPC_C_AUTHN_WINNT: u32 = 10;
 const RPC_C_AUTHZ_NONE: u32 = 0;
+const WMI_NEXT_TIMEOUT_MS: i32 = 5_000;
 
 /// Posted to `dock_hwnd` whenever an async brightness query or set finishes.
 pub const WM_BRIGHTNESS_UPDATED: u32 = WM_APP + 50;
@@ -53,9 +54,17 @@ pub struct BrightnessSnapshot {
 static SNAPSHOT_CACHE: OnceLock<Mutex<BrightnessSnapshot>> = OnceLock::new();
 static REFRESH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static SETTER_RUNNING: AtomicBool = AtomicBool::new(false);
+static SETTER_GEN: AtomicU64 = AtomicU64::new(1);
 /// Encodes `(target_idx_plus_1 << 8) | percent` where `target_idx_plus_1 == 0` means "all monitors".
 /// `-1` means no pending write.
 static PENDING_SET: AtomicI32 = AtomicI32::new(-1);
+
+struct AtomicFlagGuard(&'static AtomicBool);
+impl Drop for AtomicFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 fn cache() -> &'static Mutex<BrightnessSnapshot> {
     SNAPSHOT_CACHE.get_or_init(|| Mutex::new(BrightnessSnapshot::default()))
@@ -70,6 +79,7 @@ pub fn get_cached_snapshot() -> BrightnessSnapshot {
 
 /// Immediately updates the cached brightness percentage for snappy optimistic UI while WMI/DDC runs.
 pub fn optimistic_update(target_idx: Option<usize>, percent: u8) -> BrightnessSnapshot {
+    SETTER_GEN.fetch_add(1, Ordering::SeqCst);
     let pct = percent.min(100);
     if let Ok(mut g) = cache().lock() {
         match target_idx {
@@ -101,13 +111,26 @@ pub fn request_async_refresh(notify_hwnd: HWND) {
     {
         return;
     }
+    let gen_before = SETTER_GEN.load(Ordering::Acquire);
     let raw_hwnd = notify_hwnd.0 as isize;
     std::thread::spawn(move || {
+        let _guard = AtomicFlagGuard(&REFRESH_IN_FLIGHT);
         let snap = query_brightness_sync();
+        let setter_busy = SETTER_GEN.load(Ordering::Acquire) != gen_before
+            || SETTER_RUNNING.load(Ordering::Acquire)
+            || PENDING_SET.load(Ordering::Acquire) >= 0;
         if let Ok(mut g) = cache().lock() {
-            *g = snap;
+            if !setter_busy {
+                *g = snap;
+            } else if g.monitors.is_empty() && !snap.monitors.is_empty() {
+                let keep_pct = g.percent;
+                *g = snap;
+                g.percent = keep_pct;
+                for m in &mut g.monitors {
+                    m.percent = keep_pct;
+                }
+            }
         }
-        REFRESH_IN_FLIGHT.store(false, Ordering::Release);
         post_updated(raw_hwnd);
     });
 }
@@ -129,6 +152,7 @@ pub fn set_brightness_async(target_idx: Option<usize>, percent: u8, notify_hwnd:
     }
     let raw_hwnd = notify_hwnd.0 as isize;
     std::thread::spawn(move || {
+        let mut guard = Some(AtomicFlagGuard(&SETTER_RUNNING));
         loop {
             loop {
                 let job = PENDING_SET.swap(-1, Ordering::SeqCst);
@@ -168,7 +192,7 @@ pub fn set_brightness_async(target_idx: Option<usize>, percent: u8, notify_hwnd:
                     }
                 }
             }
-            SETTER_RUNNING.store(false, Ordering::SeqCst);
+            drop(guard.take());
             // Re-enter cleanly in-place if a fresh slider drag arrived right before clearing
             // `SETTER_RUNNING` — NEVER clobber `PENDING_SET` or `SNAPSHOT_CACHE` with a stale value!
             if PENDING_SET.load(Ordering::SeqCst) >= 0
@@ -176,6 +200,7 @@ pub fn set_brightness_async(target_idx: Option<usize>, percent: u8, notify_hwnd:
                     .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
             {
+                guard = Some(AtomicFlagGuard(&SETTER_RUNNING));
                 continue;
             }
             break;
@@ -310,7 +335,7 @@ fn query_wmi_brightness() -> Vec<(String, String, u8)> {
                 loop {
                     let mut objs: [Option<IWbemClassObject>; 1] = [None];
                     let mut returned = 0u32;
-                    if en.Next(WBEM_INFINITE, &mut objs, &mut returned).is_err() || returned == 0 {
+                    if en.Next(WMI_NEXT_TIMEOUT_MS, &mut objs, &mut returned).is_err() || returned == 0 {
                         break;
                     }
                     if let Some(obj) = objs[0].take() {
@@ -341,7 +366,7 @@ fn query_wmi_brightness() -> Vec<(String, String, u8)> {
                 loop {
                     let mut objs: [Option<IWbemClassObject>; 1] = [None];
                     let mut returned = 0u32;
-                    let hr = enumerator.Next(WBEM_INFINITE, &mut objs, &mut returned);
+                    let hr = enumerator.Next(WMI_NEXT_TIMEOUT_MS, &mut objs, &mut returned);
                     if hr.is_err() || returned == 0 {
                         break;
                     }

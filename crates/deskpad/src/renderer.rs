@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use windows::core::{w, Interface};
 use windows::Foundation::Numerics::Matrix3x2;
@@ -105,6 +106,9 @@ pub struct Renderer {
     pub width_px: u32,
     pub height_px: u32,
     pub dpi: f32,
+    needs_recreate: bool,
+    last_recreate_attempt: Option<Instant>,
+    reset_since_last_draw: bool,
 }
 
 impl Renderer {
@@ -237,6 +241,9 @@ impl Renderer {
                 width_px: w,
                 height_px: h,
                 dpi,
+                needs_recreate: false,
+                last_recreate_attempt: None,
+                reset_since_last_draw: false,
             };
             renderer.bind_swapchain_target()?;
             Ok(renderer)
@@ -398,6 +405,9 @@ impl Renderer {
                 width_px: w,
                 height_px: h,
                 dpi,
+                needs_recreate: false,
+                last_recreate_attempt: None,
+                reset_since_last_draw: false,
             };
             renderer.bind_swapchain_target()?;
             Ok(renderer)
@@ -419,7 +429,23 @@ impl Renderer {
     pub fn resize(&mut self, width_px: u32, height_px: u32, dpi: f32) -> windows::core::Result<()> {
         let w = width_px.max(64);
         let h = height_px.max(64);
+        let dpi = if dpi.is_finite() {
+            dpi.clamp(48.0, 480.0)
+        } else {
+            96.0
+        };
         self.dpi = dpi;
+        if self.needs_recreate {
+            self.width_px = w;
+            self.height_px = h;
+            if self.try_recreate_with_backoff() {
+                self.reset_since_last_draw = true;
+                return Ok(());
+            }
+            return Err(windows::core::Error::from(
+                windows::Win32::Foundation::E_FAIL,
+            ));
+        }
         unsafe {
             self.ctx.SetDpi(dpi, dpi);
         }
@@ -441,10 +467,12 @@ impl Renderer {
                 DXGI_SWAP_CHAIN_FLAG(0),
             ) {
                 let code = e.code().0 as u32;
-                if matches!(code, 0x8899_000C | 0x887A_0005 | 0x887A_0007 | 0x887A_0006) {
+                if is_device_lost_hr(code) {
                     self.width_px = w;
                     self.height_px = h;
-                    if self.recreate_device() {
+                    self.needs_recreate = true;
+                    if self.try_recreate_with_backoff() {
+                        self.reset_since_last_draw = true;
                         return Ok(());
                     }
                     return Err(e);
@@ -754,6 +782,14 @@ impl Renderer {
 
     pub fn ensure_icon(&mut self, id: &str, pixels: &IconPixels) -> Option<&ID2D1Bitmap1> {
         if !self.icon_bitmaps.contains_key(id) {
+            if pixels.width == 0 || pixels.height == 0 {
+                return None;
+            }
+            let stride = pixels.width.checked_mul(4)?;
+            let needed = (stride as usize).checked_mul(pixels.height as usize)?;
+            if pixels.bgra.len() < needed {
+                return None;
+            }
             let props = D2D1_BITMAP_PROPERTIES1 {
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -765,13 +801,17 @@ impl Renderer {
                 ..Default::default()
             };
             unsafe {
+                let max_dim = self.ctx.GetMaximumBitmapSize();
+                if max_dim > 0 && (pixels.width > max_dim || pixels.height > max_dim) {
+                    return None;
+                }
                 if let Ok(bmp) = self.ctx.CreateBitmap(
                     D2D_SIZE_U {
                         width: pixels.width,
                         height: pixels.height,
                     },
                     Some(pixels.bgra.as_ptr() as *const _),
-                    pixels.width * 4,
+                    stride,
                     &props,
                 ) {
                     self.icon_bitmaps.insert(id.to_string(), bmp);
@@ -834,14 +874,22 @@ impl Renderer {
     /// Ends the frame and presents via `IDXGISwapChain1::Present1` with optional `dirty_px_rects`
     /// so Windows DWM only re-composites the tiny modified icon tiles instead of all 4.1M pixels!
     pub fn end_frame_dirty(&mut self, dirty_px_rects: &[RECT]) -> bool {
-        let mut needs_recreate = false;
+        let reset_by_resize = std::mem::take(&mut self.reset_since_last_draw);
+        if self.needs_recreate || self.target_bitmap.is_none() {
+            unsafe {
+                let _ = self.ctx.EndDraw(None, None);
+            }
+            self.needs_recreate = true;
+            return self.try_recreate_with_backoff();
+        }
+        let mut device_lost = false;
         unsafe {
             if let Err(e) = self.ctx.EndDraw(None, None) {
                 if is_device_lost_hr(e.code().0 as u32) {
-                    needs_recreate = true;
+                    device_lost = true;
                 }
             }
-            if !needs_recreate {
+            if !device_lost {
                 let hr = if dirty_px_rects.is_empty() {
                     self.swap_chain.Present(0, DXGI_PRESENT(0))
                 } else {
@@ -876,17 +924,34 @@ impl Renderer {
                     }
                 };
                 if is_device_lost_hr(hr.0 as u32) {
-                    needs_recreate = true;
+                    device_lost = true;
                 }
             }
         }
-        if needs_recreate {
-            return self.recreate_device();
+        if device_lost {
+            self.needs_recreate = true;
+            return self.try_recreate_with_backoff();
         }
-        false
+        reset_by_resize
+    }
+
+    fn try_recreate_with_backoff(&mut self) -> bool {
+        if let Some(last) = self.last_recreate_attempt {
+            if last.elapsed() < Duration::from_millis(250) {
+                return false;
+            }
+        }
+        self.last_recreate_attempt = Some(Instant::now());
+        if self.recreate_device() {
+            true
+        } else {
+            self.needs_recreate = true;
+            false
+        }
     }
 
     fn recreate_device(&mut self) -> bool {
+        self.needs_recreate = true;
         // Release old DirectComposition tree FIRST so CreateTargetForHwnd succeeds cleanly
         self.blur_effect = None;
         self.icon_bitmaps.clear();
@@ -910,9 +975,8 @@ impl Renderer {
         }
         self.dcomp_device = None;
 
-        // Use `SharedGpuContext::new()` so recovery pins to the primary display adapter on
-        // Optimus/hybrid laptops instead of falling back to adapter 0!
-        if let Ok(fresh_shared) = SharedGpuContext::new() {
+        // Reuse a single healthy recovered `SharedGpuContext` across all UI windows on TDR!
+        if let Ok(fresh_shared) = SharedGpuContext::acquire_recovered(&self._d3d_device) {
             if let Ok(fresh) = Self::new_with_shared(
                 &fresh_shared,
                 self.hwnd,

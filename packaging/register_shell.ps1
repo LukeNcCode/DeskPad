@@ -2,24 +2,26 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$InstallDir,
     [switch]$EnableAutoStart,
-    [switch]$SkipContextMenu
+    [switch]$SkipContextMenu,
+    [switch]$SkipHkcuRun
 )
 
-$ErrorActionPreference = "SilentlyContinue"
+$ErrorActionPreference = "Continue"
 
+$InstallDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
 $manifest = Join-Path $InstallDir "AppxManifest.xml"
 $exe = Join-Path $InstallDir "deskpad.exe"
 
 if (-not $SkipContextMenu) {
     # Remove previous sparse package registration if upgrading
-    $oldPkg = Get-AppxPackage -Name "DeskPad.Launchpad"
+    $oldPkg = Get-AppxPackage -Name "DeskPad.Launchpad" -ErrorAction SilentlyContinue
     if ($oldPkg) {
-        Remove-AppxPackage -Package $oldPkg.PackageFullName
+        Remove-AppxPackage -Package $oldPkg.PackageFullName -ErrorAction SilentlyContinue
         Start-Sleep -Milliseconds 300
     }
 
-    if (Test-Path $manifest) {
-        Add-AppxPackage -Register $manifest -ExternalLocation $InstallDir -ForceApplicationShutdown
+    if (Test-Path -LiteralPath $manifest) {
+        Add-AppxPackage -Register $manifest -ExternalLocation $InstallDir -ForceApplicationShutdown -ErrorAction SilentlyContinue
         # Notify Explorer shell so the modern right-click menu refreshes immediately
         try {
             Add-Type -TypeDefinition @"
@@ -35,18 +37,21 @@ public static class DeskPadShellNotify {
     }
 }
 
-if ($EnableAutoStart -and (Test-Path $exe)) {
-    # Prefer the zero-delay Task Scheduler logon task (bypasses Windows 11 ~10s HKCU\Run throttle).
-    # If the scheduled task is installed, remove legacy HKCU\Run so DeskPad starts cleanly once at t=0.
-    $hasFastTask = $false
-    try {
-        $null = Get-ScheduledTask -TaskName "DeskPadAutoStart" -ErrorAction Stop
-        $hasFastTask = $true
-    } catch {}
+if ($EnableAutoStart -and (Test-Path -LiteralPath $exe)) {
+    # When Inno Setup already installed the fast scheduled task (`-SkipHkcuRun`), clean up any
+    # legacy HKCU\Run entry directly without calling `Get-ScheduledTask` (which can fail with
+    # Access Denied under non-admin `runasoriginaluser` and cause duplicate logon launches!).
+    $hasFastTask = [bool]$SkipHkcuRun
+    if (-not $hasFastTask) {
+        try {
+            $null = Get-ScheduledTask -TaskName "DeskPadAutoStart" -ErrorAction Stop
+            $hasFastTask = $true
+        } catch {}
+    }
 
     if ($hasFastTask) {
         Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "DeskPad" -ErrorAction SilentlyContinue
     } else {
-        Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "DeskPad" -Value "`"$exe`" --silent"
+        Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "DeskPad" -Value "`"$exe`" --silent" -ErrorAction SilentlyContinue
     }
 }

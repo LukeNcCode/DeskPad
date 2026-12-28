@@ -11,7 +11,7 @@ use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM, MOVEFILE_COPY_ALLOWED, MOVEFILE_WRITE_THROUGH,
     MOVE_FILE_FLAGS, MoveFileExW,
 };
-use windows::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
 use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
@@ -29,6 +29,8 @@ pub struct VaultState {
     /// into DeskPad's Launchpad vault so Desktop stays clean like macOS.
     #[serde(default = "default_true")]
     pub auto_collect_new: bool,
+    #[serde(skip)]
+    pub load_failed_io: bool,
 }
 
 fn default_true() -> bool {
@@ -40,6 +42,7 @@ impl Default for VaultState {
         Self {
             collected: false,
             auto_collect_new: true,
+            load_failed_io: false,
         }
     }
 }
@@ -91,8 +94,8 @@ fn load_original_layout() -> DesktopLayout {
 }
 
 pub fn ensure_vault_dirs() {
-    let _ = fs::create_dir_all(vault_user_dir());
-    let _ = fs::create_dir_all(vault_public_dir());
+    let _ = win32_util::safe_create_dir_all(&vault_user_dir());
+    let _ = win32_util::safe_create_dir_all(&vault_public_dir());
 }
 
 impl VaultState {
@@ -100,13 +103,18 @@ impl VaultState {
         ensure_vault_dirs();
         match persistence::load_json_with_backup::<VaultState>(&state_path()) {
             LoadOutcome::Loaded(s) => s,
-            LoadOutcome::NotFound | LoadOutcome::Corrupt { .. } | LoadOutcome::IoError => {
-                Self::default()
-            }
+            LoadOutcome::NotFound | LoadOutcome::Corrupt { .. } => Self::default(),
+            LoadOutcome::IoError => Self {
+                load_failed_io: true,
+                ..Self::default()
+            },
         }
     }
 
     pub fn save(&self) {
+        if self.load_failed_io {
+            return;
+        }
         ensure_vault_dirs();
         let _ = persistence::atomic_write_json(&state_path(), self, true);
     }
@@ -163,7 +171,7 @@ fn is_safe_public_restore_entry(path: &Path) -> bool {
 }
 
 fn is_managed_vault_or_desktop_dir(dir: &Path) -> bool {
-    if win32_util::is_reparse_point(dir) {
+    if win32_util::has_reparse_point_in_ancestors(dir) {
         return false;
     }
     let target = norm_dir_key(dir);
@@ -175,6 +183,44 @@ fn is_managed_vault_or_desktop_dir(dir: &Path) -> bool {
         allowed.push(norm_dir_key(&p));
     }
     allowed.iter().any(|a| a == &target)
+}
+
+fn is_vault_dir(dir: &Path) -> bool {
+    let target = norm_dir_key(dir);
+    target == norm_dir_key(&vault_user_dir()) || target == norm_dir_key(&vault_public_dir())
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn SetNamedSecurityInfoW(
+        p_object_name: *mut u16,
+        object_type: u32,
+        security_info: u32,
+        psid_owner: *mut std::ffi::c_void,
+        psid_group: *mut std::ffi::c_void,
+        p_dacl: *mut std::ffi::c_void,
+        p_sacl: *mut std::ffi::c_void,
+    ) -> u32;
+}
+
+/// Resets NTFS DACL inheritance on files moved into `C:\Users\Public\Desktop` so they inherit
+/// Admin-protected Public Desktop ACLs instead of preserving a Medium-IL user-writable ACL.
+fn reset_inherited_dacl(path: &Path) {
+    const SE_FILE_OBJECT: u32 = 1;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const UNPROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x2000_0000;
+    let mut wide = win32_util::path_to_wide(path);
+    unsafe {
+        let _ = SetNamedSecurityInfoW(
+            wide.as_mut_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+    }
 }
 
 fn is_public_desktop_dir(dir: &Path) -> bool {
@@ -382,18 +428,31 @@ pub fn prepare_uninstall_restore() {
 }
 
 pub fn run_move_shortcuts_command(src: &Path, dst: &Path) {
-    if !is_managed_vault_or_desktop_dir(src) || !is_managed_vault_or_desktop_dir(dst) {
+    // `--move-shortcuts` is strictly Desktop -> Vault (never into Public Desktop!)
+    if !is_managed_vault_or_desktop_dir(src)
+        || !is_managed_vault_or_desktop_dir(dst)
+        || is_public_desktop_dir(dst)
+        || !is_vault_dir(dst)
+    {
         return;
     }
-    let _ = fs::create_dir_all(dst);
+    if win32_util::safe_create_dir_all(dst).is_err() {
+        return;
+    }
     let _ = move_matching_entries(src, dst, true, false);
 }
 
 pub fn run_move_dir_command(src: &Path, dst: &Path) {
-    if !is_managed_vault_or_desktop_dir(src) || !is_managed_vault_or_desktop_dir(dst) {
+    // `--move-dir` is strictly Vault -> Desktop restoration
+    if !is_managed_vault_or_desktop_dir(src)
+        || !is_managed_vault_or_desktop_dir(dst)
+        || !is_vault_dir(src)
+    {
         return;
     }
-    let _ = fs::create_dir_all(dst);
+    if win32_util::safe_create_dir_all(dst).is_err() {
+        return;
+    }
     let _ = move_matching_entries(src, dst, false, false);
 }
 
@@ -403,14 +462,16 @@ pub fn run_move_file_command(src_file: &Path, dst_dir: &Path) {
     };
     if !is_managed_vault_or_desktop_dir(src_parent)
         || !is_managed_vault_or_desktop_dir(dst_dir)
-        || win32_util::is_reparse_point(src_file)
+        || win32_util::has_reparse_point_in_ancestors(src_file)
     {
         return;
     }
     if is_public_desktop_dir(dst_dir) && !is_safe_public_restore_entry(src_file) {
         return;
     }
-    let _ = fs::create_dir_all(dst_dir);
+    if win32_util::safe_create_dir_all(dst_dir).is_err() {
+        return;
+    }
     let _ = move_single_file(src_file, dst_dir);
 }
 
@@ -431,6 +492,25 @@ fn has_any_entries(dir: &Path) -> bool {
     })
 }
 
+fn should_move_entry(
+    path: &Path,
+    file_name_lower: &str,
+    only_app_shortcuts: bool,
+    dst_is_public: bool,
+) -> bool {
+    // Unconditionally enforce Public Desktop restore allowlist (never bypassed by `only_app_shortcuts`!)
+    if dst_is_public && !is_safe_public_restore_entry(path) {
+        return false;
+    }
+    if only_app_shortcuts {
+        is_collectable_app_shortcut(path)
+    } else if !dst_is_public {
+        !(file_name_lower == "desktop.ini" || file_name_lower == "thumbs.db" || path.is_dir())
+    } else {
+        true
+    }
+}
+
 fn move_matching_entries(
     src_dir: &Path,
     dst_dir: &Path,
@@ -438,13 +518,12 @@ fn move_matching_entries(
     stop_on_access_denied: bool,
 ) -> Vec<String> {
     let mut moved = Vec::new();
-    if win32_util::is_reparse_point(src_dir) || win32_util::is_reparse_point(dst_dir) {
+    if win32_util::has_reparse_point_in_ancestors(src_dir)
+        || win32_util::has_reparse_point_in_ancestors(dst_dir)
+    {
         return moved;
     }
-    if fs::create_dir_all(dst_dir).is_err() {
-        return moved;
-    }
-    if win32_util::is_reparse_point(dst_dir) {
+    if win32_util::safe_create_dir_all(dst_dir).is_err() {
         return moved;
     }
     let dst_is_public = is_public_desktop_dir(dst_dir);
@@ -453,22 +532,12 @@ fn move_matching_entries(
     };
     for entry in rd.flatten() {
         let path = entry.path();
-        if win32_util::is_reparse_point(&path) {
+        if win32_util::has_reparse_point_under(src_dir, &path) {
             continue;
         }
-        if only_app_shortcuts {
-            if !is_collectable_app_shortcut(&path) {
-                continue;
-            }
-        } else if dst_is_public {
-            if !is_safe_public_restore_entry(&path) {
-                continue;
-            }
-        } else {
-            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if name == "desktop.ini" || name == "thumbs.db" || path.is_dir() {
-                continue;
-            }
+        let name_lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if !should_move_entry(&path, &name_lower, only_app_shortcuts, dst_is_public) {
+            continue;
         }
         match move_single_file(&path, dst_dir) {
             Ok(name) => moved.push(name),
@@ -488,9 +557,9 @@ fn move_public_shortcuts_with_elevation(src_dir: &Path, dst_dir: &Path) {
         return;
     }
     let _ = run_elevated_self_args(&format!(
-        "--move-shortcuts \"{}\" \"{}\"",
-        src_dir.display(),
-        dst_dir.display()
+        "--move-shortcuts {} {}",
+        shortcuts::quote_windows_arg(&src_dir.to_string_lossy()),
+        shortcuts::quote_windows_arg(&dst_dir.to_string_lossy()),
     ));
 }
 
@@ -513,9 +582,9 @@ fn restore_public_with_elevation(src_dir: &Path, dst_dir: &Path) -> Vec<String> 
         return moved;
     }
     if run_elevated_self_args(&format!(
-        "--move-dir \"{}\" \"{}\"",
-        src_dir.display(),
-        dst_dir.display()
+        "--move-dir {} {}",
+        shortcuts::quote_windows_arg(&src_dir.to_string_lossy()),
+        shortcuts::quote_windows_arg(&dst_dir.to_string_lossy()),
     )) {
         return expected;
     }
@@ -542,16 +611,23 @@ fn run_elevated_self_args(params: &str) -> bool {
         if ShellExecuteExW(&mut sei).is_err() {
             return false;
         }
+        let mut ok = true;
         if !sei.hProcess.is_invalid() {
             let _ = WaitForSingleObject(sei.hProcess, INFINITE);
+            let mut exit_code: u32 = 1;
+            if GetExitCodeProcess(sei.hProcess, &mut exit_code).is_ok() {
+                ok = exit_code == 0;
+            }
             let _ = CloseHandle(sei.hProcess);
         }
-        true
+        ok
     }
 }
 
 fn move_single_file(src: &Path, dst_dir: &Path) -> Result<String, u32> {
-    if win32_util::is_reparse_point(src) || win32_util::is_reparse_point(dst_dir) {
+    if win32_util::has_reparse_point_in_ancestors(src)
+        || win32_util::has_reparse_point_in_ancestors(dst_dir)
+    {
         return Err(ERROR_ACCESS_DENIED.0);
     }
     let fname = src.file_name().ok_or(1u32)?;
@@ -567,9 +643,13 @@ fn move_single_file(src: &Path, dst_dir: &Path) -> Result<String, u32> {
 
     let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
     let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let dst_is_public = is_public_desktop_dir(dst_dir);
 
     unsafe {
         if MoveFileExW(PCWSTR(src_w.as_ptr()), PCWSTR(dst_w.as_ptr()), MOVE_FILE_FLAGS(0)).is_ok() {
+            if dst_is_public {
+                reset_inherited_dacl(&dst);
+            }
             return Ok(final_name);
         }
         let err = windows::Win32::Foundation::GetLastError().0;
@@ -581,6 +661,9 @@ fn move_single_file(src: &Path, dst_dir: &Path) -> Result<String, u32> {
             )
             .is_ok()
         {
+            if dst_is_public {
+                reset_inherited_dacl(&dst);
+            }
             return Ok(final_name);
         }
         Err(err)
@@ -660,6 +743,35 @@ mod tests {
         // 3. Unrelated non-desktop path stays untouched
         let other = base.join("ProgramFiles").join("geek.exe");
         assert_eq!(resolve_live_path_in_dirs(&other, &dirs), other);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn public_desktop_restore_rejects_exe_even_when_only_app_shortcuts_is_true() {
+        let base = std::env::temp_dir().join(format!(
+            "deskpad_vault_public_whitelist_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let evil_exe = base.join("Evil.exe");
+        let app_url = base.join("App.url");
+        let notes = base.join("notes.txt");
+        fs::write(&evil_exe, "mz").unwrap();
+        fs::write(&app_url, "[InternetShortcut]\nURL=https://example.com").unwrap();
+        fs::write(&notes, "doc").unwrap();
+
+        // Regression H-09: dst_is_public=true MUST reject .exe even when only_app_shortcuts=true!
+        assert!(!should_move_entry(&evil_exe, "evil.exe", true, true));
+        assert!(!should_move_entry(&evil_exe, "evil.exe", false, true));
+        assert!(should_move_entry(&app_url, "app.url", true, true));
+        assert!(should_move_entry(&app_url, "app.url", false, true));
+        assert!(!should_move_entry(&notes, "notes.txt", true, true));
+        assert!(!should_move_entry(&notes, "notes.txt", false, true));
+        // Collecting from user Desktop into Vault (dst_is_public=false) still allows .exe
+        assert!(should_move_entry(&evil_exe, "evil.exe", true, false));
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -24,6 +24,8 @@ pub struct AppConfig {
     /// Default web search engine when Launchpad finds no matching local app ("bing" | "baidu" | "google").
     #[serde(default = "default_search_engine")]
     pub web_search_engine: String,
+    #[serde(skip)]
+    pub load_failed_io: bool,
 }
 
 fn default_search_engine() -> String {
@@ -38,6 +40,7 @@ impl Default for AppConfig {
             pinned_system_apps: Vec::new(),
             hidden_items: Vec::new(),
             web_search_engine: default_search_engine(),
+            load_failed_io: false,
         }
     }
 }
@@ -54,13 +57,18 @@ impl AppConfig {
         let path = Self::config_path();
         match load_json_with_backup::<AppConfig>(&path) {
             LoadOutcome::Loaded(cfg) => cfg,
-            LoadOutcome::NotFound | LoadOutcome::Corrupt { .. } | LoadOutcome::IoError => {
-                Self::default()
-            }
+            LoadOutcome::NotFound | LoadOutcome::Corrupt { .. } => Self::default(),
+            LoadOutcome::IoError => Self {
+                load_failed_io: true,
+                ..Self::default()
+            },
         }
     }
 
     pub fn save(&self) {
+        if self.load_failed_io {
+            return;
+        }
         let path = Self::config_path();
         let _ = atomic_write_json(&path, self, true);
     }

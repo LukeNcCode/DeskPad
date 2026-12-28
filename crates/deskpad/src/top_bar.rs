@@ -443,6 +443,18 @@ impl TopMenuBar {
         }
     }
 
+    pub fn recover_after_wake(&mut self) {
+        if let Ok(mut b) = self.inner.try_borrow_mut() {
+            b.recover_after_wake();
+        }
+    }
+
+    pub fn refresh_upper_monitor_flag(&mut self) {
+        if let Ok(mut b) = self.inner.try_borrow_mut() {
+            b.refresh_upper_monitor_flag();
+        }
+    }
+
     pub fn update_monitor(&mut self, mon_rect: RECT, dpi: f32) {
         if let Ok(mut b) = self.inner.try_borrow_mut() {
             b.update_monitor(mon_rect, dpi);
@@ -697,6 +709,14 @@ impl TopMenuBarInner {
         self.mon_rect.top - offset
     }
 
+    fn window_top_y_px(&self) -> i32 {
+        if self.has_upper_monitor {
+            self.mon_rect.top
+        } else {
+            self.current_slide_y_px()
+        }
+    }
+
     fn apply_slide_window_pos(&mut self) {
         if !self.visible {
             return;
@@ -773,20 +793,58 @@ impl TopMenuBarInner {
         }
     }
 
-    /// Re-registers the top AppBar & re-asserts TopMost Z-order after Explorer finishes early boot
-    /// or restarts (`TaskbarCreated`).
+    /// Re-registers the top AppBar & re-asserts TopMost Z-order after Explorer restarts (`TaskbarCreated`).
+    /// Always issues `ABM_REMOVE` first so even if Explorer kept a stale AppBar entry, `ABM_NEW`
+    /// succeeds cleanly instead of returning `FALSE` and leaking the top work-area reservation!
     pub fn on_explorer_restarted(&mut self) {
         if !self.enabled {
             return;
         }
-        self.appbar_registered = false;
         if self.register_appbar {
+            self.unregister_top_appbar();
             self.register_top_appbar();
         }
         apply_dwm_topbar_glass(self.hwnd, self.light_theme);
         self.sync_visibility();
         if self.visible && !self.suppressed_for_launchpad {
             self.render_frame();
+        }
+    }
+
+    /// Lightweight self-healing after sleep/wake or lock/unlock (Explorer did NOT restart):
+    /// preserves existing AppBar registration and re-applies position/glass without breaking `ABM_NEW`.
+    pub fn recover_after_wake(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        self.refresh_upper_monitor_flag();
+        if self.register_appbar {
+            if self.appbar_registered {
+                self.set_appbar_pos();
+            } else {
+                self.register_top_appbar();
+            }
+        }
+        apply_dwm_topbar_glass(self.hwnd, self.light_theme);
+        self.sync_visibility();
+        if self.visible && !self.suppressed_for_launchpad {
+            self.render_frame();
+        }
+    }
+
+    pub fn refresh_upper_monitor_flag(&mut self) {
+        let now_upper = monitor_has_display_above(self.mon_rect);
+        if now_upper != self.has_upper_monitor {
+            self.has_upper_monitor = now_upper;
+            if !now_upper {
+                self.renderer.set_visual_slide(0.0, 1.0);
+                unsafe {
+                    let _ = windows::Win32::Graphics::Gdi::SetWindowRgn(self.hwnd, None, true);
+                }
+            }
+            if self.visible {
+                self.apply_slide_window_pos();
+            }
         }
     }
 
@@ -1121,6 +1179,10 @@ impl TopMenuBarInner {
                     self.render_frame();
                 }
                 self.ensure_topmost();
+                // Finish any interrupted fullscreen retract animation cleanly!
+                if self.is_fullscreen_auto_hide_active() && !self.fs_revealed && self.slide.pos > 0.005 {
+                    self.start_anim_timer();
+                }
             }
         }
     }
@@ -1169,7 +1231,7 @@ impl TopMenuBarInner {
         unsafe {
             if show {
                 let w_px = (self.mon_rect.right - self.mon_rect.left).max(320);
-                let y_px = self.current_slide_y_px();
+                let y_px = self.window_top_y_px();
                 self.last_window_y = y_px;
                 let _ = SetWindowPos(
                     self.hwnd,
@@ -1180,6 +1242,9 @@ impl TopMenuBarInner {
                     self.bar_height_px,
                     SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
+                if self.has_upper_monitor {
+                    self.apply_slide_window_pos();
+                }
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                 apply_dwm_topbar_glass(self.hwnd, self.light_theme);
                 self.render_frame();
@@ -1382,7 +1447,7 @@ impl TopMenuBarInner {
                 SWP_NOACTIVATE
             };
             let y_px = if self.is_fullscreen_auto_hide_active() {
-                self.current_slide_y_px()
+                self.window_top_y_px()
             } else {
                 self.mon_rect.top
             };
@@ -1399,9 +1464,11 @@ impl TopMenuBarInner {
     }
 
     fn unregister_top_appbar(&mut self) {
-        if !self.appbar_registered {
+        if !self.register_appbar || self.hwnd.is_invalid() {
+            self.appbar_registered = false;
             return;
         }
+        // Unconditionally send `ABM_REMOVE` (safe no-op if not registered) so work area is NEVER leaked!
         self.appbar_registered = false;
         unsafe {
             let mut abd = APPBARDATA {

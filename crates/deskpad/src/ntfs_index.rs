@@ -210,32 +210,39 @@ fn is_safe_path_segment(seg: &str) -> bool {
 }
 
 fn atomic_replace_file(src: &Path, dst: &Path) -> bool {
-    if win32_util::is_reparse_point(src) || win32_util::is_reparse_point(dst) {
+    if win32_util::has_reparse_point_in_ancestors(src)
+        || win32_util::has_reparse_point_in_ancestors(dst)
+    {
         return false;
     }
     let src_w = win32_util::path_to_wide(src);
     let dst_w = win32_util::path_to_wide(dst);
-    unsafe {
-        MoveFileExW(
-            PCWSTR(src_w.as_ptr()),
-            PCWSTR(dst_w.as_ptr()),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-        .is_ok()
+    let delays = [20u64, 40, 80, 120, 200];
+    for attempt in 0..=delays.len() {
+        let ok = unsafe {
+            MoveFileExW(
+                PCWSTR(src_w.as_ptr()),
+                PCWSTR(dst_w.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+            .is_ok()
+        };
+        if ok {
+            return true;
+        }
+        if attempt < delays.len() {
+            std::thread::sleep(Duration::from_millis(delays[attempt]));
+        }
     }
+    false
 }
 
 impl MappedNtfsIndex {
     pub fn open(path: &Path) -> Option<Self> {
         // Reject symlinks/reparse points and non-fixed drives (prevents EXCEPTION_IN_PAGE_ERROR
         // crashes on network/removable storage and arbitrary file mmap redirects).
-        if win32_util::is_reparse_point(path) || !is_on_local_fixed_drive(path) {
+        if win32_util::has_reparse_point_in_ancestors(path) || !is_on_local_fixed_drive(path) {
             return None;
-        }
-        if let Some(parent) = path.parent() {
-            if win32_util::is_reparse_point(parent) {
-                return None;
-            }
         }
         let wide: Vec<u16> = path
             .as_os_str()
@@ -832,6 +839,9 @@ impl FileIndexManager {
                                 mgr.entry_count.store(cnt, Ordering::Relaxed);
                                 mgr.status
                                     .store(IndexStatus::Ready as u8, Ordering::Release);
+                            } else {
+                                mgr.status
+                                    .store(IndexStatus::Failed as u8, Ordering::Release);
                             }
                         }
                     }
@@ -914,13 +924,19 @@ fn spawn_index_sync_child(cache_path: &Path, staging_path: &Path) -> i32 {
 // ==================== OUT-OF-PROCESS BUILDER (`deskpad.exe --index-sync`) ====================
 
 /// Entry point for the short-lived child helper `deskpad.exe --index-sync <cache> <staging>`.
-/// Runs completely outside resident `deskpad.exe`, checks NTFS USN journal (~5ms fast exit when no
-/// creates/renames/deletes occurred), or builds a pruned compact V2 binary cache and exits so the
-/// OS kernel reclaims 100% of builder RAM instantaneously!
-pub fn run_index_sync_command(cache_path: &Path, staging_path: &Path) -> i32 {
+/// Always enforces the canonical DeskPad index cache & staging paths (ignoring untrusted arbitrary
+/// CLI paths when elevated), checks NTFS USN journal (~5ms fast exit), or builds a compact V2 cache.
+pub fn run_index_sync_command(_cache_path: &Path, _staging_path: &Path) -> i32 {
+    let cache_path = default_cache_path();
+    let staging_path = default_staging_path();
+    if win32_util::has_reparse_point_in_ancestors(&cache_path)
+        || win32_util::has_reparse_point_in_ancestors(&staging_path)
+    {
+        return EXIT_CODE_FAILED;
+    }
     // 1. Fast check: if valid V2 cache exists and no files were created/deleted/renamed on any
     //    local NTFS drive since `saved_next_usn`, exit immediately in ~5ms with ZERO disk write!
-    if let Some(cached_vols) = read_v2_volumes(cache_path) {
+    if let Some(cached_vols) = read_v2_volumes(&cache_path) {
         match check_volumes_need_rebuild(&cached_vols) {
             Ok(false) => return EXIT_CODE_UNCHANGED,
             Ok(true) => {}
@@ -935,7 +951,7 @@ pub fn run_index_sync_command(cache_path: &Path, staging_path: &Path) -> i32 {
         Err(true) => return EXIT_CODE_NOT_ELEVATED,
         Err(false) => return EXIT_CODE_FAILED,
     };
-    match builder.write_v2_file(staging_path) {
+    match builder.write_v2_file(&staging_path) {
         Ok(()) => EXIT_CODE_UPDATED,
         Err(_) => EXIT_CODE_FAILED,
     }
@@ -1309,11 +1325,31 @@ impl CompactV2Builder {
 
     fn write_v2_file(&self, path: &Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
+            win32_util::safe_create_dir_all(parent)?;
         }
-        let tmp = path.with_extension("v2tmp");
+        if win32_util::has_reparse_point_in_ancestors(path) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing to write index through reparse point",
+            ));
+        }
+        let stem = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "file_index".to_string());
+        let tmp = path.with_file_name(format!("{}.{}.v2tmp", stem, std::process::id()));
+        if win32_util::is_reparse_point(&tmp) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing to overwrite reparse-point temp file",
+            ));
+        }
+        let _ = fs::remove_file(&tmp);
         {
-            let file = File::create(&tmp)?;
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
             let mut w = BufWriter::with_capacity(256 * 1024, file);
 
             let vols_end = HEADER_BYTES + self.volumes.len() * VOL_REC_BYTES;
@@ -1719,9 +1755,9 @@ fn is_ephemeral_temp_filename(name: &str) -> bool {
         || ends_with_case_insensitive(lower_end, b".pf", true)
         || ends_with_case_insensitive(lower_end, b".wal", true)
         || ends_with_case_insensitive(lower_end, b"-journal", true)
+        || ends_with_case_insensitive(lower_end, b".v2tmp", true)
         || name.eq_ignore_ascii_case("file_index.bin")
         || name.eq_ignore_ascii_case("file_index.new.bin")
-        || name.eq_ignore_ascii_case("file_index.v2tmp")
 }
 
 #[inline]
@@ -2044,5 +2080,15 @@ mod tests {
         assert!(!is_safe_path_segment("ads.txt:Zone.Identifier"));
         assert!(!is_safe_path_segment("evil\"arg"));
         assert!(!is_safe_path_segment("nul\0byte"));
+    }
+
+    #[test]
+    fn ephemeral_temp_filter_ignores_staging_v2tmp_files() {
+        assert!(is_ephemeral_temp_filename("file_index.new.v2tmp"));
+        assert!(is_ephemeral_temp_filename("file_index.new.bin.1234.v2tmp"));
+        assert!(is_ephemeral_temp_filename("FILE_INDEX.V2TMP"));
+        assert!(is_ephemeral_temp_filename("file_index.bin"));
+        assert!(is_ephemeral_temp_filename("file_index.new.bin"));
+        assert!(!is_ephemeral_temp_filename("report.pdf"));
     }
 }

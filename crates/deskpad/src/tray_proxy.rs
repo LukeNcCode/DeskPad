@@ -1,6 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -178,12 +178,16 @@ impl BlinkTracker {
     }
 }
 
+const MAX_PENDING_ALERTS: usize = 64;
+
 #[derive(Default)]
 struct TrayStore {
     items: HashMap<TrayIconId, TrayIconItem>,
     last_anchor_rects: HashMap<TrayIconId, RECT>,
     blink_trackers: HashMap<TrayIconId, BlinkTracker>,
     last_icon_hashes: HashMap<TrayIconId, u64>,
+    /// Tracks icons whose background exe fallback extraction is currently in flight (prevents thread spam!).
+    fallback_icon_in_flight: HashSet<TrayIconId>,
     /// Rate-limits targeted single-HWND `TaskbarCreated` replay requests when we catch an
     /// icon via `NIM_MODIFY` whose initial `NIM_ADD` (and `callback_msg`) happened before DeskPad.
     replay_requested_at: HashMap<isize, Instant>,
@@ -236,12 +240,14 @@ struct TrayProxyInner {
     proxy_hwnd: HWND,
     child_notify_hwnd: HWND,
     real_explorer_tray: AtomicIsize,
+    real_explorer_pid: AtomicU32,
     notify_hwnd: HWND,
     store: Arc<Mutex<TrayStore>>,
-    pending_fallback_icons: Arc<Mutex<Vec<(TrayIconId, IconPixels)>>>,
+    pending_fallback_icons: Arc<Mutex<Vec<(TrayIconId, Option<IconPixels>)>>>,
     last_self_broadcast: Mutex<Option<Instant>>,
     own_pid: u32,
     in_forward: AtomicBool,
+    in_copy_data: AtomicBool,
     taskbar_created_msg: u32,
 }
 
@@ -316,16 +322,25 @@ impl TrayProxy {
             let _ = ChangeWindowMessageFilterEx(proxy_hwnd, WM_COPYDATA, MSGFLT_ALLOW, None);
             let _ = ChangeWindowMessageFilterEx(proxy_hwnd, WM_COMMAND, MSGFLT_ALLOW, None);
 
+            let real_explorer_pid = if !real_explorer_tray.is_invalid() {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(real_explorer_tray, Some(&mut pid));
+                pid
+            } else {
+                0
+            };
             let inner = Arc::new(TrayProxyInner {
                 proxy_hwnd,
                 child_notify_hwnd,
                 real_explorer_tray: AtomicIsize::new(real_explorer_tray.0 as isize),
+                real_explorer_pid: AtomicU32::new(real_explorer_pid),
                 notify_hwnd,
                 store: Arc::new(Mutex::new(TrayStore::default())),
                 pending_fallback_icons: Arc::new(Mutex::new(Vec::new())),
                 last_self_broadcast: Mutex::new(None),
                 own_pid,
                 in_forward: AtomicBool::new(false),
+                in_copy_data: AtomicBool::new(false),
                 taskbar_created_msg,
             });
 
@@ -394,23 +409,54 @@ impl TrayProxyInner {
 
     #[inline]
     fn set_explorer_tray_hwnd(&self, h: HWND) {
+        let pid = if !h.is_invalid() {
+            let mut p = 0u32;
+            unsafe {
+                GetWindowThreadProcessId(h, Some(&mut p));
+            }
+            p
+        } else {
+            0
+        };
         self.real_explorer_tray.store(h.0 as isize, Ordering::Release);
+        self.real_explorer_pid.store(pid, Ordering::Release);
     }
 
-    fn sync_explorer_props(&self) {
+    /// Validates that `hwnd` is still a live foreign `Shell_TrayWnd` owned by the expected PID
+    /// (prevents forwarding messages to an unrelated window after HWND reuse on Explorer crash!).
+    fn is_valid_explorer_tray(&self, hwnd: HWND) -> bool {
+        if hwnd.is_invalid() || hwnd == self.proxy_hwnd {
+            return false;
+        }
         unsafe {
-            let mut tray = self.explorer_tray_hwnd();
-            if tray.is_invalid() || !IsWindow(tray).as_bool() {
-                if let Some(h) = find_explorer_shell_tray(self.own_pid) {
-                    if h != self.proxy_hwnd {
-                        self.set_explorer_tray_hwnd(h);
-                        tray = h;
-                    }
-                }
+            if !IsWindow(hwnd).as_bool() {
+                return false;
             }
-            if tray.is_invalid() || !IsWindow(tray).as_bool() {
-                return;
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 || pid == self.own_pid {
+                return false;
             }
+            let expected_pid = self.real_explorer_pid.load(Ordering::Acquire);
+            if expected_pid != 0 && pid != expected_pid {
+                return false;
+            }
+            let mut cls = [0u16; 32];
+            let len = GetClassNameW(hwnd, &mut cls) as usize;
+            len == 13 && String::from_utf16_lossy(&cls[..len]) == "Shell_TrayWnd"
+        }
+    }
+
+    fn clear_mirrored_props(&self) {
+        unsafe {
+            for &prop in MIRRORED_TRAY_PROPS {
+                let _ = RemovePropW(self.proxy_hwnd, prop);
+            }
+        }
+    }
+
+    fn mirror_props_from(&self, tray: HWND) {
+        unsafe {
             for &prop in MIRRORED_TRAY_PROPS {
                 let val = GetPropW(tray, prop);
                 if !val.is_invalid() {
@@ -419,6 +465,31 @@ impl TrayProxyInner {
                     let _ = RemovePropW(self.proxy_hwnd, prop);
                 }
             }
+        }
+    }
+
+    /// Resolves and caches real Explorer's `Shell_TrayWnd`, syncing mirrored properties on new
+    /// binding and clearing stale properties if Explorer has exited.
+    fn resolve_explorer_tray(&self) -> Option<HWND> {
+        let cached = self.explorer_tray_hwnd();
+        if self.is_valid_explorer_tray(cached) {
+            return Some(cached);
+        }
+        if let Some(h) = find_explorer_shell_tray(self.own_pid) {
+            if h != self.proxy_hwnd {
+                self.set_explorer_tray_hwnd(h);
+                self.mirror_props_from(h);
+                return Some(h);
+            }
+        }
+        self.set_explorer_tray_hwnd(HWND::default());
+        self.clear_mirrored_props();
+        None
+    }
+
+    fn sync_explorer_props(&self) {
+        if let Some(tray) = self.resolve_explorer_tray() {
+            self.mirror_props_from(tray);
         }
     }
 
@@ -443,29 +514,41 @@ impl TrayProxyInner {
             if was_stolen {
                 self.ensure_topmost();
             }
-            let tray = self.explorer_tray_hwnd();
-            if GetPropW(self.proxy_hwnd, w!("TaskbandHWND")).is_invalid()
-                && !tray.is_invalid()
-                && IsWindow(tray).as_bool()
-            {
-                for &prop in MIRRORED_TRAY_PROPS {
-                    let val = GetPropW(tray, prop);
-                    if !val.is_invalid() {
-                        let _ = SetPropW(self.proxy_hwnd, prop, val);
-                    }
-                }
+            let tb_prop = GetPropW(self.proxy_hwnd, w!("TaskbandHWND"));
+            let tb_stale = tb_prop.is_invalid() || !IsWindow(HWND(tb_prop.0)).as_bool();
+            if tb_stale {
+                self.sync_explorer_props();
             }
             was_stolen
         }
     }
 
+    fn explorer_identity_changed(&self) -> bool {
+        let cached = self.explorer_tray_hwnd();
+        if !self.is_valid_explorer_tray(cached) {
+            return true;
+        }
+        if let Some(live) = find_explorer_shell_tray(self.own_pid) {
+            if live != cached {
+                return true;
+            }
+        }
+        false
+    }
+
     fn is_self_broadcast_active(&self) -> bool {
-        self.last_self_broadcast
+        let within_window = self
+            .last_self_broadcast
             .lock()
             .ok()
             .and_then(|g| *g)
             .map(|t| t.elapsed() < Duration::from_millis(2000))
-            .unwrap_or(false)
+            .unwrap_or(false);
+        if !within_window {
+            return false;
+        }
+        // Never swallow a genuine Explorer crash+restart that happened during our 2s discovery window!
+        !self.explorer_identity_changed()
     }
 
     fn request_refresh(&self) {
@@ -489,9 +572,12 @@ impl TrayProxyInner {
         if let Some(h) = find_explorer_shell_tray(self.own_pid) {
             if h != self.proxy_hwnd {
                 self.set_explorer_tray_hwnd(h);
+                self.mirror_props_from(h);
             }
+        } else {
+            self.set_explorer_tray_hwnd(HWND::default());
+            self.clear_mirrored_props();
         }
-        self.sync_explorer_props();
         self.ensure_topmost();
     }
 
@@ -509,12 +595,14 @@ impl TrayProxyInner {
                 ref mut last_anchor_rects,
                 ref mut blink_trackers,
                 ref mut last_icon_hashes,
+                ref mut fallback_icon_in_flight,
                 ref mut replay_requested_at,
                 ..
             } = *st;
             last_anchor_rects.retain(|k, _| items.contains_key(k));
             blink_trackers.retain(|k, _| items.contains_key(k));
             last_icon_hashes.retain(|k, _| items.contains_key(k));
+            fallback_icon_in_flight.retain(|k| items.contains_key(k));
             replay_requested_at.retain(|&h, _| unsafe { IsWindow(HWND(h as *mut _)).as_bool() });
         }
         changed
@@ -561,7 +649,11 @@ impl TrayProxyInner {
             .unwrap_or_default();
         if !ready.is_empty() {
             if let Ok(mut st) = self.store.lock() {
-                for (icon_key, px) in ready {
+                for (icon_key, maybe_px) in ready {
+                    st.fallback_icon_in_flight.remove(&icon_key);
+                    let Some(px) = maybe_px else {
+                        continue;
+                    };
                     let next_ver = st.next_icon_ver.wrapping_add(1).max(1);
                     let mut bumped = false;
                     if let Some(entry) = st.items.get_mut(&icon_key) {
@@ -712,6 +804,21 @@ impl TrayProxyInner {
     }
 
     fn handle_copy_data(&self, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if self
+            .in_copy_data
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return LRESULT(0);
+        }
+        struct CopyDataGuard<'a>(&'a AtomicBool);
+        impl Drop for CopyDataGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _guard = CopyDataGuard(&self.in_copy_data);
+
         let mut handled_rect_reply: Option<LRESULT> = None;
         let mut parsed_nim: Option<u32> = None;
 
@@ -740,11 +847,16 @@ impl TrayProxyInner {
                 }
             }
 
-            // Always forward transparently to real Explorer Shell_TrayWnd so native state stays 100% synced!
+            // If we already answered a read-only `Shell_NotifyIconGetRect` query (`dwData=3`),
+            // return our reply directly without needlessly waking Explorer!
+            if let Some(reply) = handled_rect_reply {
+                return reply;
+            }
+
+            // Always forward transparently to verified real Explorer Shell_TrayWnd so native state stays synced!
             let mut fwd_res = 0usize;
             let mut fwd_sent = false;
-            let tray = self.explorer_tray_hwnd();
-            if !tray.is_invalid() && IsWindow(tray).as_bool() {
+            if let Some(tray) = self.resolve_explorer_tray() {
                 fwd_sent = SendMessageTimeoutW(
                     tray,
                     WM_COPYDATA,
@@ -755,20 +867,6 @@ impl TrayProxyInner {
                     Some(&mut fwd_res),
                 )
                 .0 != 0;
-            } else if let Some(h) = find_explorer_shell_tray(self.own_pid) {
-                if h != self.proxy_hwnd {
-                    self.set_explorer_tray_hwnd(h);
-                    fwd_sent = SendMessageTimeoutW(
-                        h,
-                        WM_COPYDATA,
-                        wparam,
-                        lparam,
-                        SMTO_ABORTIFHUNG,
-                        80,
-                        Some(&mut fwd_res),
-                    )
-                    .0 != 0;
-                }
             }
 
             // During DeskPad's own discovery `TaskbarCreated` broadcast, real Explorer never crashed
@@ -776,15 +874,14 @@ impl TrayProxyInner {
             // `NIM_ADD` replay (apps that don't `NIM_DELETE` first). Return 1 (TRUE) so those apps
             // don't treat DeskPad's discovery refresh as a fatal `Shell_NotifyIcon(NIM_ADD)` error!
             // Also return 1 if Explorer temporarily timed out on a valid tray packet we captured.
-            if handled_rect_reply.is_none()
-                && fwd_res == 0
+            if fwd_res == 0
                 && parsed_nim == Some(NIM_ADD)
                 && (self.is_self_broadcast_active() || !fwd_sent)
             {
                 fwd_res = 1;
             }
 
-            handled_rect_reply.unwrap_or(LRESULT(fwd_res as isize))
+            LRESULT(fwd_res as isize)
         }
     }
 
@@ -876,6 +973,7 @@ impl TrayProxyInner {
                         st.last_anchor_rects.remove(&del_key);
                         st.blink_trackers.remove(&del_key);
                         st.last_icon_hashes.remove(&del_key);
+                        st.fallback_icon_in_flight.remove(&del_key);
                         changed = true;
                     }
                 }
@@ -1111,7 +1209,17 @@ impl TrayProxyInner {
                         }
                     }
 
+                    if let Some((icon_key, _)) = async_fallback_icon_req.as_ref() {
+                        if !st.fallback_icon_in_flight.insert(*icon_key) {
+                            async_fallback_icon_req = None;
+                        }
+                    }
+
                     if alert_triggered_here && !alert_snapshot.3 {
+                        if st.pending_alerts.len() >= MAX_PENDING_ALERTS {
+                            let excess = st.pending_alerts.len() + 1 - MAX_PENDING_ALERTS;
+                            st.pending_alerts.drain(0..excess);
+                        }
                         st.pending_alerts.push(TrayAlertEvent {
                             id: alert_snapshot.0,
                             pin_key: alert_snapshot.1,
@@ -1130,26 +1238,50 @@ impl TrayProxyInner {
         if let Some((icon_key, exe_path)) = async_fallback_icon_req {
             let pending_q = Arc::clone(&self.pending_fallback_icons);
             let notify_raw = self.notify_hwnd.0 as isize;
-            std::thread::spawn(move || {
-                let _com = crate::win32_util::ComGuard::init_sta();
-                let px = icon_loader::load_shortcut_icon(
-                    &exe_path,
-                    &IconSource::TargetPath(exe_path.clone()),
-                );
-                if let Ok(mut q) = pending_q.lock() {
-                    q.push((icon_key, px));
-                }
-                if notify_raw != 0 {
-                    unsafe {
-                        let _ = PostMessageW(
-                            HWND(notify_raw as *mut _),
-                            WM_TRAY_ICONS_CHANGED,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
+            if std::thread::Builder::new()
+                .name("deskpad-tray-fallback-icon".to_string())
+                .spawn(move || {
+                    struct FallbackDone {
+                        q: Arc<Mutex<Vec<(TrayIconId, Option<IconPixels>)>>>,
+                        key: TrayIconId,
+                        result: Option<IconPixels>,
+                        notify_raw: isize,
                     }
+                    impl Drop for FallbackDone {
+                        fn drop(&mut self) {
+                            if let Ok(mut q) = self.q.lock() {
+                                q.push((self.key, self.result.take()));
+                            }
+                            if self.notify_raw != 0 {
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        HWND(self.notify_raw as *mut _),
+                                        WM_TRAY_ICONS_CHANGED,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    let mut done = FallbackDone {
+                        q: pending_q,
+                        key: icon_key,
+                        result: None,
+                        notify_raw,
+                    };
+                    let _com = crate::win32_util::ComGuard::init_sta();
+                    done.result = Some(icon_loader::load_shortcut_icon(
+                        &exe_path,
+                        &IconSource::TargetPath(exe_path.clone()),
+                    ));
+                })
+                .is_err()
+            {
+                if let Ok(mut st) = self.store.lock() {
+                    st.fallback_icon_in_flight.remove(&icon_key);
                 }
-            });
+            }
         }
 
         if let Some(target) = request_single_hwnd_replay {
@@ -1200,19 +1332,9 @@ impl TrayProxyInner {
         let _guard = ForwardGuard(&self.in_forward);
 
         unsafe {
-            let mut tray = self.explorer_tray_hwnd();
-            if tray.is_invalid() || !IsWindow(tray).as_bool() {
-                if let Some(h) = find_explorer_shell_tray(self.own_pid) {
-                    if h != self.proxy_hwnd {
-                        self.set_explorer_tray_hwnd(h);
-                        self.sync_explorer_props();
-                        tray = h;
-                    }
-                }
-            }
-            if tray.is_invalid() || !IsWindow(tray).as_bool() {
+            let Some(tray) = self.resolve_explorer_tray() else {
                 return LRESULT(0);
-            }
+            };
             let mut fwd_res = 0usize;
             let _ = SendMessageTimeoutW(
                 tray,
@@ -1259,21 +1381,26 @@ unsafe extern "system" fn child_def_wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
+#[inline]
+fn is_forwardable_shell_msg(msg: u32) -> bool {
+    msg == WM_COMMAND || (msg >= WM_USER && msg < WM_APP)
+}
+
 unsafe extern "system" fn proxy_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg != WM_COPYDATA && msg != WM_COMMAND && msg < WM_USER {
+    // Only forward `WM_COPYDATA`, `WM_COMMAND`, and private `Shell_TrayWnd` `WM_USER..WM_APP`
+    // messages. NEVER re-forward `0xC000..=0xFFFF` registered broadcasts (`TaskbarButtonCreated`,
+    // `SHELLHOOK`, etc.) which Windows already delivers to Explorer directly!
+    if msg != WM_COPYDATA && !is_forwardable_shell_msg(msg) {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
     if let Some(proxy) = crate::win32_util::clone_wnd_arc::<TrayProxyInner>(hwnd) {
         if msg == WM_COPYDATA {
             return proxy.handle_copy_data(wparam, lparam);
-        }
-        if proxy.taskbar_created_msg != 0 && msg == proxy.taskbar_created_msg {
-            return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
         return proxy.forward_shell_message(msg, wparam, lparam);
     }
@@ -1810,6 +1937,14 @@ mod tests {
             guid: Some(g),
         });
         assert!(proxy.inner.store.lock().unwrap().items.is_empty());
+
+        // Regression H-18: only WM_COMMAND and WM_USER..WM_APP are forwardable; never WM_APP or >=0xC000 broadcasts!
+        assert!(is_forwardable_shell_msg(WM_COMMAND));
+        assert!(is_forwardable_shell_msg(WM_USER));
+        assert!(is_forwardable_shell_msg(WM_USER + 100));
+        assert!(!is_forwardable_shell_msg(WM_APP));
+        assert!(!is_forwardable_shell_msg(0xC001));
+        assert!(!is_forwardable_shell_msg(0xFFFF));
     }
 
     #[test]
