@@ -33,6 +33,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Verify Inno Setup script UTF-8 BOM
+        id: bom
         shell: pwsh
         run: |
           $issPath = (Resolve-Path "packaging/DeskPad.iss").Path
@@ -44,18 +45,22 @@ jobs:
           Write-Host "packaging/DeskPad.iss UTF-8 BOM verified."
 
       - name: Test release & GitHub helper scripts
+        id: scripts
         shell: pwsh
         run: python -m unittest discover -s .github/scripts -p "test_*.py" -v
 
       - name: Check workspace and tests (warnings denied)
+        id: check
         shell: pwsh
         run: cargo check --workspace --tests
 
       - name: Test deskpad_shell crate
+        id: shell_test
         shell: pwsh
         run: cargo test -p deskpad_shell -- --test-threads=1
 
       - name: Run headless-compatible unit tests
+        id: deskpad_test
         shell: pwsh
         run: |
           cargo test -p deskpad -- --test-threads=1 `
@@ -66,3 +71,18 @@ jobs:
             --skip itaskbarlist3_hrinit_and_progress_succeed_with_tray_proxy_at_zrank_1 `
             --skip enumerates_live_apps_folder_quickly_and_filters_noise `
             --skip resolves_explorer_shell_dispatch_for_unelevated_app_launch
+
+      - name: Notify Feishu on PR CI completion
+        if: always() && github.event_name == 'pull_request'
+        continue-on-error: true
+        shell: pwsh
+        env:
+          FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
+          FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
+          FEISHU_CHAT_ID: ${{ secrets.FEISHU_CHAT_ID }}
+          STEP_BOM_OUTCOME: ${{ steps.bom.outcome }}
+          STEP_SCRIPTS_OUTCOME: ${{ steps.scripts.outcome }}
+          STEP_CHECK_OUTCOME: ${{ steps.check.outcome }}
+          STEP_SHELL_OUTCOME: ${{ steps.shell_test.outcome }}
+          STEP_DESKPAD_OUTCOME: ${{ steps.deskpad_test.outcome }}
+        run: python .github/scripts/ci_status_to_feishu.py

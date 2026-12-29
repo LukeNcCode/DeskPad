@@ -360,10 +360,10 @@ class TestPrepareRelease(unittest.TestCase):
         )
         raw_trusted = _json.dumps(card_trusted, ensure_ascii=False)
         self.assertIn("quick_approve_pr", raw_trusted)
-        self.assertIn("quick_merge_pr", raw_trusted)
+        self.assertIn("check_pr_ci", raw_trusted)
+        self.assertNotIn("quick_merge_pr", raw_trusted)  # merge waits until CI passes!
         self.assertIn("免审一键 Approve", raw_trusted)
-        self.assertIn("一键合并", raw_trusted)
-        self.assertIn("合并并发版", raw_trusted)
+        self.assertIn("查看 CI 进度", raw_trusted)
 
         ext_risk = RiskReport(
             level="medium", flags=(), trusted_author=False, author_association="NONE", requires_human_release=True
@@ -384,7 +384,47 @@ class TestPrepareRelease(unittest.TestCase):
         )
         raw_ext = _json.dumps(card_ext, ensure_ascii=False)
         self.assertNotIn("quick_approve_pr", raw_ext)
-        self.assertNotIn("quick_merge_pr", raw_ext)
+        self.assertIn("check_pr_ci", raw_ext)
+
+    def test_ci_completion_card_exposes_merge_only_on_success_and_trusted_author(self) -> None:
+        import json as _json
+        import ci_status_to_feishu
+
+        ok_card = ci_status_to_feishu.build_ci_completion_card(
+            repo="LukeNcCode/DeskPad",
+            pr_number=11,
+            title="fix(release): ci notify",
+            author="LukeNcCode",
+            head_ref="fix/release",
+            base_ref="main",
+            head_sha="abc1234",
+            pr_url="https://github.com/LukeNcCode/DeskPad/pull/11",
+            run_url="https://github.com/LukeNcCode/DeskPad/actions/runs/1",
+            overall_ok=True,
+            step_outcomes=[("DeskPad.iss BOM", "success"), ("cargo test", "success")],
+            trusted_quick_merge=True,
+        )
+        self.assertEqual(ok_card["header"]["template"], "green")
+        ok_raw = _json.dumps(ok_card, ensure_ascii=False)
+        self.assertIn("quick_merge_pr", ok_raw)
+        self.assertIn("合并并打包发版", ok_raw)
+
+        fail_card = ci_status_to_feishu.build_ci_completion_card(
+            repo="LukeNcCode/DeskPad",
+            pr_number=11,
+            title="fix(release): ci notify",
+            author="LukeNcCode",
+            head_ref="fix/release",
+            base_ref="main",
+            head_sha="abc1234",
+            pr_url="https://github.com/LukeNcCode/DeskPad/pull/11",
+            run_url="https://github.com/LukeNcCode/DeskPad/actions/runs/1",
+            overall_ok=False,
+            step_outcomes=[("DeskPad.iss BOM", "success"), ("cargo check", "failure")],
+            trusted_quick_merge=True,
+        )
+        self.assertEqual(fail_card["header"]["template"], "red")
+        self.assertNotIn("quick_merge_pr", _json.dumps(fail_card, ensure_ascii=False))
 
 
 if __name__ == "__main__":

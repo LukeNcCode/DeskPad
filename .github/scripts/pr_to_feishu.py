@@ -103,6 +103,7 @@ def build_feishu_pr_incoming_card(
                 f"**作者**：`@{author}`（`{risk.author_association}`）\n"
                 f"**分支**：`{head_ref}` → `{base_ref}`（`{head_sha[:7] if head_sha else 'HEAD'}`）\n"
                 f"**变更规模**：`{total_files}` 个文件（`+{additions}` / `-{deletions}`）\n"
+                f"**CI 状态**：⏳ Build & Test (Windows) 云端质检运行中（完成后自动发卡通知）\n"
                 f"**安全评级**：{badge}{risk_note}"
             ),
         },
@@ -134,7 +135,8 @@ def build_feishu_pr_incoming_card(
                 },
             }
         )
-        # Only expose 1-click skip-AI buttons for trusted authors (owner/collaborator/member) with non-high risk.
+        # Only expose 1-click skip-AI Approve for trusted authors (owner/collaborator/member) with non-high risk.
+        # Merge buttons are intentionally offered AFTER CI completes so clicks never hit 405 "CI in progress".
         if risk.trusted_author and risk.level != "high":
             row1.append(
                 {
@@ -149,34 +151,18 @@ def build_feishu_pr_incoming_card(
                     },
                 }
             )
-            row1.append(
-                {
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "⚡ 一键合并"},
-                    "type": "default",
-                    "value": {
-                        "action": "quick_merge_pr",
-                        "pr_number": pr_number,
-                        "repo": repo,
-                        "head_sha": head_sha,
-                        "release": False,
-                    },
-                }
-            )
-            row1.append(
-                {
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "📦 合并并发版"},
-                    "type": "default",
-                    "value": {
-                        "action": "quick_merge_pr",
-                        "pr_number": pr_number,
-                        "repo": repo,
-                        "head_sha": head_sha,
-                        "release": True,
-                    },
-                }
-            )
+        row1.append(
+            {
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": "🔄 查看 CI 进度"},
+                "type": "default",
+                "value": {
+                    "action": "check_pr_ci",
+                    "pr_number": pr_number,
+                    "repo": repo,
+                },
+            }
+        )
         row2.append(
             {
                 "tag": "button",
@@ -209,7 +195,7 @@ def build_feishu_pr_incoming_card(
             "elements": [
                 {
                     "tag": "plain_text",
-                    "content": "点「用我的 AI 审核 PR」由点击者 AI 只读审查；可信成员的简单 PR 也可直接点「一键通过并合并 / 直接合并并发版」免审直通（仍需 GitHub CI 全绿才会合并）。",
+                    "content": "点「查看 CI 进度」可实时看当前质检步骤；Build & Test (Windows) 跑完后本群会自动推送绿卡并提供一键合并按钮。",
                 }
             ],
         }
