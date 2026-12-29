@@ -418,13 +418,38 @@ class TestPrepareRelease(unittest.TestCase):
             base_ref="main",
             head_sha="abc1234",
             pr_url="https://github.com/LukeNcCode/DeskPad/pull/11",
-            run_url="https://github.com/LukeNcCode/DeskPad/actions/runs/1",
+            run_url="https://github.com/LukeNcCode/DeskPad/actions/runs/998877",
             overall_ok=False,
             step_outcomes=[("DeskPad.iss BOM", "success"), ("cargo check", "failure")],
             trusted_quick_merge=True,
+            run_id="998877",
         )
         self.assertEqual(fail_card["header"]["template"], "red")
-        self.assertNotIn("quick_merge_pr", _json.dumps(fail_card, ensure_ascii=False))
+        fail_raw = _json.dumps(fail_card, ensure_ascii=False)
+        self.assertNotIn("quick_merge_pr", fail_raw)
+        self.assertIn("fix_pr_ci", fail_raw)
+        self.assertIn("派 AI 修复 CI", fail_raw)
+        self.assertIn("998877", fail_raw)
+
+        # Untrusted external PR failure MUST NOT expose automated AI fix button
+        ext_fail_card = ci_status_to_feishu.build_ci_completion_card(
+            repo="LukeNcCode/DeskPad",
+            pr_number=12,
+            title="feat: external",
+            author="stranger",
+            head_ref="feat/ext",
+            base_ref="main",
+            head_sha="def5678",
+            pr_url="https://github.com/LukeNcCode/DeskPad/pull/12",
+            run_url="https://github.com/LukeNcCode/DeskPad/actions/runs/998878",
+            overall_ok=False,
+            step_outcomes=[("cargo check", "failure")],
+            trusted_quick_merge=False,
+            run_id="998878",
+        )
+        ext_fail_raw = _json.dumps(ext_fail_card, ensure_ascii=False)
+        self.assertNotIn("fix_pr_ci", ext_fail_raw)
+        self.assertNotIn("quick_merge_pr", ext_fail_raw)
 
 
 if __name__ == "__main__":

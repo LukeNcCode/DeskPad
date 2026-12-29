@@ -42,6 +42,7 @@ def build_ci_completion_card(
     overall_ok: bool,
     step_outcomes: list[tuple[str, str]],
     trusted_quick_merge: bool = False,
+    run_id: str = "",
 ) -> dict[str, Any]:
     template = "green" if overall_ok else "red"
     header_title = (
@@ -100,6 +101,29 @@ def build_ci_completion_card(
                     },
                 }
             )
+    elif trusted_quick_merge:
+        failed_steps = [
+            label
+            for label, outcome in step_outcomes
+            if outcome and outcome not in ("success", "skipped")
+        ][:8]
+        run_id_int = int(run_id) if str(run_id).strip().isdigit() else 0
+        row1.append(
+            {
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": "🔧 派 AI 修复 CI"},
+                "type": "primary",
+                "value": {
+                    "action": "fix_pr_ci",
+                    "pr_number": pr_number,
+                    "repo": repo,
+                    "head_sha": head_sha,
+                    "run_id": run_id_int,
+                    "run_url": run_url,
+                    "failed_steps": failed_steps,
+                },
+            }
+        )
 
     row2: list[dict[str, Any]] = []
     if run_url:
@@ -107,7 +131,7 @@ def build_ci_completion_card(
             {
                 "tag": "button",
                 "text": {"tag": "plain_text", "content": "⚙️ 查看 CI 日志" if overall_ok else "⚙️ 查看失败日志"},
-                "type": "default" if overall_ok else "primary",
+                "type": "default" if (overall_ok or row1) else "primary",
                 "url": run_url,
             }
         )
@@ -139,7 +163,11 @@ def build_ci_completion_card(
     note_text = (
         "Build & Test (Windows) 已全绿通过，现在可以直接审核或一键 Squash 合并（未 Approve 时机器人会自动补签）。"
         if overall_ok
-        else "CI 未通过时保护分支会拦截合并，请点「查看失败日志」定位问题后推送修复提交。"
+        else (
+            "CI 未通过时保护分支会拦截合并；可点「派 AI 修复 CI」自动拉取失败日志修复并推送（推送后旧 Approve 自动失效并重跑 CI）。"
+            if trusted_quick_merge
+            else "CI 未通过时保护分支会拦截合并，请点「查看失败日志」定位问题后推送修复提交。"
+        )
     )
     elements.append({"tag": "note", "elements": [{"tag": "plain_text", "content": note_text}]})
 
@@ -212,6 +240,7 @@ def main() -> int:
         overall_ok=overall_ok,
         step_outcomes=step_outcomes,
         trusted_quick_merge=bool(risk.trusted_author and risk.level != "high"),
+        run_id=run_id,
     )
     dedup_key = f"ci-pr-{pr_number}-{head_sha[:10]}-{run_id}"
     _send_via_feishu_app(app_id, app_secret, chat_id, card, dedup_key)
