@@ -129,9 +129,23 @@ def fetch_github_issue(cfg: BridgeConfig, issue_number: int) -> dict[str, Any]:
 
 
 def list_open_github_issues(cfg: BridgeConfig) -> list[dict[str, Any]]:
+    # Use `-X GET -f ...` instead of `?a=1&b=2` so Windows `.cmd` wrappers never split on `&`.
     out = _run_gh(
         cfg,
-        ["api", f"repos/{cfg.github_repo}/issues?state=open&sort=created&direction=desc&per_page=20"],
+        [
+            "api",
+            "-X",
+            "GET",
+            f"repos/{cfg.github_repo}/issues",
+            "-f",
+            "state=open",
+            "-f",
+            "sort=created",
+            "-f",
+            "direction=desc",
+            "-f",
+            "per_page=20",
+        ],
     )
     items = json.loads(out)
     return [it for it in items if isinstance(it, dict) and "pull_request" not in it]
