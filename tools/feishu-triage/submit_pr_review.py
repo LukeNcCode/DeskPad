@@ -45,6 +45,7 @@ def submit_pr_review_report(
     base_ref: str = "",
     head_sha: str = "",
     html_url: str = "",
+    reviewer_agent: str = "",
     feishu_client: FeishuClient | None = None,
 ) -> tuple[PrReviewRecord, str]:
     rec = store.save_pr_review(
@@ -57,6 +58,7 @@ def submit_pr_review_report(
         head_ref=head_ref,
         base_ref=base_ref,
         head_sha=head_sha,
+        reviewer_agent=reviewer_agent,
     )
     card = build_pr_review_result_card(rec, reviewer_login=cfg.effective_github_reviewer_login())
 
@@ -151,6 +153,7 @@ def main() -> int:
     parser.add_argument("--base-ref", default="main", help="PR base branch name")
     parser.add_argument("--head-sha", default="", help="PR head commit SHA")
     parser.add_argument("--html-url", default="", help="PR URL")
+    parser.add_argument("--reviewer-agent", default="Antigravity", help="AI agent that performed the review")
     parser.add_argument(
         "--report-action",
         choices=("approve", "comment", "request_changes", "merge", "failed"),
@@ -192,6 +195,7 @@ def main() -> int:
         base_ref=args.base_ref,
         head_sha=args.head_sha,
         html_url=args.html_url,
+        reviewer_agent=args.reviewer_agent,
     )
     print(f"Submitted PR #{args.pr} review card to Feishu (message_id={msg_id}).")
     return 0

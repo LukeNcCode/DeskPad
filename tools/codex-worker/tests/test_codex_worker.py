@@ -232,6 +232,7 @@ class TestCodexRealTimeBridge(unittest.TestCase):
             ctrl = codex_bridge.CodexBridgeController(
                 cfg,
                 poll_fn=fake_poll,
+                poll_pr_reviews_fn=lambda **kw: [],
                 send_text_fn=fake_send,
                 exec_fn=fake_exec,
             )
@@ -348,6 +349,100 @@ class TestCodexRealTimeBridge(unittest.TestCase):
             self.assertEqual(len(notices3), 1)
             self.assertIn("compare/main...test/issue-3-sanitize-branch?expand=1", notices3[0])
             self.assertIn("e04a738", notices3[0])
+
+    def test_codex_bridge_receives_pr_review_request_and_runs_read_only_sandbox(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = self._make_cfg(td)
+            store = claim_tasks.AgentInboxStore(cfg.state_file)
+            req = {
+                "dispatch_id": "pr_review_req:om_pr_req_4",
+                "channel": "feishu",
+                "message_id": "om_pr_req_4",
+                "task_id": "PR-4",
+                "issue_number": 4,
+                "pr_number": 4,
+                "repo": "LukeNcCode/DeskPad",
+                "head_sha": "abc1234",
+                "requested_by": "ou_collab",
+                "card_message_id": "om_card_4",
+                "target_agent": "codex",
+                "tasks": [],
+            }
+            notices: list[str] = []
+            seen_cmds: list[list[str]] = []
+
+            def fake_run(cmd, **kwargs):
+                seen_cmds.append(list(cmd))
+                out_idx = cmd.index("-o") + 1
+                Path(cmd[out_idx]).write_text(
+                    json.dumps(
+                        {
+                            "verdict": "approve",
+                            "risk_level": "low",
+                            "ci_status": "pass",
+                            "summary": "Codex 只读审查通过，文档准确无风险。",
+                            "checklist": [{"item": "安全性", "ok": True, "note": "仅改文档"}],
+                            "findings": [],
+                            "github_review_body": "LGTM from Codex!",
+                        },
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+            fake_meta = {
+                "number": 4,
+                "title": "docs(arch): CI guide",
+                "body": "Refs #3",
+                "author": {"login": "LukeNcCode"},
+                "authorAssociation": "OWNER",
+                "state": "OPEN",
+                "isDraft": False,
+                "baseRefName": "main",
+                "headRefName": "docs/issue-3-arch-ci",
+                "headRefOid": "abc1234",
+                "url": "https://github.com/LukeNcCode/DeskPad/pull/4",
+            }
+
+            with (
+                mock.patch("codex_bridge._fetch_pr_context_for_review", return_value=(fake_meta, "+hello")),
+                mock.patch("shutil.which", return_value="codex.exe"),
+                mock.patch("subprocess.run", side_effect=fake_run),
+            ):
+                rc = codex_bridge.execute_codex_pr_review(cfg, req, notify_fn=notices.append, store=store)
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(store.status_of("pr_review_req:om_pr_req_4"), "done")
+            # MUST run Codex in strict OS-enforced `read-only` sandbox!
+            self.assertEqual(len(seen_cmds), 1)
+            self.assertIn("-s", seen_cmds[0])
+            self.assertEqual(seen_cmds[0][seen_cmds[0].index("-s") + 1], "read-only")
+            self.assertEqual(len(notices), 1)
+            self.assertIn("deskpad.pr_review.result.v1", notices[0])
+            self.assertIn("Codex 只读审查通过", notices[0])
+
+            # Verify controller catches real-time bot push for `deskpad.pr_review.request.v1` and enqueues it
+            pr_exec_calls: list[int] = []
+            pending_reqs = [dict(req, dispatch_id="pr_review_req:om_pr_live_5", pr_number=5)]
+            ctrl = codex_bridge.CodexBridgeController(
+                cfg,
+                poll_fn=lambda **kw: [],
+                poll_pr_reviews_fn=lambda **kw: [
+                    r for r in pending_reqs if kw["store"].status_of(r["dispatch_id"]) is None
+                ],
+                send_text_fn=lambda *a: "om_ack",
+                exec_pr_review_fn=lambda c, r, n: (pr_exec_calls.append(r["pr_number"]) or 0),
+            )
+            ctrl.handle_incoming_message(
+                sender_type="bot",
+                sender_open_id="ou_main_bot",
+                chat_id="oc_group_1",
+                text='🔎 PR 审查\n```json\n{"schema":"deskpad.pr_review.request.v1","pr_number":5}\n```',
+                async_sync=False,
+            )
+            ctrl.flush_queue_for_test()
+            self.assertEqual(pr_exec_calls, [5])
 
 
 if __name__ == "__main__":

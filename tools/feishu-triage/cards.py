@@ -451,16 +451,21 @@ _FINDING_ICONS = {
 }
 
 
-def build_pr_reviewing_card(record: PrReviewRecord, triggered_by: str = "") -> dict[str, Any]:
+def build_pr_reviewing_card(
+    record: PrReviewRecord,
+    triggered_by: str = "",
+    reviewer_agent: str = "",
+) -> dict[str, Any]:
     actor = f"<at id={triggered_by}></at>" if triggered_by else "管理员"
+    agent = (reviewer_agent or record.reviewer_agent or "Antigravity").strip()
     branch_info = f"`{record.head_ref}` → `{record.base_ref}`" if record.head_ref else f"→ `{record.base_ref}`"
     elements: list[dict[str, Any]] = [
         {
             "tag": "markdown",
             "content": (
                 f"**PR #{record.pr_number}**：{record.title}\n"
-                f"**分支**：{branch_info} · **触发人**：{actor}\n\n"
-                "⏳ Antigravity 正在以**严格只读模式**审查 Diff、分层架构、安全红线与 CI 状态，"
+                f"**分支**：{branch_info} · **触发人**：{actor} · **审查 AI**：`{agent}`\n\n"
+                f"⏳ **{agent}** 正在以**严格只读模式**审查 Diff、分层架构、安全红线与 CI 状态，"
                 "完成后将在本群弹出审查报告与一键决策卡片（不会擅自合并或发 GitHub 评论）。"
             ),
         }
@@ -483,10 +488,46 @@ def build_pr_reviewing_card(record: PrReviewRecord, triggered_by: str = "") -> d
         "config": {"wide_screen_mode": True},
         "header": {
             "template": "blue",
-            "title": {"tag": "plain_text", "content": f"🔍 PR #{record.pr_number} 正在只读审查中..."},
+            "title": {
+                "tag": "plain_text",
+                "content": f"🔍 PR #{record.pr_number} 正在由 {agent} 只读审查中...",
+            },
         },
         "elements": elements,
     }
+
+
+def build_codex_pr_review_request_text(
+    record: PrReviewRecord,
+    cfg: BridgeConfig,
+    requested_by: str = "",
+) -> str:
+    """Builds the anti-spoof Feishu group dispatch message routing PR review to Codex."""
+    payload = {
+        "schema": "deskpad.pr_review.request.v1",
+        "repo": record.repo or cfg.github_repo,
+        "pr_number": record.pr_number,
+        "head_sha": record.head_sha,
+        "target_agent": "codex",
+        "requested_by": requested_by,
+        "card_message_id": record.card_message_id,
+    }
+    mention = (
+        f'<at user_id="{cfg.codex_bot_open_id}">{cfg.codex_bot_name}</at>'
+        if cfg.codex_bot_open_id
+        else f"@{cfg.codex_bot_name}"
+    )
+    pr_url = record.html_url or f"https://github.com/{payload['repo']}/pull/{record.pr_number}"
+    lines = [
+        f"🔎 PR 只读审查派单｜PR #{record.pr_number}（由协作者触发，交由 {cfg.codex_bot_name} 审查）",
+        mention,
+        f"PR 链接：{pr_url}",
+        "",
+        "```json",
+        json.dumps(payload, ensure_ascii=False),
+        "```",
+    ]
+    return "\n".join(lines)
 
 
 def is_self_authored_pr(record: PrReviewRecord, reviewer_login: str = "") -> bool:
@@ -632,12 +673,14 @@ def build_pr_review_result_card(record: PrReviewRecord, *, reviewer_login: str =
             note_text = "注：点击按钮后由本机 Antigravity 经已认证 GitHub CLI 执行写入，未经人工点击绝不自动评论或合并。"
 
     branch_part = f" · **分支**：`{record.head_ref}` → `{record.base_ref}`" if record.head_ref else ""
+    reviewer_ai = (record.reviewer_agent or "Antigravity").strip()
+    reviewer_icon = "🧠" if "codex" in reviewer_ai.lower() else "🤖"
     elements: list[dict[str, Any]] = [
         {
             "tag": "markdown",
             "content": (
                 f"**PR #{record.pr_number}**：{record.title}\n"
-                f"**作者**：`@{record.author}`{branch_part}\n"
+                f"**作者**：`@{record.author}`{branch_part} · **审查 AI**：{reviewer_icon} `{reviewer_ai}`\n"
                 f"**审核建议**：{verdict_label} · **CI**：{ci_label} · **风险**：`{risk_level}`\n\n"
                 f"**审核摘要**：{review.get('summary', '')}"
             ),

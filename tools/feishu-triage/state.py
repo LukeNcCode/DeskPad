@@ -487,6 +487,7 @@ class TriageStateStore:
         base_ref: str = "",
         head_sha: str = "",
         card_message_id: str = "",
+        reviewer_agent: str = "",
     ) -> "PrReviewRecord":
         num = int(pr_number)
         normalized = validate_and_normalize_pr_review(raw_review)
@@ -520,6 +521,8 @@ class TriageStateStore:
                 rec.head_sha = head_sha
             if card_message_id:
                 rec.card_message_id = card_message_id
+            if reviewer_agent:
+                rec.reviewer_agent = reviewer_agent
             rec.review = normalized
             rec.status = "awaiting_confirm"
             rec.error_message = ""
@@ -626,6 +629,7 @@ class PrReviewRecord:
     last_action: str = ""
     published_url: str = ""
     error_message: str = ""
+    reviewer_agent: str = ""
     updated_at: float = dataclasses.field(default_factory=time.time)
 
     def to_dict(self) -> dict[str, Any]:
@@ -649,5 +653,6 @@ class PrReviewRecord:
             last_action=str(data.get("last_action", "")),
             published_url=str(data.get("published_url", "")),
             error_message=str(data.get("error_message", "")),
+            reviewer_agent=str(data.get("reviewer_agent", "")),
             updated_at=float(data.get("updated_at", time.time())),
         )

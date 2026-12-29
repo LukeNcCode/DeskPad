@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from cards import (
+    build_codex_pr_review_request_text,
     build_confirmation_card,
     build_dispatch_group_text,
     build_dispatched_card,
@@ -53,11 +54,12 @@ from dispatcher import (
 from feishu_queue import (
     AgentInboxStore,
     poll_pending_feishu_dispatches,
+    poll_pending_pr_review_results,
     send_feishu_group_text,
 )
 from github_app import GitHubAppClient
 from state import IssueRecord, PrReviewRecord, TriageStateStore, normalize_task_id, resolve_effective_tasks
-from submit_pr_review import report_pr_action_result
+from submit_pr_review import report_pr_action_result, submit_pr_review_report
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent.parent.parent / ".github" / "scripts"
 if str(_SCRIPTS_DIR) not in sys.path:
@@ -577,6 +579,115 @@ class TriageBridgeController:
 
         threading.Thread(target=_worker, name=f"pr-review-{pr_number}", daemon=True).start()
 
+    def _dispatch_codex_pr_review_async(self, rec: PrReviewRecord, requested_by: str) -> None:
+        def _worker() -> None:
+            try:
+                if not (self.feishu and self.cfg.feishu_chat_id):
+                    raise RuntimeError("Feishu client or FEISHU_CHAT_ID not configured.")
+                req_text = build_codex_pr_review_request_text(rec, self.cfg, requested_by=requested_by)
+                msg_id = self.feishu.send_text(self.cfg.feishu_chat_id, req_text)
+                LOG.info(
+                    "Dispatched read-only Codex PR review for PR #%d (msg=%s requested_by=%s)",
+                    rec.pr_number,
+                    msg_id,
+                    requested_by,
+                )
+            except Exception as exc:
+                LOG.exception("Failed dispatching Codex PR review for PR #%d", rec.pr_number)
+                _, failed_rec = self.store.try_pr_transition(
+                    rec.pr_number,
+                    {"reviewing"},
+                    "failed",
+                    error_message=str(exc)[:300],
+                )
+                if self.feishu and self.cfg.feishu_chat_id:
+                    try:
+                        err_card = build_pr_action_done_card(
+                            failed_rec or rec,
+                            action_label="派发 Codex 只读审核",
+                            operator_id=requested_by,
+                            detail=str(exc),
+                            is_error=True,
+                            reviewer_login=self.cfg.effective_github_reviewer_login(),
+                        )
+                        self.feishu.send_card(self.cfg.feishu_chat_id, err_card)
+                    except Exception:
+                        pass
+
+        threading.Thread(target=_worker, name=f"pr-review-codex-{rec.pr_number}", daemon=True).start()
+
+    def consume_codex_pr_review_results_once(self) -> list[str]:
+        """Ingests verified `deskpad.pr_review.result.v1` messages posted by the Codex listener bot."""
+        if not (
+            self.cfg.feishu_app_id
+            and self.cfg.feishu_app_secret
+            and self.cfg.feishu_chat_id
+            and self.cfg.codex_bot_app_id
+        ):
+            return []
+        pending = poll_pending_pr_review_results(
+            app_id=self.cfg.feishu_app_id,
+            app_secret=self.cfg.feishu_app_secret,
+            chat_id=self.cfg.feishu_chat_id,
+            trusted_codex_app_id=self.cfg.codex_bot_app_id,
+            store=self.ag_inbox,
+        )
+        processed: list[str] = []
+        for item in pending:
+            if not self.ag_inbox.mark_claimed(item):
+                continue
+            pr_num = int(item["pr_number"])
+            try:
+                if item["status"] == "ok" and item.get("review"):
+                    submit_pr_review_report(
+                        self.cfg,
+                        self.store,
+                        pr_num,
+                        item["review"],
+                        title=item.get("title", ""),
+                        author=item.get("author", ""),
+                        head_ref=item.get("head_ref", ""),
+                        base_ref=item.get("base_ref", "main"),
+                        head_sha=item.get("head_sha", ""),
+                        html_url=item.get("html_url", ""),
+                        reviewer_agent=item.get("reviewer_agent") or self.cfg.codex_bot_name,
+                        feishu_client=self.feishu,
+                    )
+                    LOG.info("Applied verified Codex PR review result for PR #%d (%s)", pr_num, item["dispatch_id"])
+                else:
+                    err_detail = item.get("error") or "Codex PR 审查未能生成有效报告"
+                    _, failed_rec = self.store.try_pr_transition(
+                        pr_num,
+                        {"reviewing", "pending", "awaiting_confirm"},
+                        "failed",
+                        error_message=err_detail[:400],
+                    )
+                    if self.feishu and self.cfg.feishu_chat_id:
+                        err_rec = failed_rec or PrReviewRecord(
+                            repo=item.get("repo") or self.cfg.github_repo,
+                            pr_number=pr_num,
+                            title=item.get("title") or f"PR #{pr_num}",
+                            html_url=item.get("html_url") or f"https://github.com/{self.cfg.github_repo}/pull/{pr_num}",
+                            status="failed",
+                            reviewer_agent=item.get("reviewer_agent") or self.cfg.codex_bot_name,
+                        )
+                        err_card = build_pr_action_done_card(
+                            err_rec,
+                            action_label="Codex 只读审核",
+                            detail=err_detail,
+                            is_error=True,
+                            reviewer_login=self.cfg.effective_github_reviewer_login(),
+                        )
+                        new_mid = self.feishu.send_card(self.cfg.feishu_chat_id, err_card)
+                        if new_mid and failed_rec:
+                            failed_rec.card_message_id = new_mid
+                            self.store.upsert_pr(failed_rec)
+                self.ag_inbox.mark_done(item["dispatch_id"])
+                processed.append(str(item["dispatch_id"]))
+            except Exception:
+                LOG.exception("Failed applying Codex PR review result for PR #%d", pr_num)
+        return processed
+
     def _execute_pr_action_via_github_app(
         self,
         rec: PrReviewRecord,
@@ -619,8 +730,10 @@ class TriageBridgeController:
                 or review.get("summary")
                 or f"Reviewed PR #{rec.pr_number} via DeskPad Feishu Triage."
             ).strip()
+            review_ai = rec.reviewer_agent or self.cfg.antigravity_bot_name
+            operator_label = self.cfg.operator_audit_label(operator_open_id)
             audit_footer = (
-                f"\n\n---\n_Reviewed by Antigravity · Confirmed in Feishu by `{operator_open_id}` "
+                f"\n\n---\n_Reviewed by {review_ai} · Confirmed in Feishu by `{operator_label}` "
                 f"· Published by `{bot_label}`_"
             )
             res = self.github_app.submit_pr_review(
@@ -722,6 +835,8 @@ class TriageBridgeController:
         head_sha = str(action_value.get("head_sha") or "")
 
         if action == "start_pr_review":
+            target_agent = self.cfg.reviewer_agent_for_operator(operator_open_id)
+            agent_label = self.cfg.codex_bot_name if target_agent == "codex" else self.cfg.antigravity_bot_name
             existing = self.store.get_pr(pr_number)
             if existing is None:
                 existing = self.store.upsert_pr(
@@ -733,6 +848,7 @@ class TriageBridgeController:
                         head_sha=head_sha,
                         status="pending",
                         card_message_id=open_message_id,
+                        reviewer_agent=agent_label,
                     )
                 )
             ok, rec = self.store.try_pr_transition(
@@ -741,6 +857,7 @@ class TriageBridgeController:
                 "reviewing",
                 head_sha=head_sha or existing.head_sha,
                 card_message_id=open_message_id or existing.card_message_id,
+                reviewer_agent=agent_label,
             )
             if not ok or rec is None:
                 return {
@@ -750,10 +867,20 @@ class TriageBridgeController:
                     }
                 }
             if async_workers:
-                self._start_pr_review_async(pr_number, head_sha=rec.head_sha)
+                if target_agent == "codex":
+                    self._dispatch_codex_pr_review_async(rec, requested_by=operator_open_id)
+                else:
+                    self._start_pr_review_async(pr_number, head_sha=rec.head_sha)
             return {
-                "toast": {"type": "success", "content": f"已启动 Antigravity 只读审核 PR #{pr_number}..."},
-                "card": {"type": "raw", "data": build_pr_reviewing_card(rec, triggered_by=operator_open_id)},
+                "toast": {"type": "success", "content": f"已派发给你的 AI（{agent_label}）只读审核 PR #{pr_number}..."},
+                "card": {
+                    "type": "raw",
+                    "data": build_pr_reviewing_card(
+                        rec,
+                        triggered_by=operator_open_id,
+                        reviewer_agent=agent_label,
+                    ),
+                },
             }
 
         if action in ("ignore_pr_review", "dismiss_pr_review"):
@@ -883,8 +1010,26 @@ class TriageBridgeController:
         text: str,
         async_workers: bool = True,
     ) -> str | None:
-        """Handles human group commands; strictly ignores ALL bot messages to prevent loops."""
-        if sender_type.lower() != "user":
+        """Handles human group commands and verified Codex PR review result callbacks."""
+        stype = (sender_type or "").strip().lower()
+        if stype in ("app", "bot"):
+            # Only ingest structured PR review results; server-side API verification enforces CODEX_BOT_APP_ID.
+            if (
+                "deskpad.pr_review.result.v1" in (text or "")
+                and self.cfg.codex_bot_app_id
+                and (not self.cfg.feishu_chat_id or chat_id == self.cfg.feishu_chat_id)
+            ):
+                if async_workers:
+                    threading.Thread(
+                        target=self.consume_codex_pr_review_results_once,
+                        name="codex-pr-review-ingest",
+                        daemon=True,
+                    ).start()
+                else:
+                    self.consume_codex_pr_review_results_once()
+            return None
+
+        if stype != "user":
             return None
 
         cleaned = re.sub(r"@_user_\d+", "", text or "").strip()
@@ -913,10 +1058,12 @@ class TriageBridgeController:
                     lines.append(f"- [PR #{p.pr_number}] ({p.status} | 建议:{verdict}) {p.title}")
             return "\n".join(lines)
 
-        # Trigger read-only Antigravity PR review (`@Bot 审PR #4` / `@Bot review #4`)
+        # Trigger read-only PR review (`@Bot 审PR #4` / `@Bot review #4`) routed to sender's own AI
         m_pr = _PR_REVIEW_CMD_RE.search(cleaned)
         if m_pr:
             pr_num = int(m_pr.group(1))
+            target_agent = self.cfg.reviewer_agent_for_operator(sender_open_id)
+            agent_label = self.cfg.codex_bot_name if target_agent == "codex" else self.cfg.antigravity_bot_name
             existing = self.store.get_pr(pr_num)
             if existing is None:
                 existing = self.store.upsert_pr(
@@ -926,12 +1073,14 @@ class TriageBridgeController:
                         title=f"PR #{pr_num}",
                         html_url=f"https://github.com/{self.cfg.github_repo}/pull/{pr_num}",
                         status="pending",
+                        reviewer_agent=agent_label,
                     )
                 )
             ok, rec = self.store.try_pr_transition(
                 pr_num,
                 {"pending", "ignored", "failed", "awaiting_confirm", "published"},
                 "reviewing",
+                reviewer_agent=agent_label,
             )
             if not ok or rec is None:
                 return f"PR #{pr_num} 当前已在处理中或已合并（status={rec.status if rec else 'unknown'}）。"
@@ -940,15 +1089,22 @@ class TriageBridgeController:
                 try:
                     card_msg_id = self.feishu.send_card(
                         chat_id or self.cfg.feishu_chat_id,
-                        build_pr_reviewing_card(rec, triggered_by=sender_open_id),
+                        build_pr_reviewing_card(
+                            rec,
+                            triggered_by=sender_open_id,
+                            reviewer_agent=agent_label,
+                        ),
                     )
                     rec.card_message_id = card_msg_id
                     self.store.upsert_pr(rec)
                 except Exception:
                     LOG.exception("Failed sending PR reviewing card for PR #%d", pr_num)
             if async_workers:
-                self._start_pr_review_async(pr_num, head_sha=rec.head_sha)
-            return None if card_msg_id else f"🔍 已收到指令，正在对 PR #{pr_num} 进行只读审核，完成后将在本群弹出确认卡片。"
+                if target_agent == "codex":
+                    self._dispatch_codex_pr_review_async(rec, requested_by=sender_open_id)
+                else:
+                    self._start_pr_review_async(pr_num, head_sha=rec.head_sha)
+            return None if card_msg_id else f"🔍 已收到指令，正在由 {agent_label} 对 PR #{pr_num} 进行只读审核，完成后将在本群弹出确认卡片。"
 
         # Direct Feishu dispatch: `@Bot 派单 <任务描述>` (no GitHub Issue needed!)
         m_dir = _DIRECT_DISPATCH_RE.match(cleaned)
@@ -1150,6 +1306,9 @@ def run_bridge() -> None:
                         LOG.info("Antigravity Feishu inbox caught up %d dispatch(es): %s", len(claimed), claimed)
                     else:
                         LOG.info("Antigravity startup Feishu inbox check complete: no missed offline dispatches.")
+                    pr_results = controller.consume_codex_pr_review_results_once()
+                    if pr_results:
+                        LOG.info("Caught up %d Codex PR review result(s): %s", len(pr_results), pr_results)
                     warned_scope = False
                 except Exception as exc:
                     if not warned_scope:

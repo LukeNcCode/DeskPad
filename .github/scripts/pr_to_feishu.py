@@ -124,7 +124,7 @@ def build_feishu_pr_incoming_card(
             [
                 {
                     "tag": "button",
-                    "text": {"tag": "plain_text", "content": "🔍 让 Antigravity 审核 PR"},
+                    "text": {"tag": "plain_text", "content": "🔍 用我的 AI 审核 PR"},
                     "type": "primary",
                     "value": {
                         "action": "start_pr_review",
@@ -163,7 +163,7 @@ def build_feishu_pr_incoming_card(
             "elements": [
                 {
                     "tag": "plain_text",
-                    "content": "点击「让 Antigravity 审核 PR」后，Antigravity 将执行严格只读审查并在本群弹出审查报告与 Approve / 退回 / 合并确认按钮。",
+                    "content": "点击「用我的 AI 审核 PR」后，系统将自动路由给点击者本机的 AI（Antigravity 或 Codex）执行严格只读审查，完成后在本群弹出审查报告与 Approve / 合并确认按钮。",
                 }
             ],
         }

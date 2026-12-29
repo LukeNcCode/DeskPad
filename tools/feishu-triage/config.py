@@ -78,6 +78,9 @@ class BridgeConfig:
     github_app_private_key_path: str = ""
     github_app_installation_id: str = ""
     github_app_bot_login: str = ""
+    antigravity_approver_open_ids: frozenset[str] = frozenset()
+    codex_approver_open_ids: frozenset[str] = frozenset()
+    codex_bot_app_id: str = ""
 
     @classmethod
     def load(cls, env_file: Path | None = None) -> "BridgeConfig":
@@ -140,7 +143,28 @@ class BridgeConfig:
             ),
             github_app_installation_id=os.environ.get("GITHUB_APP_INSTALLATION_ID", "").strip(),
             github_app_bot_login=os.environ.get("GITHUB_APP_BOT_LOGIN", "").strip(),
+            antigravity_approver_open_ids=_parse_csv_set(os.environ.get("ANTIGRAVITY_APPROVER_OPEN_IDS", "")),
+            codex_approver_open_ids=_parse_csv_set(os.environ.get("CODEX_APPROVER_OPEN_IDS", "")),
+            codex_bot_app_id=os.environ.get("CODEX_BOT_APP_ID", "").strip(),
         )
+
+    def reviewer_agent_for_operator(self, open_id: str | None) -> str:
+        """Routes PR read-only audit to the clicking user's own AI (`codex` or `antigravity`)."""
+        oid = (open_id or "").strip()
+        if oid and oid in self.codex_approver_open_ids:
+            return "codex"
+        return "antigravity"
+
+    def operator_audit_label(self, open_id: str | None) -> str:
+        """Returns a human-readable identifier for GitHub review audit footers."""
+        oid = (open_id or "").strip()
+        if not oid:
+            return "maintainer"
+        if oid in self.codex_approver_open_ids:
+            return f"Codex-user ({oid})"
+        if oid in self.antigravity_approver_open_ids:
+            return f"Antigravity-user ({oid})"
+        return oid
 
     def has_github_app(self) -> bool:
         """Returns True when a dedicated GitHub App Bot (App ID + PEM private key) is configured."""

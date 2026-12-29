@@ -322,3 +322,180 @@ def poll_pending_feishu_dispatches(
         if parsed and store.status_of(parsed["dispatch_id"]) is None:
             pending.append(parsed)
     return pending
+
+
+def _extract_trusted_bot_json_payload(
+    msg: dict[str, Any],
+    trusted_app_id: str,
+    expected_schema: str,
+) -> tuple[str, dict[str, Any]] | None:
+    """Extracts the latest fenced JSON object matching `expected_schema` ONLY from `trusted_app_id`."""
+    if not trusted_app_id:
+        return None
+    if msg.get("deleted") is True:
+        return None
+    if str(msg.get("msg_type", "")).lower() != "text":
+        return None
+
+    sender = msg.get("sender") or {}
+    if str(sender.get("sender_type", "")).lower() != "app":
+        return None
+    if str(sender.get("id", "")).strip() != trusted_app_id.strip():
+        return None
+
+    body = msg.get("body") or {}
+    content_raw = body.get("content")
+    if not isinstance(content_raw, str):
+        return None
+    try:
+        content_obj = json.loads(content_raw)
+    except Exception:
+        return None
+    text = str(content_obj.get("text") or "")
+
+    matches = _JSON_FENCE_RE.findall(text)
+    if not matches:
+        return None
+    message_id = str(msg.get("message_id", "")).strip()
+    if not message_id:
+        return None
+
+    for block in reversed(matches):
+        try:
+            obj = json.loads(block)
+        except Exception:
+            continue
+        if isinstance(obj, dict) and obj.get("schema") == expected_schema:
+            return message_id, obj
+    return None
+
+
+def parse_trusted_pr_review_request_message(
+    msg: dict[str, Any],
+    trusted_app_id: str,
+    target_agent: str = "codex",
+) -> dict[str, Any] | None:
+    """Validates a `deskpad.pr_review.request.v1` message sent by the main DeskPad bot."""
+    extracted = _extract_trusted_bot_json_payload(msg, trusted_app_id, "deskpad.pr_review.request.v1")
+    if extracted is None:
+        return None
+    message_id, payload = extracted
+    if str(payload.get("target_agent", "")).strip().lower() != target_agent.strip().lower():
+        return None
+    try:
+        pr_number = int(payload.get("pr_number", 0))
+    except (TypeError, ValueError):
+        return None
+    if pr_number <= 0:
+        return None
+    return {
+        "dispatch_id": f"pr_review_req:{message_id}",
+        "channel": "feishu",
+        "message_id": message_id,
+        "task_id": f"PR-{pr_number}",
+        "issue_number": pr_number,
+        "pr_number": pr_number,
+        "repo": str(payload.get("repo", "")).strip() or "LukeNcCode/DeskPad",
+        "head_sha": str(payload.get("head_sha", "")).strip(),
+        "requested_by": str(payload.get("requested_by", "")).strip(),
+        "card_message_id": str(payload.get("card_message_id", "")).strip(),
+        "target_agent": target_agent.strip().lower(),
+        "tasks": [],
+    }
+
+
+def poll_pending_codex_pr_reviews(
+    app_id: str,
+    app_secret: str,
+    chat_id: str,
+    trusted_app_id: str,
+    store: AgentInboxStore,
+    page_size: int = 30,
+    lookback_seconds: int = 7 * 86400,
+) -> list[dict[str, Any]]:
+    """Lists all unclaimed, verified PR review requests routed to Codex (oldest first)."""
+    items = list_feishu_group_messages(
+        app_id=app_id,
+        app_secret=app_secret,
+        chat_id=chat_id,
+        page_size=page_size,
+        lookback_seconds=lookback_seconds,
+    )
+    pending: list[dict[str, Any]] = []
+    for msg in reversed(items):
+        if not isinstance(msg, dict):
+            continue
+        parsed = parse_trusted_pr_review_request_message(msg, trusted_app_id=trusted_app_id, target_agent="codex")
+        if parsed and store.status_of(parsed["dispatch_id"]) is None:
+            pending.append(parsed)
+    return pending
+
+
+def parse_trusted_pr_review_result_message(
+    msg: dict[str, Any],
+    trusted_codex_app_id: str,
+) -> dict[str, Any] | None:
+    """Validates a `deskpad.pr_review.result.v1` message sent by the trusted Codex listener bot."""
+    extracted = _extract_trusted_bot_json_payload(msg, trusted_codex_app_id, "deskpad.pr_review.result.v1")
+    if extracted is None:
+        return None
+    message_id, payload = extracted
+    try:
+        pr_number = int(payload.get("pr_number", 0))
+    except (TypeError, ValueError):
+        return None
+    if pr_number <= 0:
+        return None
+    status = str(payload.get("status", "ok")).strip().lower()
+    if status not in ("ok", "error"):
+        status = "ok"
+    return {
+        "dispatch_id": f"pr_review_res:{message_id}",
+        "channel": "feishu",
+        "message_id": message_id,
+        "task_id": f"PR-{pr_number}",
+        "issue_number": pr_number,
+        "pr_number": pr_number,
+        "repo": str(payload.get("repo", "")).strip() or "LukeNcCode/DeskPad",
+        "title": str(payload.get("title", "")).strip(),
+        "author": str(payload.get("author", "")).strip(),
+        "head_ref": str(payload.get("head_ref", "")).strip(),
+        "base_ref": str(payload.get("base_ref", "main")).strip() or "main",
+        "head_sha": str(payload.get("head_sha", "")).strip(),
+        "html_url": str(payload.get("html_url", "")).strip(),
+        "reviewer_agent": str(payload.get("reviewer_agent", "Codex")).strip() or "Codex",
+        "request_dispatch_id": str(payload.get("request_dispatch_id", "")).strip(),
+        "status": status,
+        "error": str(payload.get("error", "")).strip(),
+        "review": payload.get("review") if isinstance(payload.get("review"), dict) else None,
+        "tasks": [],
+    }
+
+
+def poll_pending_pr_review_results(
+    app_id: str,
+    app_secret: str,
+    chat_id: str,
+    trusted_codex_app_id: str,
+    store: AgentInboxStore,
+    page_size: int = 30,
+    lookback_seconds: int = 7 * 86400,
+) -> list[dict[str, Any]]:
+    """Lists all unclaimed, verified Codex PR review results posted to the Feishu group."""
+    if not trusted_codex_app_id:
+        return []
+    items = list_feishu_group_messages(
+        app_id=app_id,
+        app_secret=app_secret,
+        chat_id=chat_id,
+        page_size=page_size,
+        lookback_seconds=lookback_seconds,
+    )
+    pending: list[dict[str, Any]] = []
+    for msg in reversed(items):
+        if not isinstance(msg, dict):
+            continue
+        parsed = parse_trusted_pr_review_result_message(msg, trusted_codex_app_id=trusted_codex_app_id)
+        if parsed and store.status_of(parsed["dispatch_id"]) is None:
+            pending.append(parsed)
+    return pending
