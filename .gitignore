@@ -22,5 +22,6 @@ desktop.ini
 .env
 .env.local
 tools/feishu-triage/.env
-tools/feishu-triage/__pycache__/
-.github/scripts/__pycache__/
+__pycache__/
+*.pyc
+*.pyo
