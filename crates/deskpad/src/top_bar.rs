@@ -39,6 +39,7 @@ use crate::status_flyout::FlyoutKind;
 use crate::system_status::SystemStatus;
 use crate::theme::lerp_rgba;
 use crate::tray_proxy::{TrayIconId, TrayIconItem, TrayMouseEvent};
+use crate::updater::{UpdatePhase, UpdateSnapshot};
 
 const TOP_BAR_CLASS: PCWSTR = w!("DeskPad_TopMenuBar_v4");
 const WM_APPBAR_CALLBACK: u32 = WM_APP + 40;
@@ -99,6 +100,15 @@ pub enum TopBarAction {
     ToggleDoNotDisturb,
     ShowDesktop,
     OpenTaskManager,
+    OpenUpdatePanel {
+        anchor_screen_cx: i32,
+        bar_bottom_screen_y: i32,
+        mon_rect: RECT,
+        dpi: f32,
+    },
+    DismissUpdateBadge {
+        version: String,
+    },
     OpenContextMenu {
         active_app_label: String,
         active_exe_lower: Option<String>,
@@ -114,6 +124,7 @@ enum TopHit {
     Logo,
     PerfMonitor,
     Media,
+    Update,
     TrayToggle,
     PinnedTray(usize),
     KeepAwake,
@@ -133,6 +144,7 @@ struct TopBarLayout {
     app_name: D2D_RECT_F,
     perf_btn: Option<D2D_RECT_F>,
     media_pill: Option<D2D_RECT_F>,
+    update_btn: Option<D2D_RECT_F>,
     tray_btn: D2D_RECT_F,
     pinned_trays: Vec<D2D_RECT_F>,
     awake_btn: Option<D2D_RECT_F>,
@@ -152,6 +164,7 @@ impl TopBarLayout {
             TopHit::Logo => Some(self.logo),
             TopHit::PerfMonitor => self.perf_btn,
             TopHit::Media => self.media_pill,
+            TopHit::Update => self.update_btn,
             TopHit::TrayToggle => Some(self.tray_btn),
             TopHit::PinnedTray(i) => self.pinned_trays.get(i).copied(),
             TopHit::KeepAwake => self.awake_btn,
@@ -216,6 +229,8 @@ struct TopMenuBarInner {
     do_not_disturb: bool,
     media: MediaSnapshot,
     perf: PerfSnapshot,
+    update_snap: UpdateSnapshot,
+    dismissed_update_version: Option<String>,
     light_theme: bool,
     light_t: Spring1D,
     tray_count: usize,
@@ -336,6 +351,8 @@ impl TopMenuBar {
                 do_not_disturb: false,
                 media: MediaSnapshot::default(),
                 perf: PerfSnapshot::default(),
+                update_snap: UpdateSnapshot::default(),
+                dismissed_update_version: None,
                 light_theme: false,
                 light_t: Spring1D::new(0.0),
                 tray_count: 0,
@@ -406,6 +423,18 @@ impl TopMenuBar {
     pub fn set_perf(&mut self, snap: PerfSnapshot) {
         if let Ok(mut b) = self.inner.try_borrow_mut() {
             b.set_perf(snap);
+        }
+    }
+
+    pub fn set_update_snapshot(&mut self, snap: UpdateSnapshot) {
+        if let Ok(mut b) = self.inner.try_borrow_mut() {
+            b.set_update_snapshot(snap);
+        }
+    }
+
+    pub fn set_dismissed_update_version(&mut self, version: Option<String>) {
+        if let Ok(mut b) = self.inner.try_borrow_mut() {
+            b.set_dismissed_update_version(version);
         }
     }
 
@@ -618,6 +647,41 @@ impl TopMenuBarInner {
                 }
             }
         }
+    }
+
+    pub fn set_update_snapshot(&mut self, snap: UpdateSnapshot) {
+        self.update_snap = snap;
+        if self.update_pill_spec().is_none() && self.hover == Some(TopHit::Update) {
+            self.hover = None;
+        }
+        if self.visible && !self.suppressed_for_launchpad {
+            self.render_frame();
+        } else {
+            self.dirty_while_suppressed = true;
+        }
+    }
+
+    pub fn set_dismissed_update_version(&mut self, version: Option<String>) {
+        if self.dismissed_update_version != version {
+            self.dismissed_update_version = version;
+            if self.update_pill_spec().is_none() && self.hover == Some(TopHit::Update) {
+                self.hover = None;
+            }
+            if self.visible && !self.suppressed_for_launchpad {
+                self.render_frame();
+            } else {
+                self.dirty_while_suppressed = true;
+            }
+        }
+    }
+
+    /// Returns `(label, is_green, progress_fraction)` when an update notification should be
+    /// surfaced on the Top Menu Bar (hidden when idle/up-to-date/error or dismissed for this version).
+    fn update_pill_spec(&self) -> Option<(String, bool, Option<f32>)> {
+        update_pill_spec_for(
+            &self.update_snap,
+            self.dismissed_update_version.as_deref(),
+        )
     }
 
     pub fn is_hidden_for_game(&self) -> bool {
@@ -1488,15 +1552,15 @@ impl TopMenuBarInner {
         let bot = (h - pad_y).max(top + 18.0);
 
         // Left zone: Windows 11 4-pane logo (opens Settings) + active foreground app name
+        // (app_name width is finalized after right-zone layout so they NEVER overlap on narrow/high-DPI screens!)
         let logo = rect(8.0, top, 38.0, bot);
         let app_text_w = self
             .renderer
             .measure_text_width(&self.active_app_label, &self.renderer.fmt_body, 240.0);
-        let app_w = (app_text_w + 18.0).clamp(44.0, 260.0);
-        let app_name = rect(logo.right + 4.0, top, logo.right + 4.0 + app_w, bot);
+        let desired_app_w = (app_text_w + 18.0).clamp(44.0, 260.0);
 
         // Right zone (packed cleanly from right edge -> left):
-        // [Show Desktop] | [Date & Time] [Battery/Power] [Volume] [Brightness] [Network/Wi-Fi] [Bluetooth] [Pinned Trays...] [Tray v]
+        // [Show Desktop] | [Date & Time] [Battery/Power] [Volume] [Brightness] [Network/Wi-Fi] [Bluetooth] [DND] [Awake] [Pinned Trays...] [Tray v]
         let mut rx = w - 8.0;
 
         let desktop_w = 28.0;
@@ -1560,23 +1624,57 @@ impl TopMenuBarInner {
             None
         };
 
+        // QA-12: Reserve minimum breathing room for Logo + truncated App Name + Tray chevron
+        // before placing pinned tray icons so right controls NEVER collide with foreground app name!
+        let tray_w = 26.0;
+        let min_app_w = 56.0;
+        let min_pin_left = logo.right + 4.0 + min_app_w + 8.0 + tray_w + 2.0;
+
         let mut pinned_trays = Vec::with_capacity(self.pinned_tray_icons.len());
         for _ in &self.pinned_tray_icons {
+            if rx - 26.0 < min_pin_left {
+                break;
+            }
             let r = rect(rx - 26.0, top, rx, bot);
             pinned_trays.push(r);
             rx = r.left - 2.0;
         }
         pinned_trays.reverse();
 
-        let tray_w = 26.0;
-        let tray_btn = rect(rx - tray_w, top, rx, bot);
+        let tray_left = (rx - tray_w).max(logo.right + 4.0);
+        let tray_btn = rect(tray_left, top, tray_left + tray_w, bot);
+
+        // Clamp foreground app name strictly to the left of `tray_btn` (truncated cleanly by DirectWrite ellipsis)
+        let app_left = logo.right + 4.0;
+        let max_app_right = (tray_btn.left - 8.0).max(app_left);
+        let app_right = (app_left + desired_app_w).min(max_app_right);
+        let app_name = rect(app_left, top, app_right, bot);
+
+        // Optional macOS-style Update Pill right next to the Tray chevron (zero footprint when up-to-date!)
+        let update_btn = if let Some((ref label, _, _)) = self.update_pill_spec() {
+            let txt_w = self
+                .renderer
+                .measure_text_width(label, &self.renderer.fmt_small, 140.0)
+                .min(140.0);
+            let pill_w = (10.0 + 10.0 + 4.5 + txt_w + 10.0).clamp(72.0, 148.0);
+            let u_right = tray_btn.left - 6.0;
+            let u_left = u_right - pill_w;
+            if u_left >= app_name.right + 12.0 {
+                Some(rect(u_left, top, u_right, bot))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let right_zone_left = update_btn.map(|r| r.left).unwrap_or(tray_btn.left);
 
         // Optional live CPU / Memory / GPU telemetry capsule right after the active app title
         // (fixed slot widths keep digits rock-steady; automatically hides on ultra-narrow displays)
         let perf_btn = if self.show_perf_monitor {
             let perf_left = app_name.right + 10.0;
             let perf_w = 190.0;
-            if tray_btn.left - perf_left >= perf_w + 14.0 {
+            if right_zone_left - perf_left >= perf_w + 14.0 {
                 Some(rect(perf_left, top, perf_left + perf_w, bot))
             } else {
                 None
@@ -1606,7 +1704,7 @@ impl TopMenuBarInner {
             top,
             bot,
             left_zone_right,
-            tray_btn.left,
+            right_zone_left,
             lyric_desired_w,
         );
 
@@ -1615,6 +1713,7 @@ impl TopMenuBarInner {
             app_name,
             perf_btn,
             media_pill,
+            update_btn,
             tray_btn,
             pinned_trays,
             awake_btn,
@@ -1659,6 +1758,11 @@ impl TopMenuBarInner {
         if let Some(mr) = l.media_pill {
             if point_in_rect(x, y, mr) {
                 return Some(TopHit::Media);
+            }
+        }
+        if let Some(ur) = l.update_btn {
+            if point_in_rect(x, y, ur) {
+                return Some(TopHit::Update);
             }
         }
         if point_in_rect(x, y, l.tray_btn) {
@@ -1731,7 +1835,7 @@ impl TopMenuBarInner {
         );
 
         let ha = self.hover_alpha.pos.clamp(0.0, 1.0);
-        let suppress_outer_hover = self.hover == Some(TopHit::Media);
+        let suppress_outer_hover = matches!(self.hover, Some(TopHit::Media | TopHit::Update));
         if self.hover_pill_ready
             && !suppress_outer_hover
             && ha > 0.01
@@ -1843,6 +1947,19 @@ impl TopMenuBarInner {
                 &self.renderer.fmt_small,
                 rect(text_left, mr.top, (text_left + text_w + 2.0).min(mr.right - pad_x + 2.0), mr.bottom),
                 self.ink(0.92),
+            );
+        }
+
+        // 2.8 Right-leading: Optional New Version / Live Update Progress Capsule
+        if let (Some(ur), Some((label, is_green, progress))) =
+            (layout.update_btn, self.update_pill_spec())
+        {
+            self.draw_update_pill(
+                ur,
+                &label,
+                is_green,
+                progress,
+                self.hover == Some(TopHit::Update),
             );
         }
 
@@ -2065,6 +2182,79 @@ impl TopMenuBarInner {
             .fill_rr(rect(cx - half, cy + gap * 0.5, cx - gap * 0.5, cy + half), 1.1, c_bl);
         self.renderer
             .fill_rr(rect(cx + gap * 0.5, cy + gap * 0.5, cx + half, cy + half), 1.1, c_br);
+    }
+
+    fn draw_update_pill(
+        &self,
+        r: D2D_RECT_F,
+        label: &str,
+        is_green: bool,
+        progress: Option<f32>,
+        hovered: bool,
+    ) {
+        let rad = ((r.bottom - r.top) * 0.5).max(8.0);
+        let (fill_dark, fill_light, rim_dark, rim_light, accent_dark, accent_light) = if is_green {
+            (
+                rgba(0.14, 0.72, 0.44, if hovered { 0.36 } else { 0.24 }),
+                rgba(0.08, 0.58, 0.34, if hovered { 0.22 } else { 0.14 }),
+                rgba(0.36, 0.94, 0.64, if hovered { 0.78 } else { 0.50 }),
+                rgba(0.06, 0.54, 0.30, if hovered { 0.58 } else { 0.34 }),
+                rgba(0.46, 0.96, 0.68, 0.98),
+                rgba(0.04, 0.48, 0.26, 0.98),
+            )
+        } else {
+            (
+                rgba(0.18, 0.54, 1.0, if hovered { 0.36 } else { 0.24 }),
+                rgba(0.06, 0.46, 0.94, if hovered { 0.20 } else { 0.12 }),
+                rgba(0.46, 0.78, 1.0, if hovered { 0.78 } else { 0.50 }),
+                rgba(0.06, 0.46, 0.94, if hovered { 0.58 } else { 0.34 }),
+                rgba(0.56, 0.84, 1.0, 0.98),
+                rgba(0.04, 0.40, 0.88, 0.98),
+            )
+        };
+        let fill = lerp_rgba(fill_dark, fill_light, self.light_t.pos);
+        let rim = lerp_rgba(rim_dark, rim_light, self.light_t.pos);
+        let accent = lerp_rgba(accent_dark, accent_light, self.light_t.pos);
+        let txt_col = lerp_rgba(
+            rgba(0.96, 0.98, 1.0, if hovered { 1.0 } else { 0.94 }),
+            accent_light,
+            self.light_t.pos,
+        );
+
+        self.renderer.fill_rr(r, rad, fill);
+        if let Some(frac) = progress {
+            let prog_w = ((r.right - r.left) * frac.clamp(0.0, 1.0)).max(rad);
+            let prog_col = lerp_rgba(
+                rgba(0.28, 0.66, 1.0, 0.32),
+                rgba(0.06, 0.46, 0.94, 0.20),
+                self.light_t.pos,
+            );
+            self.renderer.push_clip(rect(r.left, r.top, (r.left + prog_w).min(r.right), r.bottom));
+            self.renderer.fill_rr(r, rad, prog_col);
+            self.renderer.pop_clip();
+        }
+        self.renderer.stroke_rr(r, rad, 0.9, rim);
+
+        // Crisp downward download arrow (available/downloading) or upward install arrow (ready)
+        let cy = (r.top + r.bottom) * 0.5;
+        let ix = r.left + 13.0;
+        if is_green {
+            self.renderer.draw_line(ix, cy + 4.0, ix, cy - 3.6, 1.45, accent);
+            self.renderer.draw_line(ix - 3.0, cy - 0.8, ix, cy - 3.8, 1.45, accent);
+            self.renderer.draw_line(ix + 3.0, cy - 0.8, ix, cy - 3.8, 1.45, accent);
+        } else {
+            self.renderer.draw_line(ix, cy - 4.0, ix, cy + 2.8, 1.45, accent);
+            self.renderer.draw_line(ix - 2.9, cy + 0.1, ix, cy + 3.0, 1.45, accent);
+            self.renderer.draw_line(ix + 2.9, cy + 0.1, ix, cy + 3.0, 1.45, accent);
+            self.renderer.draw_line(ix - 3.6, cy + 4.8, ix + 3.6, cy + 4.8, 1.25, accent);
+        }
+
+        self.renderer.draw_text(
+            label,
+            &self.renderer.fmt_small,
+            rect(ix + 7.5, r.top, r.right - 7.0, r.bottom),
+            txt_col,
+        );
     }
 
     fn draw_tray_chevron(&self, r: D2D_RECT_F, hovered: bool) {
@@ -2480,6 +2670,16 @@ impl TopMenuBarInner {
                     });
                 }
             }
+            Some(TopHit::Update) => {
+                if let Some(ur) = layout.update_btn {
+                    self.push_action(TopBarAction::OpenUpdatePanel {
+                        anchor_screen_cx: self.anchor_cx_screen(ur),
+                        bar_bottom_screen_y: bottom_y,
+                        mon_rect: self.mon_rect,
+                        dpi: self.dpi,
+                    });
+                }
+            }
             Some(TopHit::TrayToggle) => self.push_action(TopBarAction::OpenFlyout {
                 kind: FlyoutKind::Tray,
                 anchor_screen_cx: self.anchor_cx_screen(layout.tray_btn),
@@ -2573,6 +2773,16 @@ impl TopMenuBarInner {
     }
 
     fn on_rbutton_up(&mut self, x: f32, y: f32) {
+        if self.hit_test(x, y) == Some(TopHit::Update) {
+            if let UpdatePhase::Available { version, .. } = &self.update_snap.phase {
+                let ver = version.clone();
+                self.dismissed_update_version = Some(ver.clone());
+                self.hover = None;
+                self.render_frame();
+                self.push_action(TopBarAction::DismissUpdateBadge { version: ver });
+            }
+            return;
+        }
         if self.hit_test(x, y) == Some(TopHit::Media) {
             self.push_action(TopBarAction::MediaTogglePlayPause);
             return;
@@ -2817,6 +3027,44 @@ fn point_in_top_keep_alive_zone(pt: POINT, mon_rect: RECT, bar_height_px: i32, d
         && pt.y <= mon_rect.top + bar_height_px + cushion_px
 }
 
+/// Maps an `UpdateSnapshot` + optional dismissed version into a concise TopBar pill label,
+/// green/ready flag, and optional download progress `[0.0..=1.0]`.
+fn update_pill_spec_for(
+    snap: &UpdateSnapshot,
+    dismissed_version: Option<&str>,
+) -> Option<(String, bool, Option<f32>)> {
+    match &snap.phase {
+        UpdatePhase::Available { version, .. } => {
+            if dismissed_version == Some(version.as_str()) {
+                return None;
+            }
+            Some((format!("新版本 v{}", version), false, None))
+        }
+        UpdatePhase::Downloading {
+            downloaded, total, ..
+        } => {
+            let frac = snap.download_fraction();
+            let label = if *total > 0 {
+                let pct = ((*downloaded as f64 / *total as f64) * 100.0)
+                    .round()
+                    .clamp(0.0, 100.0) as u32;
+                format!("更新 {}%", pct)
+            } else {
+                "下载更新中".to_string()
+            };
+            Some((label, false, frac))
+        }
+        UpdatePhase::ReadyToInstall { version, .. } => {
+            Some((format!("安装 v{}", version), true, None))
+        }
+        UpdatePhase::Installing { .. } => Some(("安装中...".to_string(), true, None)),
+        UpdatePhase::Idle
+        | UpdatePhase::Checking
+        | UpdatePhase::UpToDate
+        | UpdatePhase::Error(_) => None,
+    }
+}
+
 /// Places the NetEase / QQ Music live lyric capsule cleanly in the exact horizontal CENTER
 /// between the left zone (App Name / Perf Monitor) and the right zone (Tray chevron).
 fn place_center_lyrics(
@@ -2872,5 +3120,114 @@ mod tests {
         }
         assert!(point_in_top_keep_alive_zone(POINT { x: 1280, y: 60 }, mon, bar_h, dpi));
         assert!(!point_in_top_keep_alive_zone(POINT { x: 1280, y: 120 }, mon, bar_h, dpi));
+    }
+
+    #[test]
+    fn update_pill_spec_tracks_phases_and_respects_version_dismissal() {
+        let mut snap = UpdateSnapshot::default();
+        assert!(update_pill_spec_for(&snap, None).is_none());
+
+        snap.phase = UpdatePhase::Available {
+            version: "4.11.0".into(),
+            asset_name: "DeskPad-Setup-4.11.0.exe".into(),
+            download_url: "https://github.com/LukeNcCode/DeskPad/releases/download/v4.11.0/DeskPad-Setup-4.11.0.exe".into(),
+            size_bytes: 3_300_000,
+            via_node: "GitHub 直连".into(),
+            sha256: None,
+        };
+        assert_eq!(
+            update_pill_spec_for(&snap, None),
+            Some(("新版本 v4.11.0".to_string(), false, None))
+        );
+        // Right-clicking dismisses only the dismissed version, never a newer release!
+        assert!(update_pill_spec_for(&snap, Some("4.11.0")).is_none());
+        assert!(update_pill_spec_for(&snap, Some("4.10.0")).is_some());
+
+        // Downloading / ReadyToInstall always display even if Available was dismissed earlier
+        snap.phase = UpdatePhase::Downloading {
+            version: "4.11.0".into(),
+            downloaded: 500,
+            total: 1000,
+            via_node: "GH-Proxy".into(),
+        };
+        let (lbl, is_green, frac) = update_pill_spec_for(&snap, Some("4.11.0")).unwrap();
+        assert_eq!(lbl, "更新 50%");
+        assert!(!is_green);
+        assert!((frac.unwrap() - 0.5).abs() < 0.001);
+
+        snap.phase = UpdatePhase::ReadyToInstall {
+            version: "4.11.0".into(),
+            installer_path: std::path::PathBuf::from("DeskPad-Setup-4.11.0.exe"),
+            sha256: "a".repeat(64),
+        };
+        assert_eq!(
+            update_pill_spec_for(&snap, Some("4.11.0")),
+            Some(("安装 v4.11.0".to_string(), true, None))
+        );
+    }
+
+    #[test]
+    fn qa12_narrow_high_dpi_topbar_never_overlaps_app_name_and_tray() {
+        let gpu = SharedGpuContext::new().expect("SharedGpuContext");
+        for (mon_w, dpi) in [(1366, 192.0f32), (1280, 192.0f32)] {
+            let mon = RECT {
+                left: 0,
+                top: 0,
+                right: mon_w,
+                bottom: 768,
+            };
+            let tb = TopMenuBar::create(&gpu, HWND::default(), mon, dpi, false, false, true, false)
+                .expect("TopMenuBar::create");
+            let mut inner = tb.inner.borrow_mut();
+            inner.active_app_label = "Visual Studio Code".to_string();
+            inner.status.has_battery = true;
+            inner.status.battery_percent = 88;
+            inner.brightness_available = true;
+            inner.do_not_disturb = true;
+            inner.keep_awake = true;
+            inner.pinned_tray_icons = (0..6)
+                .map(|i| TrayIconItem {
+                    id: crate::tray_proxy::TrayIconId {
+                        hwnd_raw: 0x100 + i as isize,
+                        uid: i,
+                    },
+                    pin_key: format!("tray_{i}"),
+                    target_hwnd: HWND::default(),
+                    uid: i,
+                    callback_msg: 0x0401,
+                    version: 4,
+                    guid: None,
+                    tooltip: format!("Tray {i}"),
+                    proc_name: format!("tray{i}.exe"),
+                    exe_path: None,
+                    hidden: false,
+                    pixels: None,
+                    last_valid_pixels: None,
+                    blink_dimmed: false,
+                    icon_version: 1,
+                    order_seq: i as u64,
+                })
+                .collect();
+
+            let layout = inner.compute_layout();
+            assert!(
+                layout.app_name.right <= layout.tray_btn.left + 0.1,
+                "{mon_w}@{dpi}: app_name.right ({:.1}) overlaps tray_btn.left ({:.1})",
+                layout.app_name.right,
+                layout.tray_btn.left
+            );
+            assert!(
+                layout.tray_btn.left >= layout.logo.right,
+                "{mon_w}@{dpi}: tray_btn.left ({:.1}) overlaps logo.right ({:.1})",
+                layout.tray_btn.left,
+                layout.logo.right
+            );
+            if let Some(first_pin) = layout.pinned_trays.first() {
+                assert!(
+                    layout.tray_btn.right <= first_pin.left + 0.1,
+                    "{mon_w}@{dpi}: tray_btn overlaps first pinned tray"
+                );
+            }
+        }
     }
 }

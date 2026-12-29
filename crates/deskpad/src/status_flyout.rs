@@ -317,6 +317,8 @@ struct StatusFlyoutInner {
     pin_clone_notice: Option<(String, bool)>,
     audio_devices: Vec<AudioDeviceInfo>,
     power_plans: Vec<PowerPlanInfo>,
+    audio_scroll_offset: usize,
+    power_scroll_offset: usize,
     pending_audio_devices: Arc<Mutex<Option<Vec<AudioDeviceInfo>>>>,
     pending_power_plans: Arc<Mutex<Option<Vec<PowerPlanInfo>>>>,
     audio_loading: Arc<AtomicBool>,
@@ -332,6 +334,7 @@ struct StatusFlyoutInner {
 
     // Liquid Glass System Tray Grid state
     tray_icons: Vec<TrayIconItem>,
+    tray_scroll_row: usize,
     tray_pinned_keys: Vec<String>,
     tray_alerted_keys: std::collections::HashSet<String>,
     tray_icon_versions: HashMap<String, u64>,
@@ -455,6 +458,8 @@ impl StatusFlyout {
                 pin_clone_notice: None,
                 audio_devices: Vec::new(),
                 power_plans: Vec::new(),
+                audio_scroll_offset: 0,
+                power_scroll_offset: 0,
                 pending_audio_devices: Arc::new(Mutex::new(None)),
                 pending_power_plans: Arc::new(Mutex::new(None)),
                 audio_loading: Arc::new(AtomicBool::new(false)),
@@ -466,6 +471,7 @@ impl StatusFlyout {
                 wifi_pwd_text: String::new(),
                 wifi_pwd_reveal: false,
                 tray_icons: Vec::new(),
+                tray_scroll_row: 0,
                 tray_pinned_keys: Vec::new(),
                 tray_alerted_keys: std::collections::HashSet::new(),
                 tray_icon_versions: HashMap::new(),
@@ -899,6 +905,7 @@ impl StatusFlyoutInner {
         }
         self.tray_icons = icons;
         self.tray_pinned_keys = pinned_keys;
+        self.clamp_tray_scroll();
         let live_keys: std::collections::HashSet<String> =
             self.tray_icons.iter().map(|t| t.bitmap_key()).collect();
         self.tray_icon_versions.retain(|k, _| live_keys.contains(k));
@@ -972,6 +979,7 @@ impl StatusFlyoutInner {
         self.mon_rect = mon_rect;
         self.dpi = dpi;
         self.settings_scroll_y = 0.0;
+        self.tray_scroll_row = 0;
         self.hovered = None;
         self.dragging_volume = false;
         self.dragging_brightness = None;
@@ -987,6 +995,8 @@ impl StatusFlyoutInner {
             self.cal_month = self.status.month;
         }
         self.refresh_data();
+        self.sync_audio_scroll_to_default();
+        self.sync_power_scroll_to_active();
         self.vol_spring.snap(if self.status.muted {
             0.0
         } else {
@@ -1309,35 +1319,43 @@ impl StatusFlyoutInner {
 
     fn consume_async_data(&mut self) {
         let mut changed = false;
-        if let Ok(mut g) = self.pending_audio_devices.lock() {
-            if let Some(devs) = g.take() {
-                let same = self.audio_devices.len() == devs.len()
-                    && self
-                        .audio_devices
-                        .iter()
-                        .zip(&devs)
-                        .all(|(a, b)| a.id == b.id && a.is_default == b.is_default && a.name == b.name);
-                if !same {
-                    self.audio_devices = devs;
-                    if self.kind == FlyoutKind::Volume {
-                        changed = true;
-                    }
+        let pending_audio = self
+            .pending_audio_devices
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some(devs) = pending_audio {
+            let same = self.audio_devices.len() == devs.len()
+                && self
+                    .audio_devices
+                    .iter()
+                    .zip(&devs)
+                    .all(|(a, b)| a.id == b.id && a.is_default == b.is_default && a.name == b.name);
+            if !same {
+                self.audio_devices = devs;
+                self.sync_audio_scroll_to_default();
+                if self.kind == FlyoutKind::Volume {
+                    changed = true;
                 }
             }
         }
-        if let Ok(mut g) = self.pending_power_plans.lock() {
-            if let Some(plans) = g.take() {
-                let same = self.power_plans.len() == plans.len()
-                    && self
-                        .power_plans
-                        .iter()
-                        .zip(&plans)
-                        .all(|(a, b)| a.guid == b.guid && a.active == b.active && a.name == b.name);
-                if !same {
-                    self.power_plans = plans;
-                    if self.kind == FlyoutKind::Battery {
-                        changed = true;
-                    }
+        let pending_power = self
+            .pending_power_plans
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some(plans) = pending_power {
+            let same = self.power_plans.len() == plans.len()
+                && self
+                    .power_plans
+                    .iter()
+                    .zip(&plans)
+                    .all(|(a, b)| a.guid == b.guid && a.active == b.active && a.name == b.name);
+            if !same {
+                self.power_plans = plans;
+                self.sync_power_scroll_to_active();
+                if self.kind == FlyoutKind::Battery {
+                    changed = true;
                 }
             }
         }
@@ -1528,6 +1546,43 @@ impl StatusFlyoutInner {
 
     // ==================== LIQUID GLASS SYSTEM TRAY PANEL (COMPACT) ====================
 
+    fn tray_max_scroll_row(&self) -> usize {
+        let cols = self.tray_cols().max(1);
+        let total_rows = self.tray_icons.len().div_ceil(cols);
+        total_rows.saturating_sub(5)
+    }
+
+    fn clamp_tray_scroll(&mut self) {
+        let max_row = self.tray_max_scroll_row();
+        if self.tray_scroll_row > max_row {
+            self.tray_scroll_row = max_row;
+        }
+    }
+
+    fn sync_audio_scroll_to_default(&mut self) {
+        let max_off = self.audio_devices.len().saturating_sub(5);
+        self.audio_scroll_offset = self.audio_scroll_offset.min(max_off);
+        if let Some(def_idx) = self.audio_devices.iter().position(|d| d.is_default) {
+            if def_idx < self.audio_scroll_offset {
+                self.audio_scroll_offset = def_idx;
+            } else if def_idx >= self.audio_scroll_offset + 5 {
+                self.audio_scroll_offset = (def_idx + 1 - 5).min(max_off);
+            }
+        }
+    }
+
+    fn sync_power_scroll_to_active(&mut self) {
+        let max_off = self.power_plans.len().saturating_sub(5);
+        self.power_scroll_offset = self.power_scroll_offset.min(max_off);
+        if let Some(act_idx) = self.power_plans.iter().position(|p| p.active) {
+            if act_idx < self.power_scroll_offset {
+                self.power_scroll_offset = act_idx;
+            } else if act_idx >= self.power_scroll_offset + 5 {
+                self.power_scroll_offset = (act_idx + 1 - 5).min(max_off);
+            }
+        }
+    }
+
     fn tray_cell_rect(&self, p: D2D_RECT_F, idx: usize) -> D2D_RECT_F {
         let cols = self.tray_cols();
         let grid_left = p.left + 12.0;
@@ -1592,6 +1647,9 @@ impl StatusFlyoutInner {
 
         let cols = self.tray_cols();
         let max_show = cols * 5;
+        let max_scroll_row = self.tray_max_scroll_row();
+        let scroll_row = self.tray_scroll_row.min(max_scroll_row);
+        let start_idx = scroll_row * cols;
         if self.tray_icons.is_empty() {
             self.renderer.draw_text(
                 "暂无托盘图标",
@@ -1600,8 +1658,15 @@ impl StatusFlyoutInner {
                 self.ink(0.56 * alpha),
             );
         } else {
-            for (i, item) in self.tray_icons.iter().take(max_show).enumerate() {
-                let cell = self.tray_cell_rect(p, i);
+            for (vis_slot, item) in self
+                .tray_icons
+                .iter()
+                .skip(start_idx)
+                .take(max_show)
+                .enumerate()
+            {
+                let i = start_idx + vis_slot;
+                let cell = self.tray_cell_rect(p, vis_slot);
                 let pin_r = self.tray_pin_rect(cell);
                 let is_pinned = self.tray_pinned_keys.iter().any(|k| k == &item.pin_key);
                 let cell_hov = self.hovered == Some(FlyoutHit::TrayIcon(i))
@@ -2622,7 +2687,7 @@ impl StatusFlyoutInner {
     }
 
     fn settings_game_card_rect(&self, p: D2D_RECT_F) -> D2D_RECT_F {
-        let count = self.settings_cfg.game_fullscreen_blacklist.len().min(6);
+        let count = self.settings_cfg.game_fullscreen_blacklist.len();
         let h = if count == 0 {
             54.0
         } else {
@@ -2632,7 +2697,7 @@ impl StatusFlyoutInner {
     }
 
     fn settings_game_chip_rects(&self, p: D2D_RECT_F) -> Vec<(D2D_RECT_F, usize)> {
-        let count = self.settings_cfg.game_fullscreen_blacklist.len().min(6);
+        let count = self.settings_cfg.game_fullscreen_blacklist.len();
         if count == 0 {
             return Vec::new();
         }
@@ -3684,8 +3749,11 @@ impl StatusFlyoutInner {
                 self.ink(0.54 * alpha),
             );
         } else {
-            for (i, dev) in self.audio_devices.iter().take(5).enumerate() {
-                let row_y = list_top + i as f32 * 36.0;
+            let max_off = self.audio_devices.len().saturating_sub(5);
+            let off = self.audio_scroll_offset.min(max_off);
+            for (vis_slot, dev) in self.audio_devices.iter().skip(off).take(5).enumerate() {
+                let i = off + vis_slot;
+                let row_y = list_top + vis_slot as f32 * 36.0;
                 let row_r = rect(p.left + 12.0, row_y, p.right - 12.0, row_y + 32.0);
                 let hov = self.hovered == Some(FlyoutHit::AudioDevice(i));
                 if dev.is_default {
@@ -3853,8 +3921,11 @@ impl StatusFlyoutInner {
         );
 
         let list_top = sec_y + 28.0;
-        for (i, plan) in self.power_plans.iter().take(5).enumerate() {
-            let ry = list_top + i as f32 * 36.0;
+        let max_off = self.power_plans.len().saturating_sub(5);
+        let off = self.power_scroll_offset.min(max_off);
+        for (vis_slot, plan) in self.power_plans.iter().skip(off).take(5).enumerate() {
+            let i = off + vis_slot;
+            let ry = list_top + vis_slot as f32 * 36.0;
             let rr = rect(p.left + 12.0, ry, p.right - 12.0, ry + 32.0);
             let hov = self.hovered == Some(FlyoutHit::PowerPlan(i));
             if plan.active {
@@ -4203,9 +4274,14 @@ impl StatusFlyoutInner {
         let p = self.panel_rect_dip();
         match self.kind {
             FlyoutKind::Tray => {
-                let max_show = self.tray_icons.len().min(self.tray_cols() * 5);
-                for i in 0..max_show {
-                    let cell = self.tray_cell_rect(p, i);
+                let cols = self.tray_cols();
+                let max_show = cols * 5;
+                let scroll_row = self.tray_scroll_row.min(self.tray_max_scroll_row());
+                let start_idx = scroll_row * cols;
+                let vis_count = self.tray_icons.len().saturating_sub(start_idx).min(max_show);
+                for vis_slot in 0..vis_count {
+                    let i = start_idx + vis_slot;
+                    let cell = self.tray_cell_rect(p, vis_slot);
                     if point_in_rect(x, y, cell) {
                         let pin_r = self.tray_pin_rect(cell);
                         if point_in_rect(x, y, pin_r) {
@@ -4453,8 +4529,12 @@ impl StatusFlyoutInner {
                     return Some(FlyoutHit::VolumeSlider);
                 }
                 let list_top = p.top + 126.0;
-                for i in 0..self.audio_devices.len().min(5) {
-                    let ry = list_top + i as f32 * 36.0;
+                let max_off = self.audio_devices.len().saturating_sub(5);
+                let off = self.audio_scroll_offset.min(max_off);
+                let vis_count = self.audio_devices.len().saturating_sub(off).min(5);
+                for vis_slot in 0..vis_count {
+                    let i = off + vis_slot;
+                    let ry = list_top + vis_slot as f32 * 36.0;
                     if point_in_rect(x, y, rect(p.left + 12.0, ry, p.right - 12.0, ry + 32.0)) {
                         return Some(FlyoutHit::AudioDevice(i));
                     }
@@ -4466,8 +4546,12 @@ impl StatusFlyoutInner {
             }
             FlyoutKind::Battery => {
                 let list_top = p.top + 126.0;
-                for i in 0..self.power_plans.len().min(5) {
-                    let ry = list_top + i as f32 * 36.0;
+                let max_off = self.power_plans.len().saturating_sub(5);
+                let off = self.power_scroll_offset.min(max_off);
+                let vis_count = self.power_plans.len().saturating_sub(off).min(5);
+                for vis_slot in 0..vis_count {
+                    let i = off + vis_slot;
+                    let ry = list_top + vis_slot as f32 * 36.0;
                     if point_in_rect(x, y, rect(p.left + 12.0, ry, p.right - 12.0, ry + 32.0)) {
                         return Some(FlyoutHit::PowerPlan(i));
                     }
@@ -5137,14 +5221,65 @@ impl StatusFlyoutInner {
     }
 
     fn on_mouse_wheel(&mut self, delta: i16) {
+        if delta == 0 {
+            return;
+        }
         match self.kind {
             FlyoutKind::Volume => {
-                let step = if delta > 0 { 4 } else { -4 };
-                system_status::adjust_master_volume(step);
-                self.status = system_status::query_system_status();
-                self.notify_dock();
-                self.start_anim_timer();
-                self.request_render();
+                let p = self.panel_rect_dip();
+                let over_device_list = self.audio_devices.len() > 5
+                    && self.mouse_dip.1 >= p.top + 118.0
+                    && self.mouse_dip.1 <= p.bottom - 42.0;
+                if over_device_list {
+                    let max_off = self.audio_devices.len().saturating_sub(5);
+                    let next = if delta < 0 {
+                        (self.audio_scroll_offset + 1).min(max_off)
+                    } else {
+                        self.audio_scroll_offset.saturating_sub(1)
+                    };
+                    if next != self.audio_scroll_offset {
+                        self.audio_scroll_offset = next;
+                        self.hovered = self.hit_test(self.mouse_dip.0, self.mouse_dip.1);
+                        self.request_render();
+                    }
+                } else {
+                    let step = if delta > 0 { 4 } else { -4 };
+                    system_status::adjust_master_volume(step);
+                    self.status = system_status::query_system_status();
+                    self.notify_dock();
+                    self.start_anim_timer();
+                    self.request_render();
+                }
+            }
+            FlyoutKind::Battery => {
+                let max_off = self.power_plans.len().saturating_sub(5);
+                if max_off > 0 {
+                    let next = if delta < 0 {
+                        (self.power_scroll_offset + 1).min(max_off)
+                    } else {
+                        self.power_scroll_offset.saturating_sub(1)
+                    };
+                    if next != self.power_scroll_offset {
+                        self.power_scroll_offset = next;
+                        self.hovered = self.hit_test(self.mouse_dip.0, self.mouse_dip.1);
+                        self.request_render();
+                    }
+                }
+            }
+            FlyoutKind::Tray => {
+                let max_row = self.tray_max_scroll_row();
+                if max_row > 0 {
+                    let next = if delta < 0 {
+                        (self.tray_scroll_row + 1).min(max_row)
+                    } else {
+                        self.tray_scroll_row.saturating_sub(1)
+                    };
+                    if next != self.tray_scroll_row {
+                        self.tray_scroll_row = next;
+                        self.hovered = self.hit_test(self.mouse_dip.0, self.mouse_dip.1);
+                        self.request_render();
+                    }
+                }
             }
             FlyoutKind::Brightness => {
                 let delta_pct: i32 = if delta > 0 { 5 } else { -5 };
@@ -5169,9 +5304,7 @@ impl StatusFlyoutInner {
                     }
                 }
             }
-            FlyoutKind::Battery
-            | FlyoutKind::Tray
-            | FlyoutKind::Bluetooth
+            FlyoutKind::Bluetooth
             | FlyoutKind::Network
             | FlyoutKind::Media => {}
         }
@@ -5291,7 +5424,9 @@ impl StatusFlyoutInner {
 
     fn tray_cell_screen_rect(&self, idx: usize) -> RECT {
         let p = self.panel_rect_dip();
-        let c = self.tray_cell_rect(p, idx);
+        let start_idx = self.tray_scroll_row.min(self.tray_max_scroll_row()) * self.tray_cols();
+        let vis_slot = idx.saturating_sub(start_idx);
+        let c = self.tray_cell_rect(p, vis_slot);
         let s = self.dpi / 96.0;
         RECT {
             left: self.win_left_px + (c.left * s).round() as i32,
@@ -5307,6 +5442,13 @@ impl StatusFlyoutInner {
         };
         if let Some(pos) = self.tray_pinned_keys.iter().position(|k| k == &pin_key) {
             self.tray_pinned_keys.remove(pos);
+        } else if self.tray_pinned_keys.len() >= crate::dock_config::MAX_PINNED_TRAY_ICONS {
+            self.tray_notice = Some((
+                "最多置顶 6 个，取消一个后可替换".to_string(),
+                Instant::now(),
+            ));
+            self.render_frame();
+            return;
         } else {
             self.tray_pinned_keys.push(pin_key.clone());
         }
@@ -5818,7 +5960,7 @@ fn settings_tab_content_height_dip(tab: SettingsTab, game_blacklist_len: usize) 
         SettingsTab::TopBarScreen => 418.0,
         SettingsTab::Shortcuts => 384.0,
         SettingsTab::System => {
-            let count = game_blacklist_len.min(6);
+            let count = game_blacklist_len;
             let game_h = if count == 0 {
                 54.0
             } else {
@@ -5866,5 +6008,184 @@ mod tests {
                 SETTINGS_PANEL_H_DIP
             );
         }
+    }
+
+    #[test]
+    fn qa14_tray_flyout_scrolls_to_access_beyond_25_icons() {
+        let gpu = SharedGpuContext::new().expect("SharedGpuContext");
+        let flyout = StatusFlyout::create(&gpu, HWND::default(), 96.0, SystemStatus::default())
+            .expect("StatusFlyout::create");
+        let mut inner = flyout.inner.borrow_mut();
+        inner.kind = FlyoutKind::Tray;
+        inner.tray_icons = (0..36)
+            .map(|i| TrayIconItem {
+                id: crate::tray_proxy::TrayIconId {
+                    hwnd_raw: 0x400 + i as isize,
+                    uid: i,
+                },
+                pin_key: format!("tray_{i}"),
+                target_hwnd: HWND::default(),
+                uid: i,
+                callback_msg: 0x0401,
+                version: 4,
+                guid: None,
+                tooltip: format!("Tray {i}"),
+                proc_name: format!("tray{i}.exe"),
+                exe_path: None,
+                hidden: false,
+                pixels: None,
+                last_valid_pixels: None,
+                blink_dimmed: false,
+                icon_version: 1,
+                order_seq: i as u64,
+            })
+            .collect();
+        let (pw, ph) = inner.compute_panel_size_dip();
+        inner.panel_w_dip = pw;
+        inner.panel_h_dip = ph;
+        let _ = inner.renderer.resize((pw + 32.0) as u32, (ph + 32.0) as u32, 96.0);
+
+        let mut reached = std::collections::HashSet::new();
+        for _step in 0..8 {
+            let p = inner.panel_rect_dip();
+            let cols = inner.tray_cols();
+            for vis in 0..(cols * 5) {
+                let c = inner.tray_cell_rect(p, vis);
+                if let Some(FlyoutHit::TrayIcon(idx)) =
+                    inner.hit_test((c.left + c.right) * 0.5, (c.top + c.bottom) * 0.5)
+                {
+                    reached.insert(idx);
+                }
+            }
+            inner.on_mouse_wheel(-120);
+        }
+        assert_eq!(
+            reached.len(),
+            36,
+            "scrolling tray flyout must reach all 36 icons, only reached {}",
+            reached.len()
+        );
+    }
+
+    #[test]
+    fn qa16_volume_and_battery_flyouts_scroll_to_reach_all_items_and_active_item() {
+        let gpu = SharedGpuContext::new().expect("SharedGpuContext");
+        let flyout = StatusFlyout::create(&gpu, HWND::default(), 96.0, SystemStatus::default())
+            .expect("StatusFlyout::create");
+        let mut inner = flyout.inner.borrow_mut();
+
+        // 1. Volume: 10 audio devices with #9 as default
+        inner.kind = FlyoutKind::Volume;
+        *inner.pending_audio_devices.lock().unwrap() = Some(
+            (0..10)
+                .map(|i| AudioDeviceInfo {
+                    id: format!("dev_{i}"),
+                    name: format!("Speaker {i}"),
+                    is_default: i == 9,
+                })
+                .collect(),
+        );
+        inner.consume_async_data();
+        let (pw, ph) = inner.compute_panel_size_dip();
+        inner.panel_w_dip = pw;
+        inner.panel_h_dip = ph;
+        let _ = inner.renderer.resize((pw + 32.0) as u32, (ph + 32.0) as u32, 96.0);
+        let p = inner.panel_rect_dip();
+        // Default device (#9) must be directly reachable right after data arrives!
+        let mut reached_vol = std::collections::HashSet::new();
+        let list_mid_x = (p.left + p.right) * 0.5;
+        let list_mid_y = p.top + 128.0 + 36.0;
+        inner.mouse_dip = (list_mid_x, list_mid_y);
+        let mut saw_default_immediately = false;
+        for row in 0..5 {
+            let y = p.top + 128.0 + row as f32 * 36.0 + 18.0;
+            if let Some(FlyoutHit::AudioDevice(idx)) = inner.hit_test(list_mid_x, y) {
+                if idx == 9 {
+                    saw_default_immediately = true;
+                }
+                reached_vol.insert(idx);
+            }
+        }
+        assert!(saw_default_immediately, "default audio device #9 should be visible on open");
+        for _ in 0..10 {
+            inner.on_mouse_wheel(120);
+            for row in 0..5 {
+                let y = p.top + 128.0 + row as f32 * 36.0 + 18.0;
+                if let Some(FlyoutHit::AudioDevice(idx)) = inner.hit_test(list_mid_x, y) {
+                    reached_vol.insert(idx);
+                }
+            }
+        }
+        assert_eq!(reached_vol.len(), 10, "all 10 audio devices must be reachable via scroll");
+
+        // 2. Battery: 10 power plans with #9 active
+        inner.kind = FlyoutKind::Battery;
+        *inner.pending_power_plans.lock().unwrap() = Some(
+            (0..10)
+                .map(|i| PowerPlanInfo {
+                    guid: windows::core::GUID::from_u128(i as u128 + 1),
+                    name: format!("Plan {i}"),
+                    active: i == 9,
+                })
+                .collect(),
+        );
+        inner.consume_async_data();
+        let (pw, ph) = inner.compute_panel_size_dip();
+        inner.panel_w_dip = pw;
+        inner.panel_h_dip = ph;
+        let _ = inner.renderer.resize((pw + 32.0) as u32, (ph + 32.0) as u32, 96.0);
+        let p = inner.panel_rect_dip();
+        let mut reached_bat = std::collections::HashSet::new();
+        let mut saw_active_immediately = false;
+        for row in 0..5 {
+            let y = p.top + 126.0 + row as f32 * 36.0 + 18.0;
+            if let Some(FlyoutHit::PowerPlan(idx)) = inner.hit_test((p.left + p.right) * 0.5, y) {
+                if idx == 9 {
+                    saw_active_immediately = true;
+                }
+                reached_bat.insert(idx);
+            }
+        }
+        assert!(saw_active_immediately, "active power plan #9 should be visible on open");
+        for _ in 0..10 {
+            inner.on_mouse_wheel(120);
+            for row in 0..5 {
+                let y = p.top + 126.0 + row as f32 * 36.0 + 18.0;
+                if let Some(FlyoutHit::PowerPlan(idx)) = inner.hit_test((p.left + p.right) * 0.5, y) {
+                    reached_bat.insert(idx);
+                }
+            }
+        }
+        assert_eq!(reached_bat.len(), 10, "all 10 power plans must be reachable via scroll");
+    }
+
+    #[test]
+    fn qa17_game_blacklist_beyond_6_items_all_reachable_and_removable() {
+        let h6 = settings_tab_content_height_dip(SettingsTab::System, 6);
+        let h10 = settings_tab_content_height_dip(SettingsTab::System, 10);
+        assert!(
+            h10 > h6,
+            "content height for 10 game blacklist entries ({h10}) MUST exceed 6 entries ({h6})"
+        );
+
+        let gpu = SharedGpuContext::new().expect("SharedGpuContext");
+        let flyout = StatusFlyout::create(&gpu, HWND::default(), 96.0, SystemStatus::default())
+            .expect("StatusFlyout::create");
+        let mut inner = flyout.inner.borrow_mut();
+        inner.kind = FlyoutKind::Settings;
+        inner.settings_tab = SettingsTab::System;
+        inner.settings_cfg.game_fullscreen_blacklist =
+            (0..10).map(|i| format!("game_{i}.exe")).collect();
+        let (pw, ph) = inner.compute_panel_size_dip();
+        inner.panel_w_dip = pw;
+        inner.panel_h_dip = ph;
+        assert!(inner.settings_max_scroll() > 0.0, "10 game chips must enable scrolling");
+        let p = inner.panel_rect_dip();
+        let chips = inner.settings_game_chip_rects(p);
+        assert_eq!(
+            chips.len(),
+            10,
+            "all 10 game blacklist entries must have removable chip rects (not capped at 6)"
+        );
     }
 }

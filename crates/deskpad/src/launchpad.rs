@@ -132,9 +132,14 @@ struct ContextMenu {
     x: f32,
     y: f32,
     width: f32,
+    content_h: f32,
+    visible_h: f32,
+    scroll_y: f32,
     entries: Vec<MenuEntry>,
     hovered: Option<usize>,
 }
+
+const SHARED_PLACEHOLDER_KEY: &str = "__deskpad_shared_placeholder__";
 
 #[derive(Debug, Clone)]
 struct MenuEntry {
@@ -221,7 +226,8 @@ struct LaunchpadAppInner {
     icon_cache: HashMap<String, IconPixels>,
     search_only_icon_ids: HashSet<String>,
     loading_search_icon_ids: HashSet<String>,
-    pending_search_icons: Arc<Mutex<Vec<(String, Option<IconPixels>)>>>,
+    icon_session_gen: u64,
+    pending_search_icons: Arc<Mutex<Vec<(u64, String, Option<IconPixels>)>>>,
     visuals: HashMap<String, VisualSlot>,
 
     state: VisibilityState,
@@ -244,6 +250,7 @@ struct LaunchpadAppInner {
     // Search & IME
     query: String,
     ime_comp: String,
+    pending_high_surrogate: Option<u16>,
     query_selected_all: bool,
     caret_visible: bool,
     filtered_indices: Vec<usize>,
@@ -252,6 +259,9 @@ struct LaunchpadAppInner {
     // Pagination & Interaction
     current_page: usize,
     page_offset: Spring1D,
+    wheel_accum_y: i32,
+    wheel_accum_x: i32,
+    last_wheel_at: Instant,
     hover_item_id: Option<String>,
     hover_toolbar: Option<u8>, // 1 = folder, 2 = settings, 3 = clear search
     hover_web_btn: Option<u8>, // 0 = main web search button, 1 = bing, 2 = baidu, 3 = google
@@ -458,8 +468,10 @@ impl LaunchpadApp {
                 init_h as i32,
                 SWP_NOACTIVATE | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
             );
-            let renderer =
+            let mut renderer =
                 Renderer::new_with_shared(&shared_gpu, overlay_hwnd, init_w, init_h, init_dpi)?;
+            let shared_placeholder = icon_loader::make_fallback_icon(64);
+            let _ = renderer.ensure_icon(SHARED_PLACEHOLDER_KEY, &shared_placeholder);
             let config = AppConfig::load();
             let vault_state = VaultState::load();
             let init_clip_days = dock
@@ -501,6 +513,7 @@ impl LaunchpadApp {
                 icon_cache: HashMap::new(),
                 search_only_icon_ids: HashSet::new(),
                 loading_search_icon_ids: HashSet::new(),
+                icon_session_gen: 1,
                 pending_search_icons: Arc::new(Mutex::new(Vec::new())),
                 visuals: HashMap::new(),
                 state: VisibilityState::Hidden,
@@ -521,12 +534,16 @@ impl LaunchpadApp {
                 pending_vault_action: None,
                 query: String::new(),
                 ime_comp: String::new(),
+                pending_high_surrogate: None,
                 query_selected_all: false,
                 caret_visible: true,
                 filtered_indices: Vec::new(),
                 selected_idx: None,
                 current_page: 0,
                 page_offset: Spring1D::new(0.0),
+                wheel_accum_y: 0,
+                wheel_accum_x: 0,
+                last_wheel_at: Instant::now() - Duration::from_secs(10),
                 hover_item_id: None,
                 hover_toolbar: None,
                 hover_web_btn: None,
@@ -688,7 +705,8 @@ impl LaunchpadAppInner {
         // Retain already-uploaded GPU textures for still-cached items
         let valid_ids: std::collections::HashSet<&str> =
             self.icon_cache.keys().map(String::as_str).collect();
-        self.renderer.retain_icons(|id| valid_ids.contains(id));
+        self.renderer
+            .retain_icons(|id| id == SHARED_PLACEHOLDER_KEY || valid_ids.contains(id));
         for (id, px) in &self.icon_cache {
             let _ = self.renderer.ensure_icon(id, px);
         }
@@ -697,8 +715,7 @@ impl LaunchpadAppInner {
         self.visuals
             .retain(|id, _| self.items.iter().any(|it| &it.id == id));
 
-        self.rebuild_filter();
-        self.clamp_page();
+        self.rebuild_filter_preserving_selection();
         self.dirty_shortcuts = false;
         self.mark_full_redraw();
     }
@@ -711,17 +728,19 @@ impl LaunchpadAppInner {
         self.pending_dirty_tiles.clear();
     }
 
-    /// Lazily decodes & uploads icons for currently visible search results (such as `shell:AppsFolder`
-    /// system/store apps) asynchronously on a background STA worker so typing NEVER blocks the UI thread.
+    /// Lazily decodes & uploads icons for currently visible search results (plus adjacent 1 page
+    /// so spring page transitions never show blank gaps) asynchronously on a background STA worker.
     fn ensure_visible_icons_loaded(&mut self) {
         let layout = self.compute_layout();
         let per_page = layout.per_page.max(1);
-        let start = self
-            .current_page
+        let total_pages = self.total_pages(&layout);
+        let p_min = self.current_page.saturating_sub(1);
+        let p_max = (self.current_page + 1).min(total_pages.saturating_sub(1));
+        let start = p_min
             .saturating_mul(per_page)
             .min(self.filtered_indices.len());
-        let end = start
-            .saturating_add(per_page)
+        let end = (p_max + 1)
+            .saturating_mul(per_page)
             .min(self.filtered_indices.len());
         let indices: Vec<usize> = self.filtered_indices[start..end].to_vec();
         let mut jobs: Vec<(String, LaunchTarget, shortcuts::IconSource)> = Vec::new();
@@ -748,14 +767,16 @@ impl LaunchpadAppInner {
         if jobs.is_empty() {
             return;
         }
+        let session_gen = self.icon_session_gen;
         let slot = Arc::clone(&self.pending_search_icons);
         let overlay_raw = self.overlay_hwnd.0 as isize;
         let _ = std::thread::Builder::new()
             .name("deskpad-lp-search-icons".to_string())
             .spawn(move || {
                 struct SearchIconsDropGuard {
+                    session_gen: u64,
                     remaining: Vec<String>,
-                    slot: Arc<Mutex<Vec<(String, Option<IconPixels>)>>>,
+                    slot: Arc<Mutex<Vec<(u64, String, Option<IconPixels>)>>>,
                     overlay_raw: isize,
                 }
                 impl Drop for SearchIconsDropGuard {
@@ -763,7 +784,7 @@ impl LaunchpadAppInner {
                         if !self.remaining.is_empty() {
                             if let Ok(mut q) = self.slot.lock() {
                                 for id in self.remaining.drain(..) {
-                                    q.push((id, None));
+                                    q.push((self.session_gen, id, None));
                                 }
                             }
                             unsafe {
@@ -777,6 +798,7 @@ impl LaunchpadAppInner {
                 }
                 let _com = ComGuard::init_sta();
                 let mut guard = SearchIconsDropGuard {
+                    session_gen,
                     remaining: jobs.iter().map(|(id, _, _)| id.clone()).collect(),
                     slot: Arc::clone(&slot),
                     overlay_raw,
@@ -785,7 +807,7 @@ impl LaunchpadAppInner {
                     let px = icon_loader::load_app_icon(&target, &icon_source);
                     guard.remaining.retain(|x| x != &id);
                     if let Ok(mut q) = slot.lock() {
-                        q.push((id, Some(px)));
+                        q.push((session_gen, id, Some(px)));
                     }
                     unsafe {
                         let h = HWND(overlay_raw as *mut _);
@@ -798,7 +820,7 @@ impl LaunchpadAppInner {
     }
 
     fn consume_async_search_icons(&mut self) {
-        let ready: Vec<(String, Option<IconPixels>)> = self
+        let ready: Vec<(u64, String, Option<IconPixels>)> = self
             .pending_search_icons
             .lock()
             .map(|mut q| std::mem::take(&mut *q))
@@ -807,17 +829,31 @@ impl LaunchpadAppInner {
             return;
         }
         let mut updated = false;
-        for (id, px_opt) in ready {
-            self.loading_search_icon_ids.remove(&id);
-            let exists = self.items.iter().any(|it| it.id == id);
+        for (job_gen, id, px_opt) in ready {
+            if job_gen == self.icon_session_gen {
+                self.loading_search_icon_ids.remove(&id);
+            }
+            // QA-18: Reject stale-session callbacks AND never re-populate search-only icons while Hidden!
+            if job_gen != self.icon_session_gen {
+                continue;
+            }
+            let item_opt = self.items.iter().find(|it| it.id == id);
+            let Some(item) = item_opt else {
+                continue;
+            };
+            let is_search_only = !item.in_main_grid;
             if let Some(px) = px_opt {
-                if exists && (self.state != VisibilityState::Hidden || !self.search_only_icon_ids.contains(&id)) {
-                    let _ = self.renderer.set_icon(&id, &px);
-                    self.icon_cache.insert(id, px);
-                    updated = true;
-                } else if self.search_only_icon_ids.remove(&id) {
+                if self.state == VisibilityState::Hidden && is_search_only {
+                    self.search_only_icon_ids.remove(&id);
                     self.icon_cache.remove(&id);
+                    continue;
                 }
+                let _ = self.renderer.set_icon(&id, &px);
+                self.icon_cache.insert(id.clone(), px);
+                if is_search_only {
+                    self.search_only_icon_ids.insert(id);
+                }
+                updated = true;
             } else if self.search_only_icon_ids.remove(&id) {
                 self.icon_cache.remove(&id);
             }
@@ -829,8 +865,12 @@ impl LaunchpadAppInner {
     }
 
     fn evict_search_only_icons(&mut self) {
-        if self.search_only_icon_ids.is_empty() {
-            return;
+        // Bump icon session generation so any in-flight worker callback from the closed session
+        // is discarded cleanly and NEVER re-populates caches after close!
+        self.icon_session_gen = self.icon_session_gen.wrapping_add(1).max(1);
+        self.loading_search_icon_ids.clear();
+        if let Ok(mut q) = self.pending_search_icons.lock() {
+            q.clear();
         }
         let main_ids: HashSet<String> = self
             .items
@@ -843,11 +883,56 @@ impl LaunchpadAppInner {
                 self.icon_cache.remove(&id);
             }
         }
+        self.icon_cache.retain(|id, _| main_ids.contains(id));
         self.renderer
-            .retain_icons(|id| self.icon_cache.contains_key(id));
+            .retain_icons(|id| id == SHARED_PLACEHOLDER_KEY || self.icon_cache.contains_key(id));
+    }
+
+    fn rebuild_filter_preserving_selection(&mut self) {
+        let prev_id = self
+            .selected_idx
+            .and_then(|pos| self.filtered_indices.get(pos))
+            .and_then(|&idx| self.items.get(idx))
+            .map(|it| it.id.clone());
+        let prev_page = self.current_page;
+        self.rebuild_filter_inner(Some((prev_id, prev_page)));
+    }
+
+    fn tile_bitmap_for(&self, id: &str) -> Option<&windows::Win32::Graphics::Direct2D::ID2D1Bitmap1> {
+        self.renderer
+            .get_icon(id)
+            .or_else(|| self.renderer.get_icon(SHARED_PLACEHOLDER_KEY))
+    }
+
+    fn search_text_scroll_metrics(&self, text: &str, avail_w: f32) -> (f32, f32, f32) {
+        let mut full_w = 0.0f32;
+        if let Some(tl) =
+            self.renderer
+                .create_layout_no_trim(text, &self.renderer.fmt_search, 10_000.0, 40.0)
+        {
+            unsafe {
+                let mut m =
+                    windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+                if tl.GetMetrics(&mut m).is_ok() {
+                    full_w = m.widthIncludingTrailingWhitespace;
+                }
+            }
+        }
+        let scroll_x = (full_w + 4.0 - avail_w).max(0.0);
+        let caret_x = (full_w + 1.5 - scroll_x).clamp(0.0, (avail_w - 2.0).max(0.0));
+        (full_w, scroll_x, caret_x)
+    }
+
+    #[cfg(test)]
+    fn menu_visible_height(&self, menu: &ContextMenu) -> f32 {
+        menu.visible_h
     }
 
     fn rebuild_filter(&mut self) {
+        self.rebuild_filter_inner(None);
+    }
+
+    fn rebuild_filter_inner(&mut self, preserve: Option<(Option<String>, usize)>) {
         let effective = self.effective_query();
         if effective.trim().is_empty() {
             // Plan A: idle Launchpad main grid stays ultra-clean (Desktop + Vault + manually pinned system apps)
@@ -875,8 +960,61 @@ impl LaunchpadAppInner {
                 Some(0)
             };
         }
-        self.current_page = 0;
-        self.page_offset.snap(0.0);
+
+        let layout = self.compute_layout();
+        let per_page = layout.per_page.max(1);
+        let total_pages = self.total_pages(&layout);
+
+        if let Some((prev_id, prev_page)) = preserve {
+            if let Some(ref pid) = prev_id {
+                if let Some(new_pos) = self
+                    .filtered_indices
+                    .iter()
+                    .position(|&idx| self.items.get(idx).map(|it| it.id == *pid).unwrap_or(false))
+                {
+                    self.selected_idx = Some(new_pos);
+                    self.current_page = new_pos / per_page;
+                } else if !self.filtered_indices.is_empty() {
+                    let page = prev_page.min(total_pages.saturating_sub(1));
+                    self.current_page = page;
+                    if self.is_searching() {
+                        self.selected_idx =
+                            Some((page * per_page).min(self.filtered_indices.len() - 1));
+                    }
+                } else {
+                    self.current_page = 0;
+                    self.selected_idx = None;
+                }
+            } else {
+                self.current_page = prev_page.min(total_pages.saturating_sub(1));
+            }
+        } else {
+            self.current_page = 0;
+        }
+
+        let target_page_f = self.current_page as f32;
+        self.page_offset.snap(target_page_f);
+
+        // QA-02: Any matched item whose previous visual coordinate was off-screen (e.g. page 6 ->
+        // page 1 after narrowing a query) snaps directly to its new on-screen slot on frame 1,
+        // while already-visible items retain smooth short-distance reflow!
+        let w = self.renderer.width_dip();
+        for (pos, &item_idx) in self.filtered_indices.iter().enumerate() {
+            let id = &self.items[item_idx].id;
+            let (tx, ty) = self.slot_center(&layout, pos, target_page_f);
+            let on_target_page = tx + layout.cell_w * 0.5 >= 0.0 && tx - layout.cell_w * 0.5 <= w;
+            if on_target_page {
+                if let Some(slot) = self.visuals.get_mut(id) {
+                    let was_offscreen = slot.x.pos + layout.cell_w * 0.5 < 0.0
+                        || slot.x.pos - layout.cell_w * 0.5 > w;
+                    if was_offscreen {
+                        slot.x.snap(tx);
+                        slot.y.snap(ty);
+                    }
+                }
+            }
+        }
+
         self.mark_full_redraw();
         if self.is_searching() {
             self.ensure_visible_icons_loaded();
@@ -1278,6 +1416,7 @@ impl LaunchpadAppInner {
     fn finish_close(&mut self) {
         self.state = VisibilityState::Hidden;
         self.phase_from_alpha = 0.0;
+        self.pending_high_surrogate = None;
         self.stop_timers();
         self.renderer.set_presentation_state(0.0, 0.0, 1.0);
         unsafe {
@@ -1566,18 +1705,17 @@ impl LaunchpadAppInner {
         let w = self.renderer.width_dip();
         let h = self.renderer.height_dip();
 
-        let (cols, rows) = if w >= 1800.0 {
+        let (cols, base_rows) = if w >= 1800.0 {
             (8, 5)
         } else if w >= 1200.0 {
             (7, 5)
         } else {
             (6, 4)
         };
-        let per_page = cols * rows;
 
-        let search_w = (w * 0.24).clamp(280.0, 420.0);
+        let search_w = (w * 0.24).clamp(240.0, 420.0).min((w - 130.0).max(160.0));
         let search_h = 40.0;
-        let search_top = (h * 0.045).clamp(26.0, 48.0);
+        let search_top = (h * 0.045).clamp(16.0, 48.0);
         let search_rect = rect(
             (w - search_w) * 0.5,
             search_top,
@@ -1602,16 +1740,28 @@ impl LaunchpadAppInner {
             btn_y + btn_size,
         );
 
-        let top_area = search_rect.bottom + (h * 0.038).clamp(22.0, 44.0);
-        let bottom_area = (h * 0.075).clamp(54.0, 78.0);
-        let avail_h = (h - top_area - bottom_area).max(200.0);
+        let top_area = search_rect.bottom + (h * 0.032).clamp(14.0, 44.0);
+        let bottom_area = (h * 0.075).clamp(40.0, 78.0);
+        let avail_h = (h - top_area - bottom_area).max(180.0);
 
-        let side_margin = (w * 0.095).clamp(56.0, 180.0);
-        let avail_w = (w - side_margin * 2.0).max(320.0);
+        // QA-08: Choose row count considering BOTH width and height so each cell comfortably fits
+        // icon + 2-line label without spilling into the next row on small/high-DPI screens!
+        let max_fit_rows = (avail_h / 96.0).floor().max(2.0) as usize;
+        let rows = base_rows.min(max_fit_rows).max(2);
+        let per_page = cols * rows;
+
+        let side_margin = (w * 0.095).clamp(32.0, 180.0);
+        let avail_w = (w - side_margin * 2.0).max(280.0);
 
         let cell_w = avail_w / cols as f32;
         let cell_h = avail_h / rows as f32;
-        let icon_size = (cell_w.min(cell_h) * 0.50).clamp(54.0, 76.0);
+        // Reserve 34 DIP label + 6 DIP gap + 12 DIP vertical padding inside each cell
+        let icon_max_from_h = (cell_h - 52.0).max(32.0);
+        let icon_max_from_w = (cell_w * 0.54).max(32.0);
+        let icon_size = (cell_w.min(cell_h) * 0.50)
+            .min(icon_max_from_h)
+            .min(icon_max_from_w)
+            .clamp(32.0, 76.0);
         let dots_y = h - bottom_area * 0.5;
 
         GridLayout {
@@ -1645,6 +1795,62 @@ impl LaunchpadAppInner {
         if self.current_page >= total {
             self.current_page = total.saturating_sub(1);
         }
+    }
+
+    fn set_current_page(&mut self, new_page: usize, sync_selection: bool) {
+        let layout = self.compute_layout();
+        let total = self.total_pages(&layout);
+        let target = new_page.min(total.saturating_sub(1));
+        if target == self.current_page {
+            return;
+        }
+        // QA-01: For long jumps (> 1.5 pages away), snap spring start to within 1 page of target
+        // so we never drag uncached distant intermediate pages across the viewport.
+        let target_f = target as f32;
+        if (target_f - self.page_offset.pos).abs() > 1.5 {
+            let start = if target_f > self.page_offset.pos {
+                target_f - 1.0
+            } else {
+                target_f + 1.0
+            };
+            self.page_offset.snap(start);
+        }
+        self.current_page = target;
+        if sync_selection && !self.filtered_indices.is_empty() {
+            if self.is_searching() || self.selected_idx.is_some() {
+                let first_on_page = (target * layout.per_page).min(self.filtered_indices.len() - 1);
+                self.selected_idx = Some(first_on_page);
+            }
+        }
+        self.mark_full_redraw();
+        if self.is_searching() {
+            self.ensure_visible_icons_loaded();
+        }
+        self.ensure_anim_timer();
+        self.render_frame();
+    }
+
+    fn on_display_geometry_changed(&mut self, w_px: u32, h_px: u32, dpi: f32) {
+        // QA-19: Save selected item position, dismiss any menu (which would sit off-screen),
+        // recompute page from new per_page capacity, and trigger visible-page icon loads!
+        let prev_sel_pos = self.selected_idx;
+        self.menu = None;
+        let _ = self.renderer.resize(w_px, h_px, dpi);
+        let layout = self.compute_layout();
+        let per_page = layout.per_page.max(1);
+        if let Some(pos) = prev_sel_pos.filter(|&p| p < self.filtered_indices.len()) {
+            self.current_page = pos / per_page;
+        } else {
+            self.clamp_page();
+        }
+        let page_f = self.current_page as f32;
+        self.page_offset.snap(page_f);
+        self.snap_visual_slots();
+        if self.is_searching() {
+            self.ensure_visible_icons_loaded();
+        }
+        self.mark_full_redraw();
+        self.request_render();
     }
 
     fn slot_center(&self, layout: &GridLayout, list_pos: usize, page_slide: f32) -> (f32, f32) {
@@ -1965,6 +2171,8 @@ impl LaunchpadAppInner {
                     }
 
                     if self.renderer.end_frame_dirty(&dirty_px) {
+                        let shared_ph = icon_loader::make_fallback_icon(64);
+                        let _ = self.renderer.ensure_icon(SHARED_PLACEHOLDER_KEY, &shared_ph);
                         for (id, px) in &self.icon_cache {
                             let _ = self.renderer.ensure_icon(id, px);
                         }
@@ -2077,6 +2285,8 @@ impl LaunchpadAppInner {
 
         // Auto-recover from GPU device reset / D2DERR_RECREATE_TARGET (e.g. sleep/wake, 3D game exit, GPU switch)
         if self.renderer.end_frame() {
+            let shared_ph = icon_loader::make_fallback_icon(64);
+            let _ = self.renderer.ensure_icon(SHARED_PLACEHOLDER_KEY, &shared_ph);
             for (id, px) in &self.icon_cache {
                 let _ = self.renderer.ensure_icon(id, px);
             }
@@ -2251,14 +2461,8 @@ impl LaunchpadAppInner {
         let item_name = self.items[item_idx].name.clone();
         let in_main_grid = self.items[item_idx].in_main_grid;
         let is_apps_folder = self.items[item_idx].is_apps_folder();
-        let tile_w = (layout.cell_w * 0.84).min(132.0);
-        let tile_h = (layout.cell_h * 0.86).min(132.0);
-        let tile_r = rect(
-            cx - tile_w * 0.5,
-            cy - tile_h * 0.5,
-            cx + tile_w * 0.5,
-            cy + tile_h * 0.5,
-        );
+        let geom = tile_geometry(cx, cy, layout);
+        let tile_r = geom.tile_r;
 
         // Subtle glass halo on hover / keyboard selection / drag
         let halo = hover.max(if selected { 0.85 } else { 0.0 });
@@ -2271,17 +2475,18 @@ impl LaunchpadAppInner {
                 .stroke_rounded_rect(tile_r, 16.0, 1.0, rgba(1.0, 1.0, 1.0, rim_a));
         }
 
-        // Icon position (slightly above vertical center to leave room for 2-line label)
+        // Icon scaled cleanly around `geom.icon_r` center (shares exact geometry with hit_test_item!)
         let icon_s = layout.icon_size * scale;
-        let icon_cy = cy - 14.0;
+        let icon_cx = (geom.icon_r.left + geom.icon_r.right) * 0.5;
+        let icon_cy = (geom.icon_r.top + geom.icon_r.bottom) * 0.5;
         let icon_r = rect(
-            cx - icon_s * 0.5,
+            icon_cx - icon_s * 0.5,
             icon_cy - icon_s * 0.5,
-            cx + icon_s * 0.5,
+            icon_cx + icon_s * 0.5,
             icon_cy + icon_s * 0.5,
         );
 
-        if let Some(bmp) = self.renderer.get_icon(&item_id) {
+        if let Some(bmp) = self.tile_bitmap_for(&item_id) {
             self.renderer.draw_bitmap(bmp, icon_r, alpha);
         }
 
@@ -2309,14 +2514,14 @@ impl LaunchpadAppInner {
         }
 
         // Crisp 2-line centered label with drop shadow (uses cached DirectWrite IDWriteTextLayout!)
-        let label_w = tile_w - 8.0;
-        let label_top = icon_cy + layout.icon_size * 0.5 + 8.0;
-        let label_h = 34.0;
+        let label_w = (geom.label_r.right - geom.label_r.left).max(16.0);
+        let label_top = geom.label_r.top;
+        let label_h = (geom.label_r.bottom - geom.label_r.top).max(16.0);
         if let Some(text_layout) =
             self.renderer
                 .get_or_create_label_layout(&item_id, &item_name, label_w, label_h)
         {
-            let lx = cx - label_w * 0.5;
+            let lx = geom.label_r.left;
             self.renderer
                 .draw_layout(&text_layout, lx, label_top + 1.0, rgba(0.0, 0.0, 0.0, 0.58 * alpha));
             self.renderer
@@ -2365,68 +2570,66 @@ impl LaunchpadAppInner {
                 rgba(1.0, 1.0, 1.0, 0.54 * alpha),
             );
         } else {
-            if let Some(tl) = self.renderer.create_layout(
+            let avail_w = (text_right - text_left).max(16.0);
+            let (_, scroll_x, caret_rel_x) = self.search_text_scroll_metrics(&display_text, avail_w);
+            if let Some(tl) = self.renderer.create_layout_no_trim(
                 &display_text,
                 &self.renderer.fmt_search,
-                text_right - text_left,
+                10_000.0,
                 r.bottom - r.top,
             ) {
+                self.renderer.push_clip(text_rect);
+                let draw_x = text_left - scroll_x;
+                let caret_x = text_left + caret_rel_x;
+                if self.query_selected_all && !self.query.is_empty() {
+                    self.renderer.fill_rounded_rect(
+                        rect(draw_x.max(text_left) - 2.0, r.top + 8.0, caret_x + 2.0, r.bottom - 8.0),
+                        4.0,
+                        rgba(0.35, 0.62, 1.0, 0.36 * alpha),
+                    );
+                }
                 self.renderer
-                    .draw_layout(&tl, text_left, r.top, rgba(1.0, 1.0, 1.0, 0.96 * alpha));
-
-                // Measure text width for caret & IME underline
-                unsafe {
-                    let mut metrics =
-                        windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
-                    if tl.GetMetrics(&mut metrics).is_ok() {
-                        let caret_x = (text_left + metrics.widthIncludingTrailingWhitespace + 1.5)
-                            .min(text_right - 2.0);
-                        if self.query_selected_all && !self.query.is_empty() {
-                            self.renderer.fill_rounded_rect(
-                                rect(text_left - 2.0, r.top + 8.0, caret_x + 2.0, r.bottom - 8.0),
-                                4.0,
-                                rgba(0.35, 0.62, 1.0, 0.36 * alpha),
-                            );
-                        }
-                        if !self.ime_comp.is_empty() {
-                            // Subtle underline during active Chinese IME composition
-                            let mut base_w = 0.0f32;
-                            if !self.query.is_empty() {
-                                if let Some(ql) = self.renderer.create_layout(
-                                    &self.query,
-                                    &self.renderer.fmt_search,
-                                    text_right - text_left,
-                                    r.bottom - r.top,
-                                ) {
-                                    let mut qm =
-                                        windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
-                                    if ql.GetMetrics(&mut qm).is_ok() {
-                                        base_w = qm.widthIncludingTrailingWhitespace;
-                                    }
+                    .draw_layout(&tl, draw_x, r.top, rgba(1.0, 1.0, 1.0, 0.96 * alpha));
+                if !self.ime_comp.is_empty() {
+                    // Subtle underline during active Chinese IME composition using the exact same scroll_x
+                    let mut base_w = 0.0f32;
+                    if !self.query.is_empty() {
+                        if let Some(ql) = self.renderer.create_layout_no_trim(
+                            &self.query,
+                            &self.renderer.fmt_search,
+                            10_000.0,
+                            r.bottom - r.top,
+                        ) {
+                            unsafe {
+                                let mut qm =
+                                    windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+                                if ql.GetMetrics(&mut qm).is_ok() {
+                                    base_w = qm.widthIncludingTrailingWhitespace;
                                 }
                             }
-                            let u_y = r.bottom - 9.0;
-                            self.renderer.draw_line(
-                                text_left + base_w,
-                                u_y,
-                                caret_x,
-                                u_y,
-                                1.4,
-                                rgba(0.65, 0.85, 1.0, 0.9 * alpha),
-                            );
-                        }
-                        if self.caret_visible {
-                            self.renderer.draw_line(
-                                caret_x,
-                                r.top + 10.0,
-                                caret_x,
-                                r.bottom - 10.0,
-                                1.5,
-                                rgba(1.0, 1.0, 1.0, 0.9 * alpha),
-                            );
                         }
                     }
+                    let u_y = r.bottom - 9.0;
+                    self.renderer.draw_line(
+                        (draw_x + base_w).max(text_left),
+                        u_y,
+                        caret_x,
+                        u_y,
+                        1.4,
+                        rgba(0.65, 0.85, 1.0, 0.9 * alpha),
+                    );
                 }
+                if self.caret_visible {
+                    self.renderer.draw_line(
+                        caret_x,
+                        r.top + 10.0,
+                        caret_x,
+                        r.bottom - 10.0,
+                        1.5,
+                        rgba(1.0, 1.0, 1.0, 0.9 * alpha),
+                    );
+                }
+                self.renderer.pop_clip();
             }
 
             // Clear 'x' button inside search pill
@@ -2529,13 +2732,9 @@ impl LaunchpadAppInner {
         if total <= 1 {
             return;
         }
-        let spacing = 18.0;
-        let total_w = (total as f32 - 1.0) * spacing;
-        let start_x = self.renderer.width_dip() * 0.5 - total_w * 0.5;
+        let dots = visible_page_dots(total, self.current_page, self.renderer.width_dip());
         let y = layout.dots_y;
-
-        for p in 0..total {
-            let x = start_x + p as f32 * spacing;
+        for (p, x) in dots {
             let active = p == self.current_page;
             let r = if active { 4.2 } else { 3.2 };
             let a = if active { 0.95 } else { 0.34 };
@@ -2550,15 +2749,7 @@ impl LaunchpadAppInner {
         };
         let row_h = 34.0;
         let pad_y = 6.0;
-        let mut total_h = pad_y * 2.0;
-        for e in &menu.entries {
-            if e.separator_before {
-                total_h += 9.0;
-            }
-            total_h += row_h;
-        }
-
-        let box_r = rect(menu.x, menu.y, menu.x + menu.width, menu.y + total_h);
+        let box_r = rect(menu.x, menu.y, menu.x + menu.width, menu.y + menu.visible_h);
         // Subtle shadow
         self.renderer.fill_rounded_rect(
             rect(box_r.left + 2.0, box_r.top + 6.0, box_r.right + 2.0, box_r.bottom + 8.0),
@@ -2571,7 +2762,9 @@ impl LaunchpadAppInner {
         self.renderer
             .stroke_rounded_rect(box_r, 12.0, 1.0, rgba(1.0, 1.0, 1.0, 0.18 * alpha));
 
-        let mut y = menu.y + pad_y;
+        let clip_r = rect(box_r.left + 2.0, box_r.top + 4.0, box_r.right - 2.0, box_r.bottom - 4.0);
+        self.renderer.push_clip(clip_r);
+        let mut y = menu.y + pad_y - menu.scroll_y;
         for (idx, entry) in menu.entries.iter().enumerate() {
             if entry.separator_before {
                 let sep_y = y + 4.5;
@@ -2586,33 +2779,53 @@ impl LaunchpadAppInner {
                 y += 9.0;
             }
             let item_r = rect(menu.x + 5.0, y, menu.x + menu.width - 5.0, y + row_h);
-            if menu.hovered == Some(idx) {
-                self.renderer
-                    .fill_rounded_rect(item_r, 7.0, rgba(1.0, 1.0, 1.0, 0.14 * alpha));
+            if item_r.bottom >= box_r.top && item_r.top <= box_r.bottom {
+                if menu.hovered == Some(idx) {
+                    self.renderer
+                        .fill_rounded_rect(item_r, 7.0, rgba(1.0, 1.0, 1.0, 0.14 * alpha));
+                }
+                let prefix = if entry.checked { "✓  " } else { "    " };
+                let text = format!("{}{}", prefix, entry.label);
+                let is_quit = matches!(entry.action, MenuAction::QuitApp);
+                let col = if is_quit {
+                    rgba(1.0, 0.54, 0.54, 0.95 * alpha)
+                } else {
+                    rgba(1.0, 1.0, 1.0, 0.94 * alpha)
+                };
+                self.renderer.draw_text_in_rect(
+                    &text,
+                    &self.renderer.fmt_menu,
+                    rect(item_r.left + 8.0, item_r.top, item_r.right - 8.0, item_r.bottom),
+                    col,
+                );
             }
-            let prefix = if entry.checked { "✓  " } else { "    " };
-            let text = format!("{}{}", prefix, entry.label);
-            let is_quit = matches!(entry.action, MenuAction::QuitApp);
-            let col = if is_quit {
-                rgba(1.0, 0.54, 0.54, 0.95 * alpha)
-            } else {
-                rgba(1.0, 1.0, 1.0, 0.94 * alpha)
-            };
-            self.renderer.draw_text_in_rect(
-                &text,
-                &self.renderer.fmt_menu,
-                rect(item_r.left + 8.0, item_r.top, item_r.right - 8.0, item_r.bottom),
-                col,
-            );
             y += row_h;
+        }
+        self.renderer.pop_clip();
+
+        // Subtle scrollbar thumb when menu scrolls on compact screens
+        if menu.content_h > menu.visible_h + 1.0 {
+            let track_h = (menu.visible_h - 16.0).max(20.0);
+            let max_scroll = (menu.content_h - menu.visible_h).max(1.0);
+            let thumb_h = (track_h * (menu.visible_h / menu.content_h)).clamp(20.0, track_h);
+            let thumb_y = menu.y + 8.0 + (menu.scroll_y / max_scroll) * (track_h - thumb_h);
+            self.renderer.fill_rounded_rect(
+                rect(box_r.right - 5.0, thumb_y, box_r.right - 2.0, thumb_y + thumb_h),
+                1.5,
+                rgba(1.0, 1.0, 1.0, 0.34 * alpha),
+            );
         }
     }
 
     fn hit_test_menu(&self, x: f32, y: f32) -> Option<usize> {
         let menu = self.menu.as_ref()?;
+        let box_r = rect(menu.x, menu.y, menu.x + menu.width, menu.y + menu.visible_h);
+        if !point_in_rect(x, y, box_r) {
+            return None;
+        }
         let row_h = 34.0;
         let pad_y = 6.0;
-        let mut cy = menu.y + pad_y;
+        let mut cy = menu.y + pad_y - menu.scroll_y;
         for (idx, entry) in menu.entries.iter().enumerate() {
             if entry.separator_before {
                 cy += 9.0;
@@ -2628,8 +2841,6 @@ impl LaunchpadAppInner {
 
     fn hit_test_item(&self, x: f32, y: f32) -> Option<(usize, usize)> {
         let layout = self.compute_layout();
-        let tile_w = (layout.cell_w * 0.84).min(132.0);
-        let tile_h = (layout.cell_h * 0.86).min(132.0);
 
         for (pos, &item_idx) in self.filtered_indices.iter().enumerate() {
             let id = &self.items[item_idx].id;
@@ -2638,13 +2849,8 @@ impl LaunchpadAppInner {
             } else {
                 self.slot_center(&layout, pos, self.page_offset.pos)
             };
-            let r = rect(
-                cx - tile_w * 0.5,
-                cy - tile_h * 0.5,
-                cx + tile_w * 0.5,
-                cy + tile_h * 0.5,
-            );
-            if point_in_rect(x, y, r) {
+            let geom = tile_geometry(cx, cy, &layout);
+            if point_in_rect(x, y, geom.tile_r) {
                 return Some((pos, item_idx));
             }
         }
@@ -2659,11 +2865,7 @@ impl LaunchpadAppInner {
         if (y - layout.dots_y).abs() > 14.0 {
             return None;
         }
-        let spacing = 18.0;
-        let total_w = (total as f32 - 1.0) * spacing;
-        let start_x = self.renderer.width_dip() * 0.5 - total_w * 0.5;
-        for p in 0..total {
-            let px = start_x + p as f32 * spacing;
+        for (p, px) in visible_page_dots(total, self.current_page, self.renderer.width_dip()) {
             if (x - px).abs() <= 9.0 {
                 return Some(p);
             }
@@ -2899,19 +3101,25 @@ impl LaunchpadAppInner {
     }
 
     fn show_popup_menu(&mut self, anchor_x: f32, anchor_y: f32, width: f32, entries: Vec<MenuEntry>) {
-        let mut h = 12.0;
+        let mut content_h: f32 = 12.0;
         for e in &entries {
             if e.separator_before {
-                h += 9.0;
+                content_h += 9.0;
             }
-            h += 34.0;
+            content_h += 34.0;
         }
+        let view_h = self.renderer.height_dip();
+        let max_vis_h = (view_h - 24.0).max(120.0);
+        let visible_h = content_h.min(max_vis_h);
         let max_x = (self.renderer.width_dip() - width - 12.0).max(12.0);
-        let max_y = (self.renderer.height_dip() - h - 12.0).max(12.0);
+        let max_y = (view_h - visible_h - 12.0).max(12.0);
         self.menu = Some(ContextMenu {
             x: anchor_x.clamp(12.0, max_x),
             y: anchor_y.clamp(12.0, max_y),
             width,
+            content_h,
+            visible_h,
+            scroll_y: 0.0,
             entries,
             hovered: None,
         });
@@ -3280,12 +3488,7 @@ impl LaunchpadAppInner {
 
         // Page indicator dot click
         if let Some(page) = self.hit_test_page_dot(x, y, &layout) {
-            self.current_page = page;
-            if self.is_searching() {
-                self.ensure_visible_icons_loaded();
-            }
-            self.ensure_anim_timer();
-            self.render_frame();
+            self.set_current_page(page, true);
             return;
         }
 
@@ -3363,7 +3566,20 @@ impl LaunchpadAppInner {
     }
 
     fn on_mouse_wheel(&mut self, delta: i16, horizontal: bool) {
-        if self.menu.is_some() {
+        if delta == 0 {
+            return;
+        }
+        // QA-09: When a popup menu overflows on compact/high-DPI screens, wheel scrolls the menu!
+        if let Some(ref mut menu) = self.menu {
+            if !horizontal && menu.content_h > menu.visible_h + 0.5 {
+                let max_scroll = (menu.content_h - menu.visible_h).max(0.0);
+                let step = -(delta as f32 / 120.0) * 44.0;
+                let next = (menu.scroll_y + step).clamp(0.0, max_scroll);
+                if (next - menu.scroll_y).abs() > 0.25 {
+                    menu.scroll_y = next;
+                    self.render_frame();
+                }
+            }
             return;
         }
         let layout = self.compute_layout();
@@ -3371,24 +3587,34 @@ impl LaunchpadAppInner {
         if total <= 1 {
             return;
         }
-        let next = if horizontal { delta > 0 } else { delta < 0 };
-        if next {
-            if self.current_page + 1 < total {
-                self.current_page += 1;
-                if self.is_searching() {
-                    self.ensure_visible_icons_loaded();
-                }
-                self.ensure_anim_timer();
-                self.render_frame();
-            }
-        } else if self.current_page > 0 {
-            self.current_page -= 1;
-            if self.is_searching() {
-                self.ensure_visible_icons_loaded();
-            }
-            self.ensure_anim_timer();
-            self.render_frame();
+        // QA-04: Accumulate fine-grained wheel/touchpad deltas cleanly on both axes so
+        // 4 x (-30) matches 1 x (-120) and 1 x (-240) matches 2 x (-120)!
+        if self.last_wheel_at.elapsed() > Duration::from_millis(350) {
+            self.wheel_accum_y = 0;
+            self.wheel_accum_x = 0;
         }
+        self.last_wheel_at = Instant::now();
+        let d = delta as i32;
+        let accum = if horizontal {
+            &mut self.wheel_accum_x
+        } else {
+            &mut self.wheel_accum_y
+        };
+        if *accum != 0 && accum.signum() != d.signum() {
+            *accum = 0;
+        }
+        *accum += d;
+        let notches = *accum / 120;
+        if notches == 0 {
+            return;
+        }
+        *accum %= 120;
+
+        // Vertical wheel down (negative) advances pages; horizontal right (positive) advances pages
+        let page_delta = if horizontal { notches } else { -notches };
+        let new_page = (self.current_page as isize + page_delta as isize)
+            .clamp(0, total.saturating_sub(1) as isize) as usize;
+        self.set_current_page(new_page, true);
     }
 
     fn on_key_down(&mut self, vk: VIRTUAL_KEY) {
@@ -3477,13 +3703,19 @@ impl LaunchpadAppInner {
                     self.trigger_web_search();
                     return;
                 }
-                let target_pos = self.selected_idx.or_else(|| {
-                    if self.is_searching() && !self.filtered_indices.is_empty() {
-                        Some(0)
-                    } else {
-                        None
-                    }
-                });
+                let page_start = self.current_page.saturating_mul(layout.per_page);
+                let page_end = (page_start + layout.per_page).min(self.filtered_indices.len());
+                // Ensure Enter ALWAYS launches an item on the currently visible page!
+                let target_pos = self
+                    .selected_idx
+                    .filter(|&p| p >= page_start && p < page_end)
+                    .or_else(|| {
+                        if self.is_searching() && page_start < self.filtered_indices.len() {
+                            Some(page_start)
+                        } else {
+                            None
+                        }
+                    });
                 if let Some(pos) = target_pos {
                     if let Some(&item_idx) = self.filtered_indices.get(pos) {
                         self.pending_launch = Some((self.items[item_idx].target.clone(), false));
@@ -3493,22 +3725,12 @@ impl LaunchpadAppInner {
             }
             VK_PRIOR => {
                 if self.current_page > 0 {
-                    self.current_page -= 1;
-                    if self.is_searching() {
-                        self.ensure_visible_icons_loaded();
-                    }
-                    self.ensure_anim_timer();
-                    self.render_frame();
+                    self.set_current_page(self.current_page - 1, true);
                 }
             }
             VK_NEXT => {
                 if self.current_page + 1 < total {
-                    self.current_page += 1;
-                    if self.is_searching() {
-                        self.ensure_visible_icons_loaded();
-                    }
-                    self.ensure_anim_timer();
-                    self.render_frame();
+                    self.set_current_page(self.current_page + 1, true);
                 }
             }
             VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END => {
@@ -3545,7 +3767,17 @@ impl LaunchpadAppInner {
                     _ => cur,
                 };
                 self.selected_idx = Some(next);
-                self.current_page = next / layout.per_page;
+                let target_page = next / layout.per_page;
+                let target_f = target_page as f32;
+                if (target_f - self.page_offset.pos).abs() > 1.5 {
+                    let start = if target_f > self.page_offset.pos {
+                        target_f - 1.0
+                    } else {
+                        target_f + 1.0
+                    };
+                    self.page_offset.snap(start);
+                }
+                self.current_page = target_page;
                 self.mark_full_redraw();
                 if self.is_searching() {
                     self.ensure_visible_icons_loaded();
@@ -3559,15 +3791,19 @@ impl LaunchpadAppInner {
 
     fn on_char(&mut self, ch_code: u32) {
         if ch_code < 0x20 || ch_code == 0x7F || ch_code == 0xFEFF {
+            self.pending_high_surrogate = None;
             return;
         }
         // Ignore Ctrl+<key> control echoes (while keeping AltGr = Ctrl+Alt printable characters)
         let ctrl_down = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
         let alt_down = unsafe { (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 };
         if ctrl_down && !alt_down {
+            self.pending_high_surrogate = None;
             return;
         }
-        if let Some(ch) = char::from_u32(ch_code) {
+        if let Some(ch) =
+            crate::win32_util::decode_utf16_wm_char(&mut self.pending_high_surrogate, ch_code)
+        {
             if ch.is_control() {
                 return;
             }
@@ -3939,7 +4175,6 @@ unsafe extern "system" fn overlay_wnd_proc(
                         let (work_rect, dpi) = target_monitor_launch_rect(cover_top);
                         let w_px = (work_rect.right - work_rect.left).max(320) as u32;
                         let h_px = (work_rect.bottom - work_rect.top).max(240) as u32;
-                        let _ = app.renderer.resize(w_px, h_px, dpi);
                         let _ = SetWindowPos(
                             hwnd,
                             HWND_TOPMOST,
@@ -3949,12 +4184,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                             h_px as i32,
                             SWP_NOACTIVATE,
                         );
-                        app.clamp_page();
-                        let page_f = app.current_page as f32;
-                        app.page_offset.snap(page_f);
-                        app.snap_visual_slots();
-                        app.mark_full_redraw();
-                        app.request_render();
+                        app.on_display_geometry_changed(w_px, h_px, dpi);
                     }
                     return LRESULT(0);
                 }
@@ -4159,6 +4389,80 @@ fn target_monitor_launch_rect(cover_top: bool) -> (RECT, f32) {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct TileGeometry {
+    tile_r: D2D_RECT_F,
+    icon_r: D2D_RECT_F,
+    label_r: D2D_RECT_F,
+}
+
+fn tile_geometry(cx: f32, cy: f32, layout: &GridLayout) -> TileGeometry {
+    let tile_w = (layout.cell_w * 0.88).min(132.0);
+    let label_h = 34.0f32;
+    let gap = 6.0f32;
+    let pad_y = 6.0f32;
+    let icon_s = layout.icon_size;
+    let content_h = icon_s + gap + label_h;
+    let tile_h = (content_h + pad_y * 2.0).min((layout.cell_h - 2.0).max(content_h));
+    let tile_r = rect(
+        cx - tile_w * 0.5,
+        cy - tile_h * 0.5,
+        cx + tile_w * 0.5,
+        cy + tile_h * 0.5,
+    );
+    let inner_top = (tile_r.top + (tile_h - content_h) * 0.5).max(tile_r.top + 2.0);
+    let icon_r = rect(
+        cx - icon_s * 0.5,
+        inner_top,
+        cx + icon_s * 0.5,
+        inner_top + icon_s,
+    );
+    let label_w = (tile_w - 8.0).max(20.0);
+    let label_top = icon_r.bottom + gap;
+    let label_bottom = (label_top + label_h).min(tile_r.bottom - 1.0);
+    let label_r = rect(cx - label_w * 0.5, label_top, cx + label_w * 0.5, label_bottom);
+    TileGeometry {
+        tile_r,
+        icon_r,
+        label_r,
+    }
+}
+
+fn visible_page_dots(total: usize, current_page: usize, width_dip: f32) -> Vec<(usize, f32)> {
+    if total <= 1 {
+        return Vec::new();
+    }
+    let spacing = 18.0;
+    let max_dots = ((width_dip - 80.0) / spacing).floor().max(5.0) as usize;
+    let pages: Vec<usize> = if total <= max_dots {
+        (0..total).collect()
+    } else {
+        // QA-13: Always include first page (0), last page (total - 1), and a sliding window
+        // centered around `current_page` so every dot stays strictly inside viewport bounds!
+        let mid_count = max_dots - 2;
+        let cur = current_page.min(total - 1);
+        let half = mid_count / 2;
+        let mut win_start = cur.saturating_sub(half).max(1);
+        if win_start + mid_count > total - 1 {
+            win_start = (total - 1).saturating_sub(mid_count).max(1);
+        }
+        let mut out = Vec::with_capacity(max_dots);
+        out.push(0);
+        for p in win_start..(win_start + mid_count).min(total - 1) {
+            out.push(p);
+        }
+        out.push(total - 1);
+        out
+    };
+    let total_w = (pages.len().saturating_sub(1) as f32) * spacing;
+    let start_x = width_dip * 0.5 - total_w * 0.5;
+    pages
+        .into_iter()
+        .enumerate()
+        .map(|(i, p)| (p, start_x + i as f32 * spacing))
+        .collect()
+}
+
 fn rects_overlap(a: D2D_RECT_F, b: D2D_RECT_F) -> bool {
     a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
 }
@@ -4239,5 +4543,434 @@ mod tests {
         // Version strings like "v3.4" must NOT be mistaken for direct URLs
         assert!(detect_direct_url("v3.4").is_none());
         assert!(detect_direct_url("foo bar.com").is_none());
+    }
+
+    fn create_headless_launchpad() -> Box<LaunchpadApp> {
+        let cfg = crate::dock_config::DockConfig {
+            enabled: false,
+            top_bar_enabled: false,
+            hide_native_taskbar: false,
+            win_key_launchpad: false,
+            spotlight_hotkey_enabled: false,
+            clipboard_enabled: false,
+            auto_update_enabled: false,
+            load_failed_io: true,
+            ..crate::dock_config::DockConfig::default()
+        };
+        LaunchpadApp::create_for_test(cfg, true).expect("headless LaunchpadApp")
+    }
+
+    fn mk_lp_item(id: &str, name: &str, in_main_grid: bool) -> AppShortcut {
+        AppShortcut {
+            id: id.to_string(),
+            name: name.to_string(),
+            target: LaunchTarget::AppsFolder {
+                aumid: format!("Test.{}!App", id),
+                target_path: None,
+            },
+            icon_source: shortcuts::IconSource::AppsFolder(format!("Test.{}!App", id)),
+            affinity: crate::app_catalog::AffinityRank {
+                category: crate::app_catalog::AppCategory::Other,
+                sub_rank: 0,
+            },
+            in_main_grid,
+            search: crate::search::SearchIndex::build_with_aliases(name, &[]),
+        }
+    }
+
+    #[test]
+    fn issue1_3_launchpad_page_flip_updates_enter_target() {
+        let app = create_headless_launchpad();
+        let mut inner = app.inner.borrow_mut();
+        let _ = inner.renderer.resize(1024, 768, 96.0);
+        inner.state = VisibilityState::Open;
+        inner.items = (0..27)
+            .map(|i| mk_lp_item(&format!("ex_{i:04}"), &format!("Example{i:04}"), true))
+            .collect();
+        inner.main_grid_count = 27;
+        inner.query = "Example".to_string();
+        inner.rebuild_filter();
+        assert_eq!(inner.selected_idx, Some(0));
+
+        // PageDown -> page 2 (items 24..26)
+        inner.on_key_down(VK_NEXT);
+        assert_eq!(inner.current_page, 1);
+        assert_eq!(inner.selected_idx, Some(24), "PageDown must advance selected_idx to page 2");
+
+        // PageUp -> back to page 1, then mouse wheel down -> page 2
+        inner.on_key_down(VK_PRIOR);
+        assert_eq!(inner.current_page, 0);
+        inner.on_mouse_wheel(-120, false);
+        assert_eq!(inner.current_page, 1);
+        assert_eq!(inner.selected_idx, Some(24), "Wheel page flip must advance selected_idx to page 2");
+
+        inner.on_key_down(VK_RETURN);
+        let launched = inner.pending_launch.as_ref().expect("Enter must queue launch");
+        assert!(
+            matches!(&launched.0, LaunchTarget::AppsFolder { aumid, .. } if aumid.contains("ex_0024")),
+            "Enter on page 2 MUST launch page 2 item (ex_0024), got {:?}",
+            launched.0
+        );
+    }
+
+    #[test]
+    fn qa01_and_qa02_launchpad_jump_and_filter_keep_icons_and_frame1_visible() {
+        let app = create_headless_launchpad();
+        let mut inner = app.inner.borrow_mut();
+        let _ = inner.renderer.resize(1024, 768, 96.0);
+        inner.state = VisibilityState::Open;
+        inner.items = (0..144)
+            .map(|i| mk_lp_item(&format!("app_{i:03}"), &format!("QAApp{i:03}"), false))
+            .collect();
+        inner.main_grid_count = 0;
+        inner.query = "QAApp".to_string();
+        inner.rebuild_filter();
+        inner.snap_visual_slots();
+
+        // QA-01: Jump straight from page 1 to last page (page 6) via End -> every visible item
+        // during animation must have either a real icon or shared placeholder bitmap (0 missing!)
+        inner.on_key_down(VK_END);
+        assert_eq!(inner.current_page, 5);
+        let layout = inner.compute_layout();
+        let w = inner.renderer.width_dip();
+        let mut missing_steps = 0usize;
+        for _step in 0..30 {
+            inner.last_frame = Instant::now() - Duration::from_millis(16);
+            let _ = inner.tick_animation();
+            for (pos, &item_idx) in inner.filtered_indices.iter().enumerate() {
+                let id = &inner.items[item_idx].id;
+                let sx = inner
+                    .visuals
+                    .get(id)
+                    .map(|s| s.x.pos)
+                    .unwrap_or_else(|| inner.slot_center(&layout, pos, inner.page_offset.pos).0);
+                if sx + layout.cell_w >= -40.0 && sx - layout.cell_w <= w + 40.0 {
+                    if inner.tile_bitmap_for(id).is_none() {
+                        missing_steps += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(missing_steps, 0, "QA-01: no visible tile during page jump may miss a bitmap");
+
+        // QA-02: Narrow filter directly to the last item (`QAApp143`, previously at page 6 ~5977 DIP)
+        inner.query = "QAApp143".to_string();
+        inner.rebuild_filter();
+        let x1 = inner
+            .visuals
+            .get("app_143")
+            .map(|s| s.x.pos)
+            .unwrap_or(-9999.0);
+        assert!(
+            x1 >= 0.0 && x1 <= w,
+            "QA-02: single filtered result from page 6 MUST be on-screen on frame 1 (got x={x1:.1}, w={w:.1})"
+        );
+    }
+
+    #[test]
+    fn qa03_long_search_query_scrolls_text_so_caret_tail_stays_visible() {
+        let app = create_headless_launchpad();
+        let mut inner = app.inner.borrow_mut();
+        let _ = inner.renderer.resize(1024, 768, 96.0);
+        let long_q = "asample-qa-long-query-for-deskpad-search-2026-end-98765";
+        inner.query = long_q.to_string();
+        let layout = inner.compute_layout();
+        let text_left = layout.search_rect.left + 38.0;
+        let text_right = layout.search_rect.right - 34.0;
+        let avail_w = text_right - text_left;
+        let (full_w, scroll_x, caret_x) = inner.search_text_scroll_metrics(long_q, avail_w);
+        assert!(full_w > avail_w, "test query must overflow search box width");
+        assert!(
+            scroll_x > 100.0,
+            "QA-03: long search query must scroll horizontally (scroll_x={scroll_x:.1})"
+        );
+        assert!(
+            caret_x >= 0.0 && caret_x <= avail_w,
+            "QA-03: caret ({caret_x:.1}) must remain inside visible box [0, {avail_w:.1}]"
+        );
+    }
+
+    #[test]
+    fn qa04_wheel_accumulation_matches_equivalent_total_delta() {
+        let app = create_headless_launchpad();
+        let mut inner = app.inner.borrow_mut();
+        let _ = inner.renderer.resize(1024, 768, 96.0);
+        inner.state = VisibilityState::Open;
+        inner.items = (0..192)
+            .map(|i| mk_lp_item(&format!("w_{i:03}"), &format!("Wheel{i:03}"), true))
+            .collect();
+        inner.main_grid_count = 192;
+        inner.rebuild_filter();
+
+        // 1x -120 vs 4x -30 -> both land on page 1
+        inner.current_page = 0;
+        inner.on_mouse_wheel(-120, false);
+        let p_single = inner.current_page;
+        inner.current_page = 0;
+        for _ in 0..4 {
+            inner.on_mouse_wheel(-30, false);
+        }
+        assert_eq!(p_single, 1);
+        assert_eq!(inner.current_page, p_single, "4x -30 must match 1x -120");
+
+        // 1x -240 vs 2x -120 -> both land on page 2
+        inner.current_page = 0;
+        inner.on_mouse_wheel(-240, false);
+        let p_double = inner.current_page;
+        inner.current_page = 0;
+        inner.on_mouse_wheel(-120, false);
+        inner.on_mouse_wheel(-120, false);
+        assert_eq!(p_double, 2);
+        assert_eq!(inner.current_page, p_double, "1x -240 must match 2x -120");
+
+        // Horizontal: 1x +120 vs 4x +30 -> both land on page 1
+        inner.current_page = 0;
+        inner.on_mouse_wheel(120, true);
+        let h_single = inner.current_page;
+        inner.current_page = 0;
+        for _ in 0..4 {
+            inner.on_mouse_wheel(30, true);
+        }
+        assert_eq!(h_single, 1);
+        assert_eq!(inner.current_page, h_single, "horizontal 4x +30 must match 1x +120");
+    }
+
+    #[test]
+    fn qa05_unrelated_reload_preserves_page_and_selected_item() {
+        let app = create_headless_launchpad();
+        let mut inner = app.inner.borrow_mut();
+        let _ = inner.renderer.resize(1024, 768, 96.0);
+        inner.state = VisibilityState::Open;
+        inner.items = (0..72)
+            .map(|i| mk_lp_item(&format!("rld_{i:02}"), &format!("RldTest{i:02}"), true))
+            .collect();
+        inner.main_grid_count = 72;
+        inner.query = "RldTest".to_string();
+        inner.rebuild_filter();
+        inner.on_key_down(VK_END);
+        assert_eq!(inner.current_page, 2);
+        assert_eq!(inner.selected_idx, Some(71));
+
+        // Simulate adding an unrelated shortcut and reloading catalog filter preserving selection
+        inner.items.push(mk_lp_item("unrelated", "ZzzOther", true));
+        inner.main_grid_count = 73;
+        inner.rebuild_filter_preserving_selection();
+        assert_eq!(inner.current_page, 2, "QA-05: unrelated refresh must keep page 3 (idx 2)");
+        let sel_pos = inner.selected_idx.expect("selection preserved");
+        assert_eq!(
+            inner.items[inner.filtered_indices[sel_pos]].id, "rld_71",
+            "QA-05: unrelated refresh must preserve RldTest71 selection"
+        );
+    }
+
+    #[test]
+    fn qa06_launchpad_wm_char_preserves_utf16_surrogate_pairs() {
+        let app = create_headless_launchpad();
+        let mut inner = app.inner.borrow_mut();
+        for unit in "甲𠮷乙🚀".encode_utf16() {
+            inner.on_char(unit as u32);
+        }
+        assert_eq!(
+            inner.query, "甲𠮷乙🚀",
+            "Launchpad WM_CHAR must combine UTF-16 surrogate pairs cleanly"
+        );
+    }
+
+    #[test]
+    fn qa08_high_dpi_small_screen_tile_geometry_and_hit_test_aligned() {
+        let app = create_headless_launchpad();
+        let mut inner = app.inner.borrow_mut();
+        inner.items = (0..24)
+            .map(|i| mk_lp_item(&format!("hi_{i:02}"), &format!("Two Line App Name {i:02}"), true))
+            .collect();
+        inner.main_grid_count = 24;
+        inner.rebuild_filter();
+
+        for dpi in [144.0f32, 192.0f32] {
+            let _ = inner.renderer.resize(1280, 720, dpi);
+            inner.snap_visual_slots();
+            let layout = inner.compute_layout();
+            let (cx, cy) = inner.slot_center(&layout, 0, 0.0);
+            let geom = tile_geometry(cx, cy, &layout);
+            // Icon top + 4 DIP and label bottom - 2 DIP must BOTH hit item 0 (never miss or hit row 2!)
+            assert_eq!(
+                inner.hit_test_item(cx, geom.icon_r.top + 4.0).map(|(p, _)| p),
+                Some(0),
+                "dpi={dpi}: icon top edge missed item 0"
+            );
+            assert_eq!(
+                inner.hit_test_item(cx, geom.label_r.bottom - 2.0).map(|(p, _)| p),
+                Some(0),
+                "dpi={dpi}: 2-line label bottom edge missed item 0 or hit next row"
+            );
+            assert!(
+                geom.label_r.bottom <= geom.tile_r.bottom + 0.5,
+                "dpi={dpi}: label spills out of tile_r"
+            );
+        }
+    }
+
+    #[test]
+    fn qa09_settings_menu_fits_viewport_and_scrolls_to_bottom_items() {
+        let app = create_headless_launchpad();
+        let mut inner = app.inner.borrow_mut();
+        let _ = inner.renderer.resize(1280, 720, 144.0); // 853.3 x 480 DIP
+        inner.state = VisibilityState::Open;
+        let layout = inner.compute_layout();
+        inner.open_settings_menu(layout.btn_settings.left, layout.btn_settings.bottom + 6.0);
+        let menu = inner.menu.as_ref().expect("settings menu open");
+        let h_dip = inner.renderer.height_dip();
+        let menu_bottom = menu.y + inner.menu_visible_height(menu);
+        assert!(
+            menu_bottom <= h_dip - 4.0,
+            "QA-09: menu bottom ({menu_bottom:.1}) overflows viewport ({h_dip:.1})"
+        );
+        // Scroll to bottom and verify both "刷新应用列表" and "退出 DeskPad" are hittable!
+        for _ in 0..20 {
+            inner.on_mouse_wheel(-120, false);
+        }
+        let menu = inner.menu.as_ref().unwrap();
+        let vis_h = inner.menu_visible_height(menu);
+        let mx = menu.x + menu.width * 0.5;
+        let mut hit_labels = Vec::new();
+        let mut y = menu.y + 8.0;
+        while y < menu.y + vis_h - 4.0 {
+            if let Some(idx) = inner.hit_test_menu(mx, y) {
+                let lbl = menu.entries[idx].label.clone();
+                if !hit_labels.contains(&lbl) {
+                    hit_labels.push(lbl);
+                }
+            }
+            y += 12.0;
+        }
+        assert!(
+            hit_labels.iter().any(|l| l.contains("刷新应用列表")),
+            "QA-09: 刷新应用列表 must be reachable via scroll, saw {:?}",
+            hit_labels
+        );
+        assert!(
+            hit_labels.iter().any(|l| l.contains("退出 DeskPad")),
+            "QA-09: 退出 DeskPad must be reachable via scroll, saw {:?}",
+            hit_labels
+        );
+    }
+
+    #[test]
+    fn qa13_many_pages_page_dots_stay_within_viewport_with_first_last_reachable() {
+        let app = create_headless_launchpad();
+        let mut inner = app.inner.borrow_mut();
+        let _ = inner.renderer.resize(1024, 768, 96.0);
+        for total_items in [1440usize, 2000usize] {
+            inner.items = (0..total_items)
+                .map(|i| mk_lp_item(&format!("p_{i:04}"), &format!("PageApp{i:04}"), true))
+                .collect();
+            inner.main_grid_count = total_items;
+            inner.rebuild_filter();
+            let layout = inner.compute_layout();
+            let total_pages = inner.total_pages(&layout);
+            inner.current_page = total_pages / 2;
+            let dots = visible_page_dots(total_pages, inner.current_page, inner.renderer.width_dip());
+            assert!(
+                dots.iter().all(|&(_, x)| x >= 12.0 && x <= 1012.0),
+                "QA-13: all dots must stay inside viewport [12, 1012]"
+            );
+            assert!(dots.iter().any(|&(p, _)| p == 0), "first page dot must be reachable");
+            assert!(
+                dots.iter().any(|&(p, _)| p == total_pages - 1),
+                "last page dot must be reachable"
+            );
+            assert!(
+                dots.iter().any(|&(p, _)| p == inner.current_page),
+                "current page dot must be reachable"
+            );
+            // Verify hit_test_page_dot matches first and last page dots
+            let first_x = dots.iter().find(|&&(p, _)| p == 0).unwrap().1;
+            let last_x = dots.iter().find(|&&(p, _)| p == total_pages - 1).unwrap().1;
+            assert_eq!(inner.hit_test_page_dot(first_x, layout.dots_y, &layout), Some(0));
+            assert_eq!(
+                inner.hit_test_page_dot(last_x, layout.dots_y, &layout),
+                Some(total_pages - 1)
+            );
+        }
+    }
+
+    #[test]
+    fn qa18_closed_launchpad_rejects_late_search_only_icon_callbacks() {
+        let app = create_headless_launchpad();
+        let mut inner = app.inner.borrow_mut();
+        inner.state = VisibilityState::Open;
+        inner.items = (0..24)
+            .map(|i| mk_lp_item(&format!("so_{i:02}"), &format!("SearchOnly{i:02}"), false))
+            .collect();
+        inner.main_grid_count = 0;
+
+        // Simulate 24 search-only icons queued and then Launchpad closes & evicts before worker returns
+        for i in 0..24 {
+            let id = format!("so_{i:02}");
+            let fb = icon_loader::make_fallback_icon(32);
+            let _ = inner.renderer.ensure_icon(&id, &fb);
+            inner.icon_cache.insert(id.clone(), fb);
+            inner.search_only_icon_ids.insert(id.clone());
+            inner.loading_search_icon_ids.insert(id);
+        }
+        inner.state = VisibilityState::Hidden;
+        inner.evict_search_only_icons();
+        assert_eq!(inner.icon_cache.len(), 0);
+
+        // Late worker results arrive while Hidden (from the evicted previous session_gen!)
+        let stale_gen = inner.icon_session_gen.saturating_sub(1);
+        {
+            let mut q = inner.pending_search_icons.lock().unwrap();
+            for i in 0..24 {
+                q.push((stale_gen, format!("so_{i:02}"), Some(icon_loader::make_fallback_icon(32))));
+            }
+        }
+        inner.consume_async_search_icons();
+        assert_eq!(
+            inner.icon_cache.len(),
+            0,
+            "QA-18: late search-only icon callbacks after close MUST NOT re-populate icon_cache"
+        );
+        assert!(
+            inner.renderer.get_icon("so_00").is_none(),
+            "QA-18: late search-only icon callbacks after close MUST NOT re-populate renderer bitmaps"
+        );
+    }
+
+    #[test]
+    fn qa19_display_change_preserves_selected_page_loads_icons_and_clears_offscreen_menu() {
+        let app = create_headless_launchpad();
+        let mut inner = app.inner.borrow_mut();
+        let _ = inner.renderer.resize(2560, 1600, 144.0); // 1706 x 1066 DIP -> 7x5 = 35/page
+        inner.state = VisibilityState::Open;
+        inner.items = (0..140)
+            .map(|i| mk_lp_item(&format!("swap_{i:03}"), &format!("SwapX{i:03}"), false))
+            .collect();
+        inner.main_grid_count = 0;
+        inner.query = "SwapX".to_string();
+        inner.rebuild_filter();
+        inner.on_key_down(VK_END);
+        assert_eq!(inner.selected_idx, Some(139));
+        let layout_big = inner.compute_layout();
+        inner.open_settings_menu(layout_big.btn_settings.left, layout_big.btn_settings.bottom + 6.0);
+        assert!(inner.menu.is_some());
+
+        // Switch to 1024x600 @ 96 DPI (smaller capacity per page -> item 139 moves to a later page!)
+        inner.on_display_geometry_changed(1024, 600, 96.0);
+        assert!(inner.menu.is_none(), "QA-19: display change must dismiss off-screen menu");
+        let layout_small = inner.compute_layout();
+        let expected_page = 139 / layout_small.per_page;
+        assert_eq!(
+            inner.current_page, expected_page,
+            "QA-19: display change must keep selected item 139 on current_page"
+        );
+        assert_eq!(inner.selected_idx, Some(139));
+        // Visible page items must have icons/placeholders ready immediately
+        let page_start = inner.current_page * layout_small.per_page;
+        let sample_id = &inner.items[inner.filtered_indices[page_start]].id;
+        assert!(
+            inner.icon_cache.contains_key(sample_id),
+            "QA-19: newly visible page after display change must trigger icon loading"
+        );
     }
 }

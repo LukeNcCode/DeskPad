@@ -141,8 +141,12 @@ struct SpotlightBarInner {
     cursor_char: usize,
     query_selected_all: bool,
     ime_comp: String,
+    pending_high_surrogate: Option<u16>,
     caret_on: bool,
     selected: usize,
+    scroll_offset: usize,
+    visible_rows_cap: usize,
+    pending_confirm_cmd: Option<SpotlightCommandId>,
     hovered_row: Option<usize>,
     in_input_box: bool,
     copied_toast: Option<(String, Instant)>,
@@ -243,8 +247,12 @@ impl SpotlightBar {
                 cursor_char: 0,
                 query_selected_all: false,
                 ime_comp: String::new(),
+                pending_high_surrogate: None,
                 caret_on: true,
                 selected: 0,
+                scroll_offset: 0,
+                visible_rows_cap: MAX_VISIBLE_ROWS,
+                pending_confirm_cmd: None,
                 hovered_row: None,
                 in_input_box: true,
                 copied_toast: None,
@@ -323,9 +331,13 @@ impl SpotlightBarInner {
         self.cursor_char = 0;
         self.query_selected_all = false;
         self.ime_comp.clear();
+        self.pending_high_surrogate = None;
         self.file_hits.clear();
         self.entries.clear();
         self.selected = 0;
+        self.scroll_offset = 0;
+        self.visible_rows_cap = MAX_VISIBLE_ROWS;
+        self.pending_confirm_cmd = None;
         self.hovered_row = None;
         self.copied_toast = None;
         self.caret_on = true;
@@ -464,6 +476,8 @@ impl SpotlightBarInner {
         self.file_query_gen.fetch_add(1, Ordering::SeqCst);
         self.copied_toast = None;
         self.query_selected_all = false;
+        self.pending_high_surrogate = None;
+        self.pending_confirm_cmd = None;
         unsafe {
             let _ = KillTimer(self.hwnd, SPOTLIGHT_CARET_TIMER);
             let _ = KillTimer(self.hwnd, SPOTLIGHT_FILE_DEBOUNCE_TIMER);
@@ -481,25 +495,72 @@ impl SpotlightBarInner {
         self.renderer.trim_gpu();
     }
 
-    fn desired_height_dip(&self) -> f32 {
-        let rows = self.entries.len().min(MAX_VISIBLE_ROWS);
-        if rows == 0 {
-            INPUT_H_DIP
+    fn compute_window_bounds(&self) -> (i32, f32, usize) {
+        let scale = (self.dpi / 96.0).max(1.0);
+        let mon_h_px = (self.mon_rect.bottom - self.mon_rect.top).max(120);
+        let mon_h_dip = mon_h_px as f32 / scale;
+        let margin_dip = 12.0f32;
+        let max_win_h_dip = (mon_h_dip - margin_dip * 2.0).max(INPUT_H_DIP);
+
+        let total_rows = self.entries.len().min(MAX_VISIBLE_ROWS);
+        let (want_h_dip, vis_cap) = if total_rows == 0 {
+            (INPUT_H_DIP, MAX_VISIBLE_ROWS)
         } else {
-            INPUT_H_DIP + 1.0 + 6.0 + rows as f32 * ROW_H_DIP + 6.0 + FOOTER_H_DIP
+            let chrome = INPUT_H_DIP + 1.0 + 6.0 + 6.0 + FOOTER_H_DIP;
+            let fit_rows = ((max_win_h_dip - chrome) / ROW_H_DIP).floor().max(1.0) as usize;
+            let vis = total_rows.min(fit_rows);
+            let h = (chrome + vis as f32 * ROW_H_DIP).min(mon_h_dip);
+            (h, vis)
+        };
+
+        let h_px = (want_h_dip * scale).round() as i32;
+        let margin_px = (margin_dip * scale).round() as i32;
+        let preferred_top = self.mon_rect.top + (mon_h_px as f32 * 0.21) as i32;
+        let max_top = (self.mon_rect.bottom - h_px - margin_px).max(self.mon_rect.top);
+        let min_top = (self.mon_rect.top + margin_px).min(max_top);
+        let clamped_top = preferred_top.clamp(min_top, max_top);
+        // Final safety clamp: bottom MUST never exceed mon_rect.bottom
+        let final_top = if clamped_top + h_px > self.mon_rect.bottom {
+            (self.mon_rect.bottom - h_px).max(self.mon_rect.top)
+        } else {
+            clamped_top
+        };
+        (final_top, want_h_dip, vis_cap)
+    }
+
+    fn ensure_selected_in_view(&mut self) {
+        let total = self.entries.len().min(MAX_VISIBLE_ROWS);
+        let cap = self.visible_rows_cap.max(1);
+        if total <= cap {
+            self.scroll_offset = 0;
+            return;
         }
+        if self.selected < self.scroll_offset {
+            self.scroll_offset = self.selected;
+        } else if self.selected >= self.scroll_offset + cap {
+            self.scroll_offset = self.selected + 1 - cap;
+        }
+        self.scroll_offset = self.scroll_offset.min(total.saturating_sub(cap));
     }
 
     fn sync_window_height(&mut self) {
-        let want = self.desired_height_dip();
-        if (want - self.win_h_dip).abs() < 0.5 {
+        let (new_top_px, want, vis_cap) = self.compute_window_bounds();
+        self.visible_rows_cap = vis_cap;
+        self.ensure_selected_in_view();
+        if (want - self.win_h_dip).abs() < 0.5 && new_top_px == self.win_top_px {
             return;
         }
         self.win_h_dip = want;
+        self.win_top_px = new_top_px;
         let scale = self.dpi / 96.0;
         let w_px = (BAR_W_DIP * scale).round() as i32;
         let h_px = (want * scale).round() as i32;
         let _ = self.renderer.resize(w_px as u32, h_px as u32, self.dpi);
+        let flags = if self.open {
+            SWP_SHOWWINDOW
+        } else {
+            SWP_NOACTIVATE
+        };
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
@@ -508,7 +569,7 @@ impl SpotlightBarInner {
                 self.win_top_px,
                 w_px,
                 h_px,
-                SWP_SHOWWINDOW,
+                flags,
             );
         }
     }
@@ -530,6 +591,23 @@ impl SpotlightBarInner {
         self.caret_on = true;
         unsafe {
             let _ = SetTimer(self.hwnd, SPOTLIGHT_CARET_TIMER, 520, None);
+        }
+    }
+
+    fn on_char(&mut self, ch_u32: u32) {
+        if ch_u32 < 0x20 || ch_u32 == 0x7F || ch_u32 == 0xFEFF {
+            self.pending_high_surrogate = None;
+            return;
+        }
+        if let Some(ch) =
+            crate::win32_util::decode_utf16_wm_char(&mut self.pending_high_surrogate, ch_u32)
+        {
+            if ch.is_control() {
+                return;
+            }
+            let mut tmp = [0u8; 4];
+            let s = ch.encode_utf8(&mut tmp);
+            self.insert_text_at_caret(s);
         }
     }
 
@@ -679,19 +757,32 @@ impl SpotlightBarInner {
         }
     }
 
+    fn is_pure_math_query(qt: &str) -> bool {
+        spotlight_eval::evaluate_query(qt).is_some()
+            && qt
+                .chars()
+                .all(|c| c.is_ascii_digit() || "+-*/%^().,= ×÷·（）＋－％".contains(c))
+    }
+
     fn on_query_edited(&mut self) {
         self.cursor_char = self.cursor_char.min(self.query.chars().count());
         self.reset_caret_blink();
         self.copied_toast = None;
+        self.pending_confirm_cmd = None;
         self.selected = 0;
+        self.scroll_offset = 0;
         self.hovered_row = None;
+
+        // Always invalidate any in-flight file search generation on query change so stale results
+        // can NEVER backfill after switching directly to a math expression or another query!
+        self.file_query_gen.fetch_add(1, Ordering::SeqCst);
 
         let q = self.effective_query();
         let qt = q.trim();
-        let file_eligible = qt.chars().count() >= 2 || qt.chars().any(|c| !c.is_ascii());
+        let file_eligible = (qt.chars().count() >= 2 || qt.chars().any(|c| !c.is_ascii()))
+            && !Self::is_pure_math_query(qt);
         if !file_eligible {
             self.file_hits.clear();
-            self.file_query_gen.fetch_add(1, Ordering::SeqCst);
             unsafe {
                 let _ = KillTimer(self.hwnd, SPOTLIGHT_FILE_DEBOUNCE_TIMER);
             }
@@ -793,11 +884,15 @@ impl SpotlightBarInner {
         if q.chars().count() < 2 && !q.chars().any(|c| !c.is_ascii()) {
             return;
         }
-        // Skip file queries for pure math expressions
-        if spotlight_eval::evaluate_query(&q).is_some()
-            && q.chars()
-                .all(|c| c.is_ascii_digit() || "+-*/%^().,= ".contains(c))
-        {
+        // Skip file queries for pure math expressions (and drop any stale file hits first!)
+        if Self::is_pure_math_query(&q) {
+            self.file_query_gen.fetch_add(1, Ordering::SeqCst);
+            if !self.file_hits.is_empty() {
+                self.file_hits.clear();
+                self.rebuild_entries();
+                self.sync_window_height();
+                self.render();
+            }
             return;
         }
 
@@ -876,8 +971,18 @@ impl SpotlightBarInner {
             self.entries.push(SpotlightEntry::Calc(calc));
         }
 
-        // 2. Built-in System Commands (up to 2)
-        for cmd in spotlight_eval::match_system_commands(qt).into_iter().take(2) {
+        // 2. Match Built-in System Commands (split exact vs fuzzy so fuzzy prefixes NEVER preempt apps!)
+        let cmd_matches = spotlight_eval::match_system_commands(qt);
+        let mut exact_cmds = Vec::new();
+        let mut fuzzy_cmds = Vec::new();
+        for cmd in cmd_matches.into_iter().take(2) {
+            if cmd.exact {
+                exact_cmds.push(cmd);
+            } else {
+                fuzzy_cmds.push(cmd);
+            }
+        }
+        for cmd in exact_cmds {
             self.entries.push(SpotlightEntry::Command {
                 id: cmd.id,
                 title: cmd.title,
@@ -926,6 +1031,18 @@ impl SpotlightBarInner {
             });
         }
 
+        // Fuzzy non-destructive system commands appear cleanly AFTER matching apps
+        for cmd in fuzzy_cmds {
+            if self.entries.len() >= MAX_VISIBLE_ROWS.saturating_sub(1) {
+                break;
+            }
+            self.entries.push(SpotlightEntry::Command {
+                id: cmd.id,
+                title: cmd.title,
+                subtitle: cmd.subtitle,
+            });
+        }
+
         if !to_load_icons.is_empty() {
             if let Some(tx) = self.ensure_worker_tx() {
                 if tx.send(SpotlightWorkerJob::AppIcons(to_load_icons)).is_err() {
@@ -966,6 +1083,12 @@ impl SpotlightBarInner {
                 }
             }
             SpotlightEntry::Command { id, .. } => {
+                if id.requires_confirmation() && self.pending_confirm_cmd != Some(id) {
+                    self.pending_confirm_cmd = Some(id);
+                    self.render();
+                    return;
+                }
+                self.pending_confirm_cmd = None;
                 if let Ok(mut q) = self.pending_commands.lock() {
                     q.push(id);
                 }
@@ -1012,15 +1135,17 @@ impl SpotlightBarInner {
         }
     }
 
-    fn row_rect(&self, idx: usize) -> D2D_RECT_F {
-        let top = INPUT_H_DIP + 7.0 + idx as f32 * ROW_H_DIP;
+    fn row_rect(&self, vis_slot: usize) -> D2D_RECT_F {
+        let top = INPUT_H_DIP + 7.0 + vis_slot as f32 * ROW_H_DIP;
         rect(8.0, top, BAR_W_DIP - 8.0, top + ROW_H_DIP - 2.0)
     }
 
     fn hit_test_row(&self, x: f32, y: f32) -> Option<usize> {
-        for i in 0..self.entries.len().min(MAX_VISIBLE_ROWS) {
-            if point_in_rect(x, y, self.row_rect(i)) {
-                return Some(i);
+        let total = self.entries.len().min(MAX_VISIBLE_ROWS);
+        let vis_count = total.saturating_sub(self.scroll_offset).min(self.visible_rows_cap.max(1));
+        for slot in 0..vis_count {
+            if point_in_rect(x, y, self.row_rect(slot)) {
+                return Some(self.scroll_offset + slot);
             }
         }
         None
@@ -1157,8 +1282,11 @@ impl SpotlightBarInner {
         }
 
         // 3. Results list
-        let count = self.entries.len().min(MAX_VISIBLE_ROWS);
-        if count > 0 {
+        let total_count = self.entries.len().min(MAX_VISIBLE_ROWS);
+        let vis_count = total_count
+            .saturating_sub(self.scroll_offset)
+            .min(self.visible_rows_cap.max(1));
+        if vis_count > 0 {
             self.renderer.draw_line(
                 14.0,
                 INPUT_H_DIP,
@@ -1172,8 +1300,9 @@ impl SpotlightBarInner {
                 },
             );
 
-            for i in 0..count {
-                let r = self.row_rect(i);
+            for slot in 0..vis_count {
+                let i = self.scroll_offset + slot;
+                let r = self.row_rect(slot);
                 let is_sel = i == self.selected;
                 let is_hov = self.hovered_row == Some(i);
                 if is_sel {
@@ -1242,11 +1371,14 @@ impl SpotlightBarInner {
                         self.renderer
                             .draw_text("计算", &self.renderer.fmt_body_right, tag_box, tag_col);
                     }
-                    SpotlightEntry::Command { title, subtitle, .. } => {
+                    SpotlightEntry::Command { id, title, subtitle } => {
+                        let armed = self.pending_confirm_cmd == Some(*id);
                         self.renderer.fill_rr(
                             icon_box,
                             8.0,
-                            if sel_fg {
+                            if armed {
+                                rgba(0.95, 0.34, 0.30, 0.32)
+                            } else if sel_fg {
                                 rgba(1.0, 1.0, 1.0, 0.22)
                             } else if self.is_light {
                                 rgba(0.06, 0.08, 0.12, 0.09)
@@ -1255,17 +1387,26 @@ impl SpotlightBarInner {
                             },
                         );
                         self.renderer.draw_text(
-                            "⌘",
+                            if armed { "!" } else { "⌘" },
                             &self.renderer.fmt_small_center,
                             icon_box,
                             title_col,
                         );
                         self.renderer
                             .draw_text(title, &self.renderer.fmt_body, title_box, title_col);
+                        let sub_txt = if armed {
+                            "再次按回车确认立即执行（按 Esc 取消）"
+                        } else {
+                            subtitle.as_str()
+                        };
                         self.renderer
-                            .draw_text(subtitle, &self.renderer.fmt_small, sub_box, sub_col);
-                        self.renderer
-                            .draw_text("指令", &self.renderer.fmt_body_right, tag_box, tag_col);
+                            .draw_text(sub_txt, &self.renderer.fmt_small, sub_box, sub_col);
+                        self.renderer.draw_text(
+                            if armed { "确认?" } else { "指令" },
+                            &self.renderer.fmt_body_right,
+                            tag_box,
+                            tag_col,
+                        );
                     }
                     SpotlightEntry::App { id, name, subtitle, .. } => {
                         let key = app_icon_key(id);
@@ -1680,7 +1821,9 @@ unsafe extern "system" fn spotlight_wnd_proc(
                     VK_DOWN | VK_TAB => {
                         let n = bar.entries.len().min(MAX_VISIBLE_ROWS);
                         if n > 0 {
+                            bar.pending_confirm_cmd = None;
                             bar.selected = (bar.selected + 1) % n;
+                            bar.ensure_selected_in_view();
                             bar.render();
                         }
                         return LRESULT(0);
@@ -1688,7 +1831,9 @@ unsafe extern "system" fn spotlight_wnd_proc(
                     VK_UP => {
                         let n = bar.entries.len().min(MAX_VISIBLE_ROWS);
                         if n > 0 {
+                            bar.pending_confirm_cmd = None;
                             bar.selected = if bar.selected == 0 { n - 1 } else { bar.selected - 1 };
+                            bar.ensure_selected_in_view();
                             bar.render();
                         }
                         return LRESULT(0);
@@ -1725,14 +1870,7 @@ unsafe extern "system" fn spotlight_wnd_proc(
                 }
             }
             WM_CHAR => {
-                let ch_u32 = wparam.0 as u32;
-                if ch_u32 >= 0x20 && ch_u32 != 0x7F {
-                    if let Some(ch) = char::from_u32(ch_u32) {
-                        let mut tmp = [0u8; 4];
-                        let s = ch.encode_utf8(&mut tmp);
-                        bar.insert_text_at_caret(s);
-                    }
-                }
+                bar.on_char(wparam.0 as u32);
                 return LRESULT(0);
             }
             WM_MOUSEMOVE => {
@@ -1770,11 +1908,13 @@ unsafe extern "system" fn spotlight_wnd_proc(
                 let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
                 let n = bar.entries.len().min(MAX_VISIBLE_ROWS);
                 if n > 0 {
+                    bar.pending_confirm_cmd = None;
                     if delta < 0 {
                         bar.selected = (bar.selected + 1) % n;
                     } else {
                         bar.selected = if bar.selected == 0 { n - 1 } else { bar.selected - 1 };
                     }
+                    bar.ensure_selected_in_view();
                     bar.render();
                 }
                 return LRESULT(0);
@@ -1936,5 +2076,179 @@ mod tests {
         assert_eq!(prev_word_boundary(&s, 4), 0);
         assert_eq!(next_word_boundary(&s, 0), 4);
         assert_eq!(next_word_boundary(&s, 4), 9);
+    }
+
+    fn make_test_shortcut(name: &str) -> AppShortcut {
+        AppShortcut {
+            id: format!("{}.lnk", name.to_lowercase()),
+            name: name.to_string(),
+            target: LaunchTarget::File(std::path::PathBuf::from(format!("C:\\Apps\\{}.exe", name))),
+            icon_source: IconSource::ShortcutFile(std::path::PathBuf::from(format!("C:\\Apps\\{}.lnk", name))),
+            affinity: crate::app_catalog::AffinityRank {
+                category: crate::app_catalog::AppCategory::Other,
+                sub_rank: 0,
+            },
+            in_main_grid: true,
+            search: crate::search::SearchIndex::build_with_aliases(name, &[]),
+        }
+    }
+
+    #[test]
+    fn issue1_1_spotlight_apps_beat_power_commands_and_confirm_before_shutdown() {
+        let gpu = SharedGpuContext::new().expect("SharedGpuContext");
+        let sp = SpotlightBar::create(&gpu, HWND::default(), false).expect("SpotlightBar");
+        let mut inner = sp.inner.borrow_mut();
+        inner.catalog = vec![
+            make_test_shortcut("Git"),
+            make_test_shortcut("Reader"),
+            make_test_shortcut("PowerPoint"),
+        ];
+
+        for (q, expected_app) in [("g", "Git"), ("re", "Reader"), ("power", "PowerPoint")] {
+            inner.query = q.to_string();
+            inner.cursor_char = q.chars().count();
+            inner.on_query_edited();
+            match inner.entries.get(inner.selected) {
+                Some(SpotlightEntry::App { name, .. }) => assert_eq!(
+                    name, expected_app,
+                    "query {:?} should select app {:?} by default",
+                    q, expected_app
+                ),
+                other => panic!(
+                    "query {:?} MUST select app {:?} (never Shutdown/Restart!), got {:?}",
+                    q, expected_app, other
+                ),
+            }
+        }
+
+        // Exact "shutdown" MUST require 2-step confirmation (1st Enter arms, 2nd Enter dispatches)
+        inner.query = "shutdown".to_string();
+        inner.cursor_char = 8;
+        inner.on_query_edited();
+        assert!(matches!(
+            inner.entries.get(0),
+            Some(SpotlightEntry::Command {
+                id: SpotlightCommandId::Shutdown,
+                ..
+            })
+        ));
+        inner.activate_entry(0, false);
+        assert!(
+            inner.pending_commands.lock().unwrap().is_empty(),
+            "first Enter on Shutdown MUST arm confirmation instead of shutting down immediately"
+        );
+        inner.activate_entry(0, false);
+        assert_eq!(
+            *inner.pending_commands.lock().unwrap(),
+            vec![SpotlightCommandId::Shutdown],
+            "second Enter on Shutdown MUST confirm and dispatch"
+        );
+    }
+
+    #[test]
+    fn issue1_6_switching_from_file_search_to_math_clears_stale_file_hits() {
+        let gpu = SharedGpuContext::new().expect("SharedGpuContext");
+        let sp = SpotlightBar::create(&gpu, HWND::default(), false).expect("SpotlightBar");
+        let mut inner = sp.inner.borrow_mut();
+
+        // Simulate existing file hits from an earlier `report` search
+        let stale_gen = inner.file_query_gen.load(Ordering::SeqCst);
+        inner.file_hits = vec![FileHit {
+            name: "report.pdf".to_string(),
+            path: std::path::PathBuf::from(r"D:\Docs\report.pdf"),
+            parent: r"D:\Docs".to_string(),
+            is_folder: false,
+        }];
+        inner.query = "2+2".to_string();
+        inner.cursor_char = 3;
+        inner.on_query_edited();
+        inner.trigger_file_query();
+
+        assert!(
+            inner.file_hits.is_empty(),
+            "switching directly to math `2+2` must clear stale file_hits"
+        );
+        assert!(
+            !inner
+                .entries
+                .iter()
+                .any(|e| matches!(e, SpotlightEntry::File { .. })),
+            "math results must not include stale report.pdf"
+        );
+        // Late async file batch from `stale_gen` must be rejected cleanly
+        *inner.pending_files.lock().unwrap() = Some(PendingFileBatch {
+            gen_id: stale_gen,
+            hits: vec![FileHit {
+                name: "late.pdf".to_string(),
+                path: std::path::PathBuf::from(r"D:\Docs\late.pdf"),
+                parent: r"D:\Docs".to_string(),
+                is_folder: false,
+            }],
+            icons: Vec::new(),
+        });
+        inner.handle_files_ready();
+        assert!(inner.file_hits.is_empty(), "late file batch from old generation must be ignored");
+    }
+
+    #[test]
+    fn qa06_spotlight_wm_char_preserves_utf16_surrogate_pairs() {
+        let gpu = SharedGpuContext::new().expect("SharedGpuContext");
+        let sp = SpotlightBar::create(&gpu, HWND::default(), false).expect("SpotlightBar");
+        let mut inner = sp.inner.borrow_mut();
+        for unit in "甲𠮷乙🚀".encode_utf16() {
+            inner.on_char(unit as u32);
+        }
+        assert_eq!(
+            inner.query, "甲𠮷乙🚀",
+            "Spotlight WM_CHAR must combine UTF-16 surrogate pairs cleanly"
+        );
+    }
+
+    #[test]
+    fn qa10_spotlight_8_rows_stays_within_monitor_work_area() {
+        let gpu = SharedGpuContext::new().expect("SharedGpuContext");
+        let sp = SpotlightBar::create(&gpu, HWND::default(), false).expect("SpotlightBar");
+        let mut inner = sp.inner.borrow_mut();
+        inner.file_hits = (0..12)
+            .map(|i| FileHit {
+                name: format!("file_{:02}.txt", i),
+                path: std::path::PathBuf::from(format!("D:\\Docs\\file_{:02}.txt", i)),
+                parent: r"D:\Docs".to_string(),
+                is_folder: false,
+            })
+            .collect();
+        inner.query = "file_".to_string();
+        inner.cursor_char = 5;
+        inner.rebuild_entries();
+
+        for (w, h, dpi) in [
+            (1280, 720, 120.0f32),  // 125%
+            (1280, 720, 144.0f32),  // 150%
+            (1920, 1080, 192.0f32), // 200%
+        ] {
+            inner.mon_rect = RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            };
+            inner.dpi = dpi;
+            inner.win_top_px = (h as f32 * 0.21) as i32;
+            inner.win_h_dip = INPUT_H_DIP;
+            inner.sync_window_height();
+            let scale = dpi / 96.0;
+            let h_px = (inner.win_h_dip * scale).round() as i32;
+            assert!(
+                inner.win_top_px >= inner.mon_rect.top,
+                "{w}x{h}@{dpi}: top_px={} < mon.top",
+                inner.win_top_px
+            );
+            assert!(
+                inner.win_top_px + h_px <= inner.mon_rect.bottom,
+                "{w}x{h}@{dpi}: bottom={} overflows mon.bottom={}",
+                inner.win_top_px + h_px,
+                inner.mon_rect.bottom
+            );
+        }
     }
 }

@@ -93,6 +93,11 @@ Source: "..\assets\Square150x150Logo.png"; DestDir: "{app}\Assets"; Flags: ignor
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\{#MyAppExeName}"; Comment: "极简 Windows 11 桌面启动台"
 
+[InstallDelete]
+; Clean any stale per-user Start Menu duplicate left by older installs so DeskPad itself only ever has 1 Start Menu entry
+Type: files; Name: "{userprograms}\{#MyAppName}.lnk"
+Type: files; Name: "{userprograms}\{#MyAppShortName}.lnk"
+
 [Registry]
 ; Required by Windows 11 to register unpackaged MSIX Sparse Package for modern top-level right-click menu
 Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock"; ValueType: dword; ValueName: "AllowDevelopmentWithoutDevLicense"; ValueData: "1"; Tasks: contextmenu

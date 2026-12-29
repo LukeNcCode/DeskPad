@@ -510,8 +510,9 @@ impl MappedNtfsIndex {
 
         #[derive(Clone, Copy)]
         enum Tok<'a> {
-            Sub(&'a [u8], bool),    // (lower bytes, ascii_only)
-            Suffix(&'a [u8], bool), // (lower bytes starting with '.', ascii_only)
+            Sub(&'a [u8], bool),      // (lower bytes, ascii_only)
+            ExactExt(&'a [u8], bool), // explicit `*.ext`: MUST match filename end ONLY!
+            Suffix(&'a [u8], bool),   // bare `.ext`: prefers filename end, lenient fallback
         }
 
         let mut name_tokens: Vec<Tok<'_>> = Vec::with_capacity(raw_tokens.len());
@@ -523,7 +524,7 @@ impl MappedNtfsIndex {
             } else if let Some(ext) = rt.strip_prefix("*.") {
                 if !ext.is_empty() {
                     let dot_ext = &rt[1..];
-                    name_tokens.push(Tok::Suffix(dot_ext.as_bytes(), dot_ext.is_ascii()));
+                    name_tokens.push(Tok::ExactExt(dot_ext.as_bytes(), dot_ext.is_ascii()));
                 }
             } else if rt.starts_with('.') && rt.len() >= 2 && !rt[1..].contains('.') {
                 name_tokens.push(Tok::Suffix(rt.as_bytes(), rt.is_ascii()));
@@ -542,7 +543,7 @@ impl MappedNtfsIndex {
             .iter()
             .enumerate()
             .max_by_key(|(_, t)| match t {
-                Tok::Sub(b, _) | Tok::Suffix(b, _) => b.len(),
+                Tok::Sub(b, _) | Tok::ExactExt(b, _) | Tok::Suffix(b, _) => b.len(),
             })
             .map(|(i, _)| i);
 
@@ -556,6 +557,9 @@ impl MappedNtfsIndex {
                 let nb = self.name_bytes(e.name_off, e.name_len);
                 let primary_ok = match primary {
                     Tok::Sub(n, ascii) => contains_case_insensitive(nb, n, ascii),
+                    Tok::ExactExt(ext, ascii) => {
+                        !e.is_dir() && ends_with_case_insensitive(nb, ext, ascii)
+                    }
                     Tok::Suffix(ext, ascii) => {
                         ends_with_case_insensitive(nb, ext, ascii)
                             || contains_case_insensitive(nb, ext, ascii)
@@ -571,6 +575,9 @@ impl MappedNtfsIndex {
                     }
                     let ok = match tok {
                         Tok::Sub(n, ascii) => contains_case_insensitive(nb, n, ascii),
+                        Tok::ExactExt(ext, ascii) => {
+                            !e.is_dir() && ends_with_case_insensitive(nb, ext, ascii)
+                        }
                         Tok::Suffix(ext, ascii) => {
                             ends_with_case_insensitive(nb, ext, ascii)
                                 || contains_case_insensitive(nb, ext, ascii)
@@ -596,14 +603,14 @@ impl MappedNtfsIndex {
                             score += 220;
                         }
                     }
-                    Tok::Suffix(ext, ascii) => {
+                    Tok::ExactExt(ext, ascii) | Tok::Suffix(ext, ascii) => {
                         if ends_with_case_insensitive(nb, ext, ascii) {
                             score += 130;
                         }
                     }
                 }
                 for &tok in &name_tokens {
-                    if let Tok::Suffix(ext, ascii) = tok {
+                    if let Tok::ExactExt(ext, ascii) | Tok::Suffix(ext, ascii) = tok {
                         if ends_with_case_insensitive(nb, ext, ascii) {
                             score += 90;
                         }
@@ -638,6 +645,9 @@ impl MappedNtfsIndex {
                     let nb = self.name_bytes(e.name_off, e.name_len);
                     let ok = match anch {
                         Tok::Sub(n, ascii) => contains_case_insensitive(nb, n, ascii),
+                        Tok::ExactExt(ext, ascii) => {
+                            !e.is_dir() && ends_with_case_insensitive(nb, ext, ascii)
+                        }
                         Tok::Suffix(ext, ascii) => ends_with_case_insensitive(nb, ext, ascii),
                     };
                     if !ok {
@@ -680,6 +690,10 @@ impl MappedNtfsIndex {
             for &tok in &name_tokens {
                 let ok = match tok {
                     Tok::Sub(b, _) => contains_bytes(full_lower.as_bytes(), b),
+                    Tok::ExactExt(ext, ascii) => {
+                        let nb = self.name_bytes(e.name_off, e.name_len);
+                        !e.is_dir() && ends_with_case_insensitive(nb, ext, ascii)
+                    }
                     Tok::Suffix(ext, ascii) => {
                         let nb = self.name_bytes(e.name_off, e.name_len);
                         ends_with_case_insensitive(nb, ext, ascii)
@@ -2090,5 +2104,62 @@ mod tests {
         assert!(is_ephemeral_temp_filename("file_index.bin"));
         assert!(is_ephemeral_temp_filename("file_index.new.bin"));
         assert!(!is_ephemeral_temp_filename("report.pdf"));
+    }
+
+    #[test]
+    fn issue1_5_explicit_wildcard_ext_matches_only_filename_end() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "deskpad_ntfs_issue1_5_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let file = tmp_dir.join("file_index.bin");
+
+        let volumes = vec![VolumeState {
+            drive_letter: b'D',
+            root_frn: 5,
+            journal_id: 1,
+            next_usn: 10,
+        }];
+        let mut raw = Vec::new();
+        let mut names = Vec::new();
+        let mut push = |frn: u64, parent_frn: u64, name: &str, is_dir: bool| {
+            let off = names.len() as u32;
+            names.extend_from_slice(name.as_bytes());
+            raw.push(RawMftRecord {
+                vol_idx: 0,
+                frn,
+                parent_frn,
+                name_off: off,
+                name_len: name.len() as u16,
+                is_dir,
+            });
+        };
+        push(10, 5, "Work", true);
+        push(11, 10, "report.PDF", false);
+        push(12, 10, "report.pdf.txt", false);
+        push(13, 10, "report.pdfx", false);
+        push(14, 10, "readme.txt", false);
+        push(20, 5, "docs.pdf", true);
+        push(21, 20, "notes.txt", false);
+
+        CompactV2Builder::from_raw(volumes, raw, &names)
+            .write_v2_file(&file)
+            .unwrap();
+        {
+            let idx = MappedNtfsIndex::open(&file).unwrap();
+            let hits = idx.search("*.pdf", 10);
+            let names_out: Vec<&str> = hits.iter().map(|h| h.name.as_str()).collect();
+            assert_eq!(
+                names_out,
+                vec!["report.PDF"],
+                "*.pdf must match ONLY files ending in .pdf (case-insensitive), got: {:?}",
+                names_out
+            );
+            let multi = idx.search("report *.pdf", 10);
+            let multi_names: Vec<&str> = multi.iter().map(|h| h.name.as_str()).collect();
+            assert_eq!(multi_names, vec!["report.PDF"]);
+        }
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

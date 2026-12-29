@@ -1099,6 +1099,37 @@ impl Renderer {
         }
     }
 
+    pub fn push_clip(&self, clip_dip: D2D_RECT_F) {
+        unsafe {
+            self.ctx
+                .PushAxisAlignedClip(&clip_dip, D2D1_ANTIALIAS_MODE_ALIASED);
+        }
+    }
+
+    pub fn pop_clip(&self) {
+        unsafe {
+            self.ctx.PopAxisAlignedClip();
+        }
+    }
+
+    pub fn create_layout_no_trim(
+        &self,
+        text: &str,
+        fmt: &IDWriteTextFormat,
+        max_w: f32,
+        max_h: f32,
+    ) -> Option<IDWriteTextLayout> {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let layout = self
+                .dwrite
+                .CreateTextLayout(&wide, fmt, max_w.max(1.0), max_h.max(1.0))
+                .ok()?;
+            let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            Some(layout)
+        }
+    }
+
     pub fn create_layout(
         &self,
         text: &str,

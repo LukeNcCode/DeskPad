@@ -448,6 +448,22 @@ extern "system" {
     ) -> i32;
 }
 
+/// Combines Windows `WM_CHAR` UTF-16 code units into Unicode scalar values so surrogate pairs
+/// (supplementary CJK ideographs like `𠮷` and emoji like `🚀`) are never dropped.
+pub fn decode_utf16_wm_char(pending_high: &mut Option<u16>, code_unit: u32) -> Option<char> {
+    if (0xD800..=0xDBFF).contains(&code_unit) {
+        *pending_high = Some(code_unit as u16);
+        return None;
+    }
+    if (0xDC00..=0xDFFF).contains(&code_unit) {
+        let hi = pending_high.take()? as u32;
+        let cp = 0x10000 + (((hi - 0xD800) << 10) | (code_unit - 0xDC00));
+        return char::from_u32(cp);
+    }
+    *pending_high = None;
+    char::from_u32(code_unit)
+}
+
 /// Decodes console/command output that may be UTF-8 or the host Windows ANSI codepage (e.g., GBK/CP936).
 pub fn decode_windows_output(bytes: &[u8]) -> String {
     if let Ok(s) = std::str::from_utf8(bytes) {

@@ -20,7 +20,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, CoCreateInstance, CoTaskMemFree,
-    IDispatch, IPersistFile, IServiceProvider, STGM_READ,
+    IDispatch, IPersistFile, IServiceProvider, STGM_READ, STGM_SHARE_DENY_NONE,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
@@ -133,20 +133,29 @@ pub fn desktop_directories() -> Vec<PathBuf> {
 
 /// Scans live User + Public Desktop AND DeskPad's App Shortcut Vault, returning ONLY
 /// application shortcuts (.lnk excluding directory shortcuts, .url, .exe, .appref-ms).
+/// Deduplicates across all 4 locations by filename, display name, AND canonical target identity
+/// (preferring live, clean-named, newer shortcuts so Launchpad NEVER displays duplicate icons).
 pub fn scan_desktop_shortcuts() -> Vec<AppShortcut> {
-    let mut results = Vec::new();
-    let mut seen_ids = HashSet::new();
-    let mut seen_names = HashSet::new();
-
     let mut dirs = desktop_directories();
     dirs.push(app_vault::vault_user_dir());
     dirs.push(app_vault::vault_public_dir());
+    scan_shortcuts_in_dirs(&dirs)
+}
 
+fn scan_shortcuts_in_dirs(dirs: &[PathBuf]) -> Vec<AppShortcut> {
+
+    struct RawEntry {
+        path: PathBuf,
+        ext: String,
+        mtime: Option<std::time::SystemTime>,
+        has_copy_suffix: bool,
+    }
+
+    let mut raw_entries = Vec::new();
     for dir in dirs {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
-
         for entry in entries.flatten() {
             let path = entry.path();
             let Ok(meta) = entry.metadata() else {
@@ -159,86 +168,137 @@ pub fn scan_desktop_shortcuts() -> Vec<AppShortcut> {
             if (attrs & FILE_ATTRIBUTE_HIDDEN.0) != 0 || (attrs & FILE_ATTRIBUTE_SYSTEM.0) != 0 {
                 continue;
             }
-
             let ext = path
                 .extension()
                 .and_then(|e| e.to_str())
                 .map(|s| s.to_ascii_lowercase())
                 .unwrap_or_default();
-
-            let (icon_source, resolved_target, url_target) = match ext.as_str() {
-                "lnk" => match inspect_lnk(&path) {
-                    LnkDecision::Include(src, tp) => (src, tp, None),
-                    LnkDecision::SkipFolder => continue,
-                },
-                "url" => {
-                    let (src, url) = inspect_url(&path);
-                    (src, None, url)
-                }
-                "exe" | "appref-ms" => (IconSource::ShortcutFile(path.clone()), Some(path.clone()), None),
-                _ => continue,
-            };
-
-            let id = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|s| s.to_lowercase())
-                .unwrap_or_else(|| path.to_string_lossy().to_lowercase());
-            if !seen_ids.insert(id.clone()) {
+            if !matches!(ext.as_str(), "lnk" | "url" | "exe" | "appref-ms") {
                 continue;
             }
+            raw_entries.push(RawEntry {
+                has_copy_suffix: app_vault::has_copy_suffix(&path),
+                mtime: meta.modified().ok(),
+                path,
+                ext,
+            });
+        }
+    }
 
-            let name = resolve_display_name(&path);
-            let name_key = name.to_lowercase();
+    // Prefer clean canonical filenames (without ` (2)` / `- 副本` suffix) and newer mtime first,
+    // so if a read-only Public Desktop duplicate exists, the clean newer copy wins in Launchpad.
+    raw_entries.sort_by(|a, b| {
+        a.has_copy_suffix
+            .cmp(&b.has_copy_suffix)
+            .then_with(|| b.mtime.cmp(&a.mtime))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    let mut results = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let mut seen_names = HashSet::new();
+    let mut seen_identities = HashSet::new();
+
+    for raw in raw_entries {
+        let path = raw.path;
+        let (icon_source, resolved_target, url_target) = match raw.ext.as_str() {
+            "lnk" => match inspect_lnk(&path) {
+                LnkDecision::Include(src, tp) => (src, tp, None),
+                LnkDecision::SkipFolder => continue,
+            },
+            "url" => {
+                let (src, url) = inspect_url(&path);
+                (src, None, url)
+            }
+            "exe" | "appref-ms" => (
+                IconSource::ShortcutFile(path.clone()),
+                Some(path.clone()),
+                None,
+            ),
+            _ => continue,
+        };
+
+        let base_id = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_lowercase())
+            .unwrap_or_else(|| path.to_string_lossy().to_lowercase());
+        let name = resolve_display_name(&path);
+        let name_key = name.to_lowercase();
+        let ident_key = read_shortcut_identity(&path).and_then(|i| i.canonical_dedup_key());
+
+        let id = if let Some(ref ik) = ident_key {
+            if !seen_identities.insert(ik.clone()) {
+                continue;
+            }
+            if seen_ids.insert(base_id.clone()) {
+                seen_names.insert(name_key);
+                base_id
+            } else {
+                // QA-07: Same filename/display name in another folder pointing to a DIFFERENT target
+                // (e.g. `TwoDifferentSites.url` in Vault\user vs Vault\public) -> keep BOTH with
+                // a deterministic distinct ID!
+                let hash = crate::updater::sha256_hex(ik.as_bytes());
+                let unique_id = format!("{}#{}", base_id, &hash[..8]);
+                if !seen_ids.insert(unique_id.clone()) {
+                    continue;
+                }
+                unique_id
+            }
+        } else {
+            if !seen_ids.insert(base_id.clone()) {
+                continue;
+            }
             if !seen_names.insert(name_key) {
                 continue;
             }
+            base_id
+        };
 
-            let stem_str = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or_default();
+        let stem_str = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
 
-            // Collect English/filename aliases (shortcut stem + target exe stem) so users can
-            // search "wechat" for "微信" or "chrome" for "谷歌浏览器"
-            let mut aliases = Vec::new();
-            if !stem_str.is_empty() {
-                aliases.push(stem_str.to_string());
-            }
-            if let Some(ref tp) = resolved_target {
-                if let Some(stem) = tp.file_stem().and_then(|s| s.to_str()) {
-                    aliases.push(stem.to_string());
-                }
-            } else {
-                match &icon_source {
-                    IconSource::TargetPath(tp) | IconSource::FileIndex(tp, _) => {
-                        if let Some(stem) = tp.file_stem().and_then(|s| s.to_str()) {
-                            aliases.push(stem.to_string());
-                        }
-                    }
-                    IconSource::ShortcutFile(_) | IconSource::AppsFolder(_) => {}
-                }
-            }
-
-            let affinity = app_catalog::classify_app(&ClassifySignals {
-                name: &name,
-                stem: stem_str,
-                target_path: resolved_target.as_deref(),
-                url_target: url_target.as_deref(),
-                aumid: None,
-            });
-
-            let search = SearchIndex::build_with_aliases(&name, &aliases);
-            results.push(AppShortcut {
-                id,
-                name,
-                target: LaunchTarget::File(path),
-                icon_source,
-                affinity,
-                in_main_grid: true,
-                search,
-            });
+        // Collect English/filename aliases (shortcut stem + target exe stem) so users can
+        // search "wechat" for "微信" or "chrome" for "谷歌浏览器"
+        let mut aliases = Vec::new();
+        if !stem_str.is_empty() {
+            aliases.push(stem_str.to_string());
         }
+        if let Some(ref tp) = resolved_target {
+            if let Some(stem) = tp.file_stem().and_then(|s| s.to_str()) {
+                aliases.push(stem.to_string());
+            }
+        } else {
+            match &icon_source {
+                IconSource::TargetPath(tp) | IconSource::FileIndex(tp, _) => {
+                    if let Some(stem) = tp.file_stem().and_then(|s| s.to_str()) {
+                        aliases.push(stem.to_string());
+                    }
+                }
+                IconSource::ShortcutFile(_) | IconSource::AppsFolder(_) => {}
+            }
+        }
+
+        let affinity = app_catalog::classify_app(&ClassifySignals {
+            name: &name,
+            stem: stem_str,
+            target_path: resolved_target.as_deref(),
+            url_target: url_target.as_deref(),
+            aumid: None,
+        });
+
+        let search = SearchIndex::build_with_aliases(&name, &aliases);
+        results.push(AppShortcut {
+            id,
+            name,
+            target: LaunchTarget::File(path),
+            icon_source,
+            affinity,
+            in_main_grid: true,
+            search,
+        });
     }
 
     results
@@ -559,7 +619,10 @@ fn read_lnk_icon_and_args(path: &Path) -> (Option<(PathBuf, i32)>, Option<String
             return (None, None);
         };
         let wide_path = to_wide(path.as_os_str());
-        if persist.Load(PCWSTR(wide_path.as_ptr()), STGM_READ).is_err() {
+        if persist
+            .Load(PCWSTR(wide_path.as_ptr()), STGM_READ | STGM_SHARE_DENY_NONE)
+            .is_err()
+        {
             return (None, None);
         }
 
@@ -687,6 +750,187 @@ enum LnkDecision {
     SkipFolder,
 }
 
+/// Canonical identity of a shortcut file used by `app_vault` and Launchpad to distinguish
+/// "same app upgraded and recreated its Desktop shortcut" from "two genuinely different apps
+/// or browser profiles sharing an executable".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShortcutIdentity {
+    Lnk {
+        target_lower: String,
+        target_exists: bool,
+        args_lower: String,
+        /// Normalized working directory ONLY when it differs from the target executable's own
+        /// parent directory (so empty vs default install folder match seamlessly, while distinct
+        /// custom Start-In folders for e.g. `cmd.exe` stay safely separate).
+        custom_workdir_lower: String,
+        aumid_lower: String,
+    },
+    Url(String),
+    AppRef(String),
+}
+
+impl ShortcutIdentity {
+    pub fn canonical_dedup_key(&self) -> Option<String> {
+        match self {
+            ShortcutIdentity::Lnk {
+                target_lower,
+                args_lower,
+                custom_workdir_lower,
+                aumid_lower,
+                ..
+            } => {
+                if !target_lower.is_empty() {
+                    Some(format!(
+                        "lnk:{target_lower}|{args_lower}|{custom_workdir_lower}|{aumid_lower}"
+                    ))
+                } else if !aumid_lower.is_empty() {
+                    Some(format!("aumid:{aumid_lower}|{args_lower}"))
+                } else {
+                    None
+                }
+            }
+            ShortcutIdentity::Url(u) if !u.is_empty() => Some(format!("url:{u}")),
+            ShortcutIdentity::AppRef(h) if !h.is_empty() => Some(format!("appref:{h}")),
+            _ => None,
+        }
+    }
+}
+
+/// Reads the canonical launch identity of a `.lnk`, `.url`, or `.appref-ms` shortcut.
+/// Initializes STA COM automatically via `ComGuard` so callers on any thread/subprocess succeed.
+pub fn read_shortcut_identity(path: &Path) -> Option<ShortcutIdentity> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "lnk" => {
+            let _com = crate::win32_util::ComGuard::init_sta();
+            read_lnk_identity_com(path)
+        }
+        "url" => {
+            let (_, url) = inspect_url(path);
+            let cleaned = url?.trim().to_ascii_lowercase();
+            if cleaned.is_empty() {
+                None
+            } else {
+                Some(ShortcutIdentity::Url(cleaned))
+            }
+        }
+        "appref-ms" => {
+            let meta = fs::metadata(path).ok()?;
+            if meta.len() == 0 || meta.len() > 32 * 1024 {
+                return None;
+            }
+            let bytes = fs::read(path).ok()?;
+            Some(ShortcutIdentity::AppRef(crate::updater::sha256_hex(&bytes)))
+        }
+        _ => None,
+    }
+}
+
+fn read_lnk_identity_com(path: &Path) -> Option<ShortcutIdentity> {
+    const SLGP_RAWPATH: u32 = 4;
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let persist: IPersistFile = link.cast().ok()?;
+        let wide_path = to_wide(path.as_os_str());
+        persist
+            .Load(PCWSTR(wide_path.as_ptr()), STGM_READ | STGM_SHARE_DENY_NONE)
+            .ok()?;
+
+        let read_path_with_flags = |flags: u32| -> String {
+            let mut buf = vec![0u16; MAX_PATH as usize * 2];
+            if link.GetPath(&mut buf, std::ptr::null_mut(), flags).is_ok() {
+                let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                if len > 0 {
+                    return String::from_utf16_lossy(&buf[..len]).trim().to_string();
+                }
+            }
+            String::new()
+        };
+
+        let raw_target = {
+            let p = read_path_with_flags(0);
+            if p.is_empty() {
+                read_path_with_flags(SLGP_RAWPATH)
+            } else {
+                p
+            }
+        };
+        let expanded_target = if raw_target.is_empty() {
+            String::new()
+        } else {
+            expand_env_vars(raw_target.trim_matches('"'))
+        };
+        let target_exists = !expanded_target.is_empty()
+            && !is_unc_or_network_path(Path::new(&expanded_target))
+            && Path::new(&expanded_target).exists();
+        let target_lower = expanded_target.replace('/', "\\").to_lowercase();
+
+        let mut args_buf = vec![0u16; 1024];
+        let args_lower = if link.GetArguments(&mut args_buf).is_ok() {
+            let len = args_buf
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(args_buf.len());
+            String::from_utf16_lossy(&args_buf[..len])
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase()
+        } else {
+            String::new()
+        };
+
+        let mut wd_buf = vec![0u16; MAX_PATH as usize * 2];
+        let custom_workdir_lower = if link.GetWorkingDirectory(&mut wd_buf).is_ok() {
+            let len = wd_buf.iter().position(|&c| c == 0).unwrap_or(wd_buf.len());
+            let raw_wd = String::from_utf16_lossy(&wd_buf[..len]).trim().to_string();
+            if raw_wd.is_empty() {
+                String::new()
+            } else {
+                let norm_wd = expand_env_vars(raw_wd.trim_matches('"'))
+                    .replace('/', "\\")
+                    .trim_end_matches('\\')
+                    .to_lowercase();
+                let target_parent = Path::new(&expanded_target)
+                    .parent()
+                    .map(|p| {
+                        p.to_string_lossy()
+                            .replace('/', "\\")
+                            .trim_end_matches('\\')
+                            .to_lowercase()
+                    })
+                    .unwrap_or_default();
+                if !target_parent.is_empty() && norm_wd == target_parent {
+                    String::new()
+                } else {
+                    norm_wd
+                }
+            }
+        } else {
+            String::new()
+        };
+
+        let aumid_lower = crate::dock_config::resolve_lnk_aumid(path)
+            .unwrap_or_default()
+            .to_lowercase();
+
+        if target_lower.is_empty() && aumid_lower.is_empty() {
+            return None;
+        }
+        Some(ShortcutIdentity::Lnk {
+            target_lower,
+            target_exists,
+            args_lower,
+            custom_workdir_lower,
+            aumid_lower,
+        })
+    }
+}
+
 /// Returns true if a `.lnk` file's resolved target is a filesystem folder/directory.
 pub fn is_folder_lnk(path: &Path) -> bool {
     matches!(inspect_lnk(path), LnkDecision::SkipFolder)
@@ -705,7 +949,10 @@ fn inspect_lnk(path: &Path) -> LnkDecision {
         };
 
         let wide_path = to_wide(path.as_os_str());
-        if persist.Load(PCWSTR(wide_path.as_ptr()), STGM_READ).is_err() {
+        if persist
+            .Load(PCWSTR(wide_path.as_ptr()), STGM_READ | STGM_SHARE_DENY_NONE)
+            .is_err()
+        {
             return LnkDecision::Include(IconSource::ShortcutFile(path.to_path_buf()), None);
         }
 
@@ -807,7 +1054,9 @@ pub fn read_lnk_pidl(path: &Path) -> Option<*mut ITEMIDLIST> {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
         let persist: IPersistFile = link.cast().ok()?;
         let wide_path = to_wide(path.as_os_str());
-        persist.Load(PCWSTR(wide_path.as_ptr()), STGM_READ).ok()?;
+        persist
+            .Load(PCWSTR(wide_path.as_ptr()), STGM_READ | STGM_SHARE_DENY_NONE)
+            .ok()?;
         let pidl = link.GetIDList().ok()?;
         if pidl.is_null() {
             None
@@ -817,13 +1066,48 @@ pub fn read_lnk_pidl(path: &Path) -> Option<*mut ITEMIDLIST> {
     }
 }
 
+/// Reads a small `.url` shortcut text file supporting UTF-8, UTF-8 BOM, UTF-16LE BOM, UTF-16BE BOM,
+/// and Windows ANSI fallback while rejecting oversized (>256 KiB) or truncated UTF-16 payloads cleanly.
+fn read_url_text_with_bom(path: &Path) -> Option<String> {
+    const MAX_URL_BYTES: u64 = 256 * 1024;
+    let meta = fs::metadata(path).ok()?;
+    if meta.len() == 0 || meta.len() > MAX_URL_BYTES {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let rest = &bytes[2..];
+        if rest.len() % 2 != 0 {
+            return None;
+        }
+        let u16s: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16(&u16s).ok();
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let rest = &bytes[2..];
+        if rest.len() % 2 != 0 {
+            return None;
+        }
+        let u16s: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16(&u16s).ok();
+    }
+    let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    Some(crate::win32_util::decode_windows_output(slice))
+}
+
 fn inspect_url(path: &Path) -> (IconSource, Option<String>) {
     let mut url_target: Option<String> = None;
-    if let Ok(content) = fs::read_to_string(path) {
+    if let Some(content) = read_url_text_with_bom(path) {
         let mut icon_file: Option<String> = None;
         let mut icon_index: i32 = 0;
         for line in content.lines() {
-            let trimmed = line.trim();
+            let trimmed = line.trim().trim_start_matches('\u{FEFF}');
             if let Some(rest) = strip_prefix_ignore_case(trimmed, "url=") {
                 let u = rest.trim();
                 if !u.is_empty() {
@@ -1534,6 +1818,120 @@ mod tests {
             !matches!(resolved_proxy, IconSource::TargetPath(_)),
             "Must never fall back to icon-less chrome_proxy.exe TargetPath, got: {:?}",
             resolved_proxy
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn issue1_9_utf16le_and_utf8_bom_url_shortcuts_parse_url_and_icon() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "deskpad_url_bom_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let ico = tmp_dir.join("图标.ico");
+        fs::write(&ico, b"\0\0\x01\0").unwrap();
+        let body = format!(
+            "[InternetShortcut]\r\nURL=https://example.com/\r\nIconFile={}\r\nIconIndex=0\r\n",
+            ico.to_string_lossy()
+        );
+
+        let p_utf8 = tmp_dir.join("site_utf8.url");
+        fs::write(&p_utf8, body.as_bytes()).unwrap();
+
+        let p_utf8_bom = tmp_dir.join("site_utf8_bom.url");
+        let mut b8 = vec![0xEF, 0xBB, 0xBF];
+        b8.extend_from_slice(body.as_bytes());
+        fs::write(&p_utf8_bom, &b8).unwrap();
+
+        let p_utf16le = tmp_dir.join("site_utf16le.url");
+        let mut b16 = vec![0xFF, 0xFE];
+        for u in body.encode_utf16() {
+            b16.extend_from_slice(&u.to_le_bytes());
+        }
+        fs::write(&p_utf16le, &b16).unwrap();
+
+        let p_trunc = tmp_dir.join("site_trunc.url");
+        fs::write(&p_trunc, [0xFFu8, 0xFE, 0x5B]).unwrap();
+
+        for (label, p) in [
+            ("utf8", &p_utf8),
+            ("utf8_bom", &p_utf8_bom),
+            ("utf16le_bom", &p_utf16le),
+        ] {
+            let (src, url) = inspect_url(p);
+            assert_eq!(
+                url.as_deref(),
+                Some("https://example.com/"),
+                "{label}: expected URL to parse"
+            );
+            assert!(
+                matches!(
+                    src,
+                    IconSource::FileIndex(ref ip, 0)
+                        if ip.to_string_lossy().eq_ignore_ascii_case(&ico.to_string_lossy())
+                ),
+                "{label}: expected custom icon FileIndex, got {:?}",
+                src
+            );
+            let pinned_src = resolve_pinned_icon_source(p, None, None);
+            assert!(
+                matches!(pinned_src, IconSource::FileIndex(_, 0)),
+                "{label}: resolve_pinned_icon_source failed: {:?}",
+                pinned_src
+            );
+        }
+        // Truncated UTF-16LE must not panic and must fall back cleanly
+        let (_src, trunc_url) = inspect_url(&p_trunc);
+        assert!(trunc_url.is_none());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn qa07_same_name_different_target_url_shortcuts_both_kept() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "deskpad_qa07_url_collision_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let d_user = tmp_dir.join("user");
+        let d_pub = tmp_dir.join("public");
+        let d_dup = tmp_dir.join("dup");
+        fs::create_dir_all(&d_user).unwrap();
+        fs::create_dir_all(&d_pub).unwrap();
+        fs::create_dir_all(&d_dup).unwrap();
+
+        fs::write(
+            d_user.join("TwoDifferentSites.url"),
+            "[InternetShortcut]\r\nURL=https://alpha.example.com/\r\n",
+        )
+        .unwrap();
+        fs::write(
+            d_pub.join("TwoDifferentSites.url"),
+            "[InternetShortcut]\r\nURL=https://beta.example.com/\r\n",
+        )
+        .unwrap();
+        // True duplicate pointing to the exact same URL as `d_user` MUST still deduplicate!
+        fs::write(
+            d_dup.join("TwoDifferentSites.url"),
+            "[InternetShortcut]\r\nURL=https://alpha.example.com/\r\n",
+        )
+        .unwrap();
+
+        let scanned = scan_shortcuts_in_dirs(&[d_user, d_pub, d_dup]);
+        assert_eq!(
+            scanned.len(),
+            2,
+            "same-named .url shortcuts pointing to different URLs must BOTH be scanned (got {:?})",
+            scanned.iter().map(|s| (&s.id, &s.name)).collect::<Vec<_>>()
+        );
+        assert_ne!(
+            scanned[0].id, scanned[1].id,
+            "distinct-target shortcuts with the same filename must receive distinct IDs"
         );
 
         let _ = fs::remove_dir_all(&tmp_dir);

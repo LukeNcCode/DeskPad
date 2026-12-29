@@ -10,6 +10,7 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface, PCWSTR};
 use windows::Win32::Foundation::MAX_PATH;
 use windows::Win32::System::Com::{
     CLSCTX_ALL, CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IPersistFile, STGM_READ,
+    STGM_SHARE_DENY_NONE,
 };
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RegGetValueW};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
@@ -497,6 +498,10 @@ pub struct TaskbarMergeStats {
     pub total_scanned: usize,
 }
 
+/// Maximum number of pinned tray icons shown simultaneously on the TopBar / Dock bar.
+/// Shared between `DockConfig`, `DockBarInner`, and `StatusFlyout` so pin badges always match 1:1.
+pub const MAX_PINNED_TRAY_ICONS: usize = 6;
+
 impl DockConfig {
     pub fn config_path() -> PathBuf {
         let base = std::env::var_os("LOCALAPPDATA")
@@ -543,6 +548,10 @@ impl DockConfig {
                 // and strip legacy Explorer pins when built-in Finder is fixed to the left of Trash.
                 let mut dirty = cfg.isolate_external_taskbar_pins();
                 if cfg.show_dock_finder && cfg.remove_explorer_pins() {
+                    dirty = true;
+                }
+                if cfg.pinned_tray_keys.len() > MAX_PINNED_TRAY_ICONS {
+                    cfg.pinned_tray_keys.truncate(MAX_PINNED_TRAY_ICONS);
                     dirty = true;
                 }
                 if dirty {
@@ -1094,6 +1103,9 @@ impl DockConfig {
         if let Some(pos) = self.pinned_tray_keys.iter().position(|k| k == pin_key) {
             self.pinned_tray_keys.remove(pos);
             self.save();
+            false
+        } else if self.pinned_tray_keys.len() >= MAX_PINNED_TRAY_ICONS {
+            // Enforce consistent 6-slot tray pin cap so pinned state always matches the bar 1:1
             false
         } else {
             self.pinned_tray_keys.push(pin_key.to_string());
@@ -2243,7 +2255,9 @@ pub fn resolve_lnk_target(path: &Path) -> Option<PathBuf> {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        persist.Load(PCWSTR(wide.as_ptr()), STGM_READ).ok()?;
+        persist
+            .Load(PCWSTR(wide.as_ptr()), STGM_READ | STGM_SHARE_DENY_NONE)
+            .ok()?;
         let mut buf = vec![0u16; MAX_PATH as usize * 2];
         link.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
         let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
@@ -2274,7 +2288,9 @@ pub fn resolve_lnk_aumid(path: &Path) -> Option<String> {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        persist.Load(PCWSTR(wide.as_ptr()), STGM_READ).ok()?;
+        persist
+            .Load(PCWSTR(wide.as_ptr()), STGM_READ | STGM_SHARE_DENY_NONE)
+            .ok()?;
         let store: IPropertyStore = link.cast().ok()?;
         let pv = store.GetValue(&PKEY_APP_USER_MODEL_ID).ok()?;
         let s = pv.to_string().trim().to_ascii_lowercase();
@@ -2565,5 +2581,32 @@ mod tests {
         assert_eq!(stats_off.added, 1);
         assert_eq!(stats_off.skipped, 0);
         assert_eq!(cfg.pinned.len(), 3);
+    }
+
+    #[test]
+    fn qa15_tray_pin_limit_stays_consistent_between_config_and_bar() {
+        let mut cfg = DockConfig {
+            load_failed_io: true, // never write to live user config
+            ..DockConfig::default()
+        };
+        for i in 1..=6 {
+            assert!(
+                cfg.toggle_tray_pin(&format!("tray_app_{}", i)),
+                "pinning tray #{} should succeed",
+                i
+            );
+        }
+        assert_eq!(cfg.pinned_tray_keys.len(), 6);
+        // 7th tray icon MUST NOT silently mark as pinned when the bar caps display at 6!
+        assert!(
+            !cfg.toggle_tray_pin("tray_app_7"),
+            "7th tray pin must be rejected when max 6 tray slots are occupied"
+        );
+        assert_eq!(cfg.pinned_tray_keys.len(), 6);
+        assert!(!cfg.pinned_tray_keys.iter().any(|k| k == "tray_app_7"));
+        // Unpinning one frees a slot for tray_app_7 cleanly
+        assert!(!cfg.toggle_tray_pin("tray_app_1"));
+        assert!(cfg.toggle_tray_pin("tray_app_7"));
+        assert_eq!(cfg.pinned_tray_keys.len(), 6);
     }
 }

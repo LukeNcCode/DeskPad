@@ -404,6 +404,7 @@ struct LiquidGlassDockInner {
     // Zero-injection Shell_TrayWnd system tray proxy + pinned Dock tray icons
     last_tray_auto_recover: Option<Instant>,
     last_auto_update_check: Option<Instant>,
+    dismissed_update_version: Option<String>,
     tray_icons: Vec<TrayIconItem>,
     pinned_tray_icons: Vec<TrayIconItem>,
     dock_tray_icon_versions: HashMap<String, u64>,
@@ -734,6 +735,7 @@ impl LiquidGlassDock {
                     fs_lifted_since_tap: false,
                     last_tray_auto_recover: None,
                     last_auto_update_check: None,
+                    dismissed_update_version: None,
                     tray_icons: Vec::new(),
                     pinned_tray_icons: Vec::new(),
                     dock_tray_icon_versions: HashMap::new(),
@@ -1118,6 +1120,7 @@ impl LiquidGlassDockInner {
         let bright = brightness::get_cached_snapshot();
         let media = media_control::get_cached_snapshot();
         let perf = perf_monitor::get_cached_snapshot();
+        let update_snap = updater::get_snapshot();
 
         for m in target_mons {
             if let Some(pos) = existing.iter().position(|tb| tb.mon_rect() == m.rect) {
@@ -1149,6 +1152,8 @@ impl LiquidGlassDockInner {
                 tb.set_brightness(bright.available, bright.percent);
                 tb.set_media(media.clone());
                 tb.set_perf(perf);
+                tb.set_update_snapshot(update_snap.clone());
+                tb.set_dismissed_update_version(self.dismissed_update_version.clone());
                 tb.set_launchpad_open(self.launchpad_open);
                 next.push(tb);
                 created_any = true;
@@ -3037,6 +3042,23 @@ impl LiquidGlassDockInner {
         compute_running_divider_split(left_len, unpinned_n, last_left_is_sep, in_left, in_right)
     }
 
+    #[inline]
+    fn slot_icon_size_dip(&self, slot_w: f32) -> f32 {
+        self.icon_size_dip().min((slot_w - 3.0).max(8.0))
+    }
+
+    #[cfg(test)]
+    fn effective_app_icon_size_dip(&self, layout: &DockLayoutRects) -> f32 {
+        let min_slot_w = layout
+            .apps
+            .iter()
+            .zip(self.apps.iter())
+            .filter(|(_, a)| !a.is_separator)
+            .map(|(r, _)| r.right - r.left)
+            .fold(self.slot_width_dip(), f32::min);
+        self.slot_icon_size_dip(min_slot_w)
+    }
+
     fn desired_pill_width_dip(&self) -> f32 {
         let pad_x = 12.0;
         let slot_w = self.slot_width_dip();
@@ -3222,9 +3244,11 @@ impl LiquidGlassDockInner {
         let slot_w = if real_app_count == 0 {
             base_slot_w
         } else {
+            // QA-11: Never force a minimum slot width larger than `max_apps_w / real_app_count`,
+            // so Finder, Trash, and inline status ALWAYS stay strictly inside `pill.right <= canvas_w`!
             (max_apps_w / real_app_count as f32)
                 .min(base_slot_w)
-                .max(28.0)
+                .max(0.0)
         };
 
         let mut running_divider = None;
@@ -4663,7 +4687,9 @@ impl LiquidGlassDockInner {
     ) {
         let cx = (slot.left + slot.right) * 0.5;
         let cy = (slot.top + slot.bottom) * 0.5 - 1.5;
-        let base_s = self.icon_size_dip();
+        let slot_w = (slot.right - slot.left).max(8.0);
+        // Scale icon cleanly to fit compressed slots when Dock is crowded so adjacent icons NEVER overlap!
+        let base_s = self.slot_icon_size_dip(slot_w);
 
         // Subtle glass highlight halo on hover ("轻微上浮高亮" — no neighbor magnification)
         if hover_t > 0.01 && scale_mul >= 0.99 {
@@ -6306,6 +6332,40 @@ impl LiquidGlassDockInner {
                 TopBarAction::OpenTaskManager => {
                     self.begin_pending_launch_focus(false, None);
                     shortcuts::launch_shortcut(std::path::Path::new("taskmgr.exe"), false);
+                }
+                TopBarAction::OpenUpdatePanel {
+                    anchor_screen_cx,
+                    bar_bottom_screen_y,
+                    mon_rect,
+                    dpi,
+                } => {
+                    self.hide_preview();
+                    if let Some(ref mut cm) = self.context_menu {
+                        cm.close();
+                    }
+                    if let Some(ref mut f) = self.flyout {
+                        f.set_settings_config(self.config.clone());
+                        f.set_hotkey_conflicts(
+                            self.screenshot_hotkey_conflict,
+                            self.clipboard_hotkey_conflict,
+                        );
+                        f.set_update_snapshot(updater::get_snapshot());
+                        f.select_settings_system_tab();
+                        f.toggle(
+                            FlyoutKind::Settings,
+                            FlyoutAnchorEdge::Top,
+                            anchor_screen_cx,
+                            bar_bottom_screen_y,
+                            mon_rect,
+                            dpi,
+                        );
+                    }
+                }
+                TopBarAction::DismissUpdateBadge { version } => {
+                    self.dismissed_update_version = Some(version.clone());
+                    self.for_each_top_bar_mut(|tb| {
+                        tb.set_dismissed_update_version(Some(version.clone()));
+                    });
                 }
                 TopBarAction::OpenContextMenu {
                     active_app_label,
@@ -8057,6 +8117,7 @@ unsafe extern "system" fn dock_wnd_proc(
                 }
                 WM_UPDATE_STATE_CHANGED => {
                     let snap = updater::get_snapshot();
+                    dock.for_each_top_bar_mut(|tb| tb.set_update_snapshot(snap.clone()));
                     if let Some(ref mut f) = dock.flyout {
                         f.set_update_snapshot(snap);
                     }
@@ -10092,6 +10153,129 @@ mod tests {
             "crossing HWND border must never jump (25px={}, 24px={})",
             w_25,
             w_24
+        );
+    }
+
+    #[test]
+    fn qa11_crowded_dock_never_overlaps_icons_or_overflows_canvas() {
+        let gpu = SharedGpuContext::new().expect("SharedGpuContext");
+        let make_app = |i: usize| DockAppEntry {
+            key: format!("app_{i}"),
+            name: format!("App {i}"),
+            pinned: true,
+            is_folder: false,
+            is_separator: false,
+            launch_path: Some(PathBuf::from(format!("C:\\Apps\\App{i}.exe"))),
+            target_exe: Some(PathBuf::from(format!("C:\\Apps\\App{i}.exe"))),
+            aumid: None,
+            windows: Vec::new(),
+            is_foreground: false,
+            hover: Spring1D::new(0.0),
+            bounce_t: 0.0,
+            bounce_launch: false,
+        };
+
+        // Case 1: 1920px @ 150% (1280 DIP) with 34 and 42 apps + Finder + Trash
+        for app_count in [34usize, 42usize] {
+            let cfg = DockConfig {
+                enabled: false,
+                top_bar_enabled: true,
+                hide_native_taskbar: false,
+                win_key_launchpad: false,
+                dock_icon_size_dip: 40.0,
+                show_dock_finder: true,
+                show_dock_trash: true,
+                show_launchpad_divider: true,
+                show_trash_divider: true,
+                load_failed_io: true,
+                ..DockConfig::default()
+            };
+            let dock = LiquidGlassDock::create_with_config(HWND::default(), &gpu, cfg, false)
+                .expect("dock create");
+            let mut inner = dock.inner.borrow_mut();
+            inner.mon_rect = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+            inner.dpi = 144.0;
+            inner.apps = (0..app_count).map(make_app).collect();
+            let pill_w = inner.desired_pill_width_dip();
+            let cw = pill_w + 48.0;
+            let ch = inner.canvas_height_dip();
+            let _ = inner.renderer.resize((cw * 1.5) as u32, (ch * 1.5) as u32, 144.0);
+            let layout = inner.compute_layout(0.0);
+            let trash = layout.trash.expect("trash visible");
+            assert!(
+                trash.right <= layout.pill.right + 0.5,
+                "{app_count} apps: trash.right ({:.1}) overflows pill.right ({:.1})",
+                trash.right,
+                layout.pill.right
+            );
+            assert!(
+                trash.right <= inner.renderer.width_dip() + 0.5,
+                "{app_count} apps: trash.right ({:.1}) overflows canvas ({:.1})",
+                trash.right,
+                inner.renderer.width_dip()
+            );
+            let eff_icon = inner.effective_app_icon_size_dip(&layout);
+            for pair in layout.apps.windows(2) {
+                let c0 = (pair[0].left + pair[0].right) * 0.5;
+                let c1 = (pair[1].left + pair[1].right) * 0.5;
+                assert!(
+                    c1 - c0 + 0.5 >= eff_icon,
+                    "{app_count} apps: app center spacing ({:.1}) < drawn icon ({:.1})",
+                    c1 - c0,
+                    eff_icon
+                );
+            }
+        }
+
+        // Case 2: 1366px @ 125%, top_bar disabled (inline status), battery + 2 pinned trays + 24 apps
+        let cfg = DockConfig {
+            enabled: false,
+            top_bar_enabled: false,
+            hide_native_taskbar: false,
+            win_key_launchpad: false,
+            dock_icon_size_dip: 40.0,
+            show_dock_finder: true,
+            show_dock_trash: true,
+            load_failed_io: true,
+            ..DockConfig::default()
+        };
+        let dock = LiquidGlassDock::create_with_config(HWND::default(), &gpu, cfg, false)
+            .expect("dock create inline");
+        let mut inner = dock.inner.borrow_mut();
+        inner.mon_rect = RECT { left: 0, top: 0, right: 1366, bottom: 768 };
+        inner.dpi = 120.0;
+        inner.status.has_battery = true;
+        inner.pinned_tray_icons = (0..2)
+            .map(|i| TrayIconItem {
+                id: TrayIconId { hwnd_raw: 0x200 + i as isize, uid: i },
+                pin_key: format!("t{i}"),
+                target_hwnd: HWND::default(),
+                uid: i,
+                callback_msg: 0x0401,
+                version: 4,
+                guid: None,
+                tooltip: format!("t{i}"),
+                proc_name: format!("t{i}.exe"),
+                exe_path: None,
+                hidden: false,
+                pixels: None,
+                last_valid_pixels: None,
+                blink_dimmed: false,
+                icon_version: 1,
+                order_seq: i as u64,
+            })
+            .collect();
+        inner.apps = (0..24).map(make_app).collect();
+        let pill_w = inner.desired_pill_width_dip();
+        let cw = pill_w + 48.0;
+        let ch = inner.canvas_height_dip();
+        let _ = inner.renderer.resize((cw * 1.25) as u32, (ch * 1.25) as u32, 120.0);
+        let layout = inner.compute_layout(0.0);
+        assert!(
+            layout.desktop_btn.right <= layout.pill.right + 0.5,
+            "inline status desktop_btn.right ({:.1}) overflows pill.right ({:.1})",
+            layout.desktop_btn.right,
+            layout.pill.right
         );
     }
 }

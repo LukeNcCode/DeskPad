@@ -32,12 +32,21 @@ pub enum SpotlightCommandId {
     OpenClipboardHistory,
 }
 
+impl SpotlightCommandId {
+    /// Destructive power commands that must NEVER be triggered by short fuzzy prefixes
+    /// and always require explicit two-step Enter confirmation inside Spotlight.
+    pub fn requires_confirmation(self) -> bool {
+        matches!(self, Self::Shutdown | Self::Restart)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SpotlightCommandMatch {
     pub id: SpotlightCommandId,
     pub title: String,
     pub subtitle: String,
     pub score: i32,
+    pub exact: bool,
 }
 
 struct CmdSpec {
@@ -135,31 +144,40 @@ pub fn match_system_commands(query: &str) -> Vec<SpotlightCommandMatch> {
     }
     let mut hits = Vec::new();
     for spec in SYSTEM_COMMANDS {
-        let mut best: Option<i32> = None;
+        let strict_exact = spec.id.requires_confirmation();
+        let mut best: Option<(i32, bool)> = None;
         for kw in spec.keywords {
             let score = if *kw == q {
-                Some(260)
+                Some((260, true))
+            } else if strict_exact {
+                // Destructive power commands (Shutdown / Restart) ONLY accept explicit full commands
+                // so typing "g" (Git), "re" (Reader), or "power" (PowerPoint) NEVER selects them!
+                None
             } else if kw.starts_with(&q) {
-                Some(200 - (kw.len() - q.len()).min(50) as i32)
+                Some((200 - (kw.len() - q.len()).min(50) as i32, false))
             } else if q.len() >= 2 && kw.contains(&q) {
-                Some(130)
+                Some((130, false))
             } else {
                 None
             };
-            if let Some(s) = score {
-                best = Some(best.map_or(s, |cur| cur.max(s)));
+            if let Some((s, exact)) = score {
+                best = Some(match best {
+                    Some((cur_s, cur_e)) if cur_s > s || (cur_s == s && cur_e) => (cur_s, cur_e),
+                    _ => (s, exact),
+                });
             }
         }
-        if let Some(score) = best {
+        if let Some((score, exact)) = best {
             hits.push(SpotlightCommandMatch {
                 id: spec.id,
                 title: spec.title.to_string(),
                 subtitle: spec.subtitle.to_string(),
                 score,
+                exact,
             });
         }
     }
-    hits.sort_by(|a, b| b.score.cmp(&a.score));
+    hits.sort_by(|a, b| b.exact.cmp(&a.exact).then_with(|| b.score.cmp(&a.score)));
     hits
 }
 
@@ -326,7 +344,7 @@ fn try_unit_conversion(input: &str) -> Option<CalcResult> {
             'k' => "K",
             _ => "",
         };
-        let raw_num = format_float_clean(out);
+        let raw_num = format_float_copy(out);
         return Some(CalcResult {
             display: format!("{} {}", format_float_grouped(out), suffix),
             copy_value: raw_num,
@@ -348,7 +366,7 @@ fn try_unit_conversion(input: &str) -> Option<CalcResult> {
             if !out.is_finite() {
                 return None;
             }
-            let raw_num = format_float_clean(out);
+            let raw_num = format_float_copy(out);
             return Some(CalcResult {
                 display: format!("{} {}", format_float_grouped(out), t_lbl),
                 copy_value: raw_num,
@@ -457,25 +475,27 @@ fn try_math_expression(input: &str) -> Option<CalcResult> {
         })
         .collect();
 
-    let tokens = tokenize_math(&norm)?;
+    let (tokens, has_sci_literal) = tokenize_math(&norm)?;
     if tokens.is_empty() {
         return None;
     }
 
-    // Require at least one operator, parenthesis, or known math function/constant so plain numbers like "360" don't show as calc
-    let has_op_or_fn = tokens.iter().any(|t| {
-        matches!(
-            t,
-            Tok::Plus
-                | Tok::Minus
-                | Tok::Star
-                | Tok::Slash
-                | Tok::Percent
-                | Tok::Caret
-                | Tok::LParen
-                | Tok::Ident(_)
-        )
-    });
+    // Require at least one operator, parenthesis, scientific literal (`1e-3`), or math fn/const
+    // so plain numbers like "360" or "2026" don't hijack app/file search
+    let has_op_or_fn = has_sci_literal
+        || tokens.iter().any(|t| {
+            matches!(
+                t,
+                Tok::Plus
+                    | Tok::Minus
+                    | Tok::Star
+                    | Tok::Slash
+                    | Tok::Percent
+                    | Tok::Caret
+                    | Tok::LParen
+                    | Tok::Ident(_)
+            )
+        });
     if !has_op_or_fn {
         return None;
     }
@@ -493,7 +513,7 @@ fn try_math_expression(input: &str) -> Option<CalcResult> {
         return None;
     }
 
-    let raw_copy = format_float_clean(val);
+    let raw_copy = format_float_copy(val);
     let disp = format_float_grouped(val);
     Some(CalcResult {
         display: disp,
@@ -502,10 +522,11 @@ fn try_math_expression(input: &str) -> Option<CalcResult> {
     })
 }
 
-fn tokenize_math(s: &str) -> Option<Vec<Tok>> {
+fn tokenize_math(s: &str) -> Option<(Vec<Tok>, bool)> {
     let bytes = s.as_bytes();
     let mut i = 0usize;
     let mut out = Vec::new();
+    let mut has_sci_literal = false;
     while i < bytes.len() {
         let b = bytes[i];
         if b.is_ascii_whitespace() || b == b',' {
@@ -515,16 +536,48 @@ fn tokenize_math(s: &str) -> Option<Vec<Tok>> {
         if b.is_ascii_digit() || b == b'.' {
             let start = i;
             let mut dots = 0;
+            let mut digits = 0;
             while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
                 if bytes[i] == b'.' {
                     dots += 1;
                     if dots > 1 {
                         return None;
                     }
+                } else {
+                    digits += 1;
                 }
                 i += 1;
             }
+            if digits == 0 {
+                return None;
+            }
+            // Scientific notation immediately attached to a number (`1e-3`, `1e3`, `1E+3`):
+            // reject incomplete exponents (`1e`, `1e-`, `1e+`) cleanly instead of multiplying by Euler's `e`!
+            if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+                // Only treat `e`/`E` as exponent when NOT followed by another letter (e.g. unit/ident)
+                let after_e = i + 1;
+                if after_e < bytes.len() && bytes[after_e].is_ascii_alphabetic() {
+                    return None;
+                }
+                let mut exp_i = after_e;
+                if exp_i < bytes.len() && (bytes[exp_i] == b'+' || bytes[exp_i] == b'-') {
+                    exp_i += 1;
+                }
+                let exp_digits_start = exp_i;
+                while exp_i < bytes.len() && bytes[exp_i].is_ascii_digit() {
+                    exp_i += 1;
+                }
+                if exp_i == exp_digits_start {
+                    // Incomplete exponent like `1e`, `1e-`, `1e+`
+                    return None;
+                }
+                i = exp_i;
+                has_sci_literal = true;
+            }
             let num: f64 = s[start..i].parse().ok()?;
+            if !num.is_finite() {
+                return None;
+            }
             out.push(Tok::Num(num));
             continue;
         }
@@ -556,7 +609,7 @@ fn tokenize_math(s: &str) -> Option<Vec<Tok>> {
         }
         i += 1;
     }
-    Some(out)
+    Some((out, has_sci_literal))
 }
 
 struct MathParser<'a> {
@@ -610,6 +663,21 @@ impl<'a> MathParser<'a> {
                     lhs /= rhs;
                     was_pct = false;
                 }
+                // Binary modulo shares multiplicative precedence left-to-right (`2*5%3 == (2*5)%3 == 1`)
+                Tok::Percent
+                    if matches!(
+                        self.tokens.get(self.pos + 1),
+                        Some(Tok::Num(_) | Tok::LParen | Tok::Ident(_))
+                    ) =>
+                {
+                    self.pos += 1;
+                    let rhs = self.parse_power()?;
+                    if rhs == 0.0 {
+                        return None;
+                    }
+                    lhs %= rhs;
+                    was_pct = false;
+                }
                 // Implicit multiplication: `2(3+4)`, `2pi`, `(2+3)(4+5)`
                 Tok::LParen | Tok::Ident(_) => {
                     let rhs = self.parse_power()?;
@@ -655,24 +723,18 @@ impl<'a> MathParser<'a> {
         let mut val = self.parse_primary()?;
         let mut pct = false;
         while matches!(self.peek(), Some(Tok::Percent)) {
-            // Check if `%` is modulo (`10 % 3`) vs postfix percent (`15%`, `200 * 15%`)
+            // Only consume postfix percent here (`15%`, `200*15%`, `1200+13%`);
+            // binary modulo (`10 % 3`, `2*5%3`) is handled at multiplicative precedence in `parse_term`.
             let next_starts_operand = matches!(
                 self.tokens.get(self.pos + 1),
                 Some(Tok::Num(_) | Tok::LParen | Tok::Ident(_))
             );
             if next_starts_operand {
-                self.pos += 1;
-                let rhs = self.parse_primary()?;
-                if rhs == 0.0 {
-                    return None;
-                }
-                val %= rhs;
-                pct = false;
-            } else {
-                self.pos += 1;
-                val /= 100.0;
-                pct = true;
+                break;
             }
+            self.pos += 1;
+            val /= 100.0;
+            pct = true;
         }
         Some((val, pct))
     }
@@ -737,20 +799,59 @@ impl<'a> MathParser<'a> {
     }
 }
 
-fn format_float_clean(v: f64) -> String {
-    if v.abs() < 1e-12 {
+fn format_float_sci(v: f64) -> String {
+    let raw = format!("{:.10e}", v);
+    if let Some((mant, exp)) = raw.split_once('e') {
+        let trimmed = mant.trim_end_matches('0').trim_end_matches('.');
+        format!("{}e{}", trimmed, exp)
+    } else {
+        raw
+    }
+}
+
+/// Shortest accurate numeric string for clipboard copy: never rounds tiny non-zero numbers to `"0"`,
+/// while still stripping IEEE-754 decimal noise like `0.1 + 0.2 = 0.30000000000000004`.
+fn format_float_copy(v: f64) -> String {
+    if v == 0.0 {
         return "0".to_string();
     }
-    if (v - v.round()).abs() < 1e-9 && v.abs() < 1e15 {
+    let abs = v.abs();
+    if abs >= 1.0 && abs < 1e15 && (v - v.round()).abs() <= 1e-11 * abs {
         return format!("{}", v.round() as i64);
     }
-    let s = format!("{:.8}", v);
-    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
-    trimmed.to_string()
+    if abs >= 1e-8 && abs < 1e15 {
+        let s = format!("{:.10}", v);
+        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        if !trimmed.is_empty() && trimmed != "0" && trimmed != "-0" {
+            return trimmed.to_string();
+        }
+    }
+    format_float_sci(v)
+}
+
+fn format_float_display(v: f64) -> String {
+    if v == 0.0 {
+        return "0".to_string();
+    }
+    let abs = v.abs();
+    if abs >= 1.0 && abs < 1e15 && (v - v.round()).abs() <= 1e-11 * abs {
+        return format!("{}", v.round() as i64);
+    }
+    if abs >= 1e-6 && abs < 1e15 {
+        let s = format!("{:.8}", v);
+        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        if !trimmed.is_empty() && trimmed != "0" && trimmed != "-0" {
+            return trimmed.to_string();
+        }
+    }
+    format_float_sci(v)
 }
 
 fn format_float_grouped(v: f64) -> String {
-    let clean = format_float_clean(v);
+    let clean = format_float_display(v);
+    if clean.contains('e') || clean.contains('E') {
+        return clean;
+    }
     let (neg, body) = if let Some(rest) = clean.strip_prefix('-') {
         ("-", rest)
     } else {
@@ -816,5 +917,80 @@ mod tests {
         assert_eq!(match_system_commands("fxf")[0].id, SpotlightCommandId::ToggleKeepAwake);
         assert_eq!(match_system_commands("dnd")[0].id, SpotlightCommandId::ToggleDoNotDisturb);
         assert_eq!(match_system_commands("锁屏")[0].id, SpotlightCommandId::LockScreen);
+    }
+
+    #[test]
+    fn issue1_1_power_commands_reject_short_app_prefixes_and_accept_exact_commands() {
+        // Short app prefixes ("g" for Git, "re" for Reader, "power" for PowerPoint) MUST NOT match Shutdown/Restart!
+        for q in ["g", "re", "power", "s", "c", "p"] {
+            let hits = match_system_commands(q);
+            assert!(
+                !hits.iter().any(|h| matches!(
+                    h.id,
+                    SpotlightCommandId::Shutdown | SpotlightCommandId::Restart
+                )),
+                "short query {:?} must NOT match Shutdown/Restart, got: {:?}",
+                q,
+                hits.iter().map(|h| h.id).collect::<Vec<_>>()
+            );
+        }
+        // Explicit full commands MUST still be found!
+        assert_eq!(match_system_commands("关机")[0].id, SpotlightCommandId::Shutdown);
+        assert_eq!(match_system_commands("shutdown")[0].id, SpotlightCommandId::Shutdown);
+        assert_eq!(match_system_commands("power off")[0].id, SpotlightCommandId::Shutdown);
+        assert_eq!(match_system_commands("重启")[0].id, SpotlightCommandId::Restart);
+        assert_eq!(match_system_commands("restart")[0].id, SpotlightCommandId::Restart);
+        assert_eq!(match_system_commands("reboot")[0].id, SpotlightCommandId::Restart);
+    }
+
+    #[test]
+    fn issue1_4_scientific_notation_and_constants() {
+        assert_eq!(evaluate_query("1e-3").expect("1e-3").copy_value, "0.001");
+        assert_eq!(evaluate_query("1e3").expect("1e3").copy_value, "1000");
+        assert_eq!(evaluate_query("1E+3").expect("1E+3").copy_value, "1000");
+        assert_eq!(evaluate_query("2.5e-2 * 4").expect("2.5e-2 * 4").copy_value, "0.1");
+        // Incomplete exponents must fail cleanly instead of evaluating `1 * e - ...`
+        assert!(evaluate_query("1e-").is_none());
+        assert!(evaluate_query("1e+").is_none());
+        assert!(evaluate_query("1e").is_none());
+        // Constants `pi` and `e` must still work accurately
+        let two_pi: f64 = evaluate_query("2pi").expect("2pi").copy_value.parse().unwrap();
+        assert!((two_pi - std::f64::consts::TAU).abs() < 1e-6);
+        let two_e: f64 = evaluate_query("2*e").expect("2*e").copy_value.parse().unwrap();
+        assert!((two_e - 2.0 * std::f64::consts::E).abs() < 1e-6);
+    }
+
+    #[test]
+    fn issue1_7_tiny_nonzero_formatting_never_rounds_to_zero() {
+        let b_to_gb = evaluate_query("1b to gb").expect("1b to gb");
+        assert_ne!(b_to_gb.copy_value, "0", "1b to gb must never copy as 0");
+        let v1: f64 = b_to_gb.copy_value.parse().expect("parseable copy_value");
+        assert!((v1 - 1e-9).abs() < 1e-15);
+        assert!(!b_to_gb.display.starts_with("0 "), "display must not round to 0: {}", b_to_gb.display);
+
+        let inv_bil = evaluate_query("1/1000000000").expect("1/1e9");
+        assert_ne!(inv_bil.copy_value, "0");
+        let v2: f64 = inv_bil.copy_value.parse().unwrap();
+        assert!((v2 - 1e-9).abs() < 1e-15);
+
+        let neg_tiny = evaluate_query("-1/1000000000").expect("-1/1e9");
+        assert_ne!(neg_tiny.copy_value, "0");
+        let v3: f64 = neg_tiny.copy_value.parse().unwrap();
+        assert!((v3 + 1e-9).abs() < 1e-15);
+
+        assert_eq!(evaluate_query("1gb to b").expect("1gb to b").copy_value, "1000000000");
+        assert_eq!(evaluate_query("0*5").expect("0*5").copy_value, "0");
+        assert_eq!(evaluate_query("0*5").expect("0*5").display, "0");
+    }
+
+    #[test]
+    fn issue1_8_modulo_shares_multiplicative_precedence_left_to_right() {
+        assert_eq!(evaluate_query("2*5%3").expect("2*5%3").copy_value, "1");
+        assert_eq!(evaluate_query("2 * 5 % 3").expect("2 * 5 % 3").copy_value, "1");
+        assert_eq!(evaluate_query("(2*5)%3").expect("(2*5)%3").copy_value, "1");
+        assert_eq!(evaluate_query("10 % 3").expect("10 % 3").copy_value, "1");
+        assert_eq!(evaluate_query("200*15%").expect("200*15%").copy_value, "30");
+        assert_eq!(evaluate_query("1200+13%").expect("1200+13%").copy_value, "1356");
+        assert!(evaluate_query("10 % 0").is_none());
     }
 }
