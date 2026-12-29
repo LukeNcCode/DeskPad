@@ -1,0 +1,176 @@
+name: Build & Publish Release
+
+on:
+  repository_dispatch:
+    types: [deskpad-release]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional version override (e.g. v4.11.0); leave blank to auto-bump from commits (feat -> minor, fix/perf -> patch)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: read
+
+concurrency:
+  group: deskpad-release
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build Installer & Publish GitHub Release
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Checkout main with full tag history
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Plan next SemVer & bump version files (preserving DeskPad.iss UTF-8 BOM)
+        id: plan
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_VERSION: ${{ inputs.version || github.event.client_payload.version || '' }}
+        run: |
+          python .github/scripts/prepare_release.py `
+            --mode plan `
+            --repo "${{ github.repository }}" `
+            --version "$env:INPUT_VERSION" `
+            --meta-file release_meta.json
+
+      - name: Verify packaging/DeskPad.iss UTF-8 BOM
+        shell: pwsh
+        run: |
+          $issPath = (Resolve-Path "packaging/DeskPad.iss").Path
+          $bytes = [System.IO.File]::ReadAllBytes($issPath)
+          if ($bytes.Length -lt 3 -or $bytes[0] -ne 0xEF -or $bytes[1] -ne 0xBB -or $bytes[2] -ne 0xBF) {
+            Write-Error "packaging/DeskPad.iss lost UTF-8 BOM!"
+            exit 1
+          }
+          Write-Host "packaging/DeskPad.iss UTF-8 BOM verified."
+
+      - name: Build DeskPad Release workspace (with new version baked in)
+        shell: pwsh
+        run: cargo build --release --workspace
+
+      - name: Ensure Inno Setup 6 (ISCC.exe) and build installer
+        id: pack
+        shell: pwsh
+        env:
+          REL_VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          $isccCandidates = @(
+            (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe"),
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+          )
+          $iscc = $isccCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            Write-Host "Installing Inno Setup 6 via Chocolatey..."
+            choco install innosetup -y --no-progress
+            $iscc = $isccCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) {
+            Write-Error "Inno Setup 6 (ISCC.exe) not found after installation."
+            exit 1
+          }
+          & $iscc "packaging\DeskPad.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exePath = "dist\DeskPad-Setup-$env:REL_VERSION.exe"
+          if (-not (Test-Path $exePath)) {
+            Write-Error "Expected installer not found: $exePath"
+            exit 1
+          }
+          Write-Host "Built installer: $exePath"
+          "installer_path=$exePath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Generate Chinese release notes & installer SHA256
+        id: notes
+        shell: pwsh
+        env:
+          INSTALLER_PATH: ${{ steps.pack.outputs.installer_path }}
+        run: |
+          python .github/scripts/prepare_release.py `
+            --mode notes `
+            --meta-file release_meta.json `
+            --notes-file release_notes.md `
+            --installer "$env:INSTALLER_PATH"
+
+      - name: Tag release commit and publish GitHub Release
+        id: publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REL_TAG: ${{ steps.plan.outputs.tag }}
+          REL_VERSION: ${{ steps.plan.outputs.version }}
+          INSTALLER_PATH: ${{ steps.pack.outputs.installer_path }}
+        run: |
+          git config user.name "deskpad-release[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add crates/deskpad/Cargo.toml Cargo.lock packaging/DeskPad.iss packaging/AppxManifest.xml README.md
+          git commit -m "chore(release): DeskPad $env:REL_TAG"
+          git tag -a "$env:REL_TAG" -m "DeskPad $env:REL_TAG"
+          git push origin "$env:REL_TAG"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $relUrl = (gh release create "$env:REL_TAG" "$env:INSTALLER_PATH" `
+            --repo "${{ github.repository }}" `
+            --title "DeskPad $env:REL_TAG" `
+            --notes-file release_notes.md) | Select-Object -Last 1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $dlUrl = "https://github.com/${{ github.repository }}/releases/download/$env:REL_TAG/DeskPad-Setup-$env:REL_VERSION.exe"
+          "release_url=$relUrl" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "download_url=$dlUrl" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Notify Feishu group on Release success
+        if: success()
+        shell: pwsh
+        env:
+          FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
+          FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
+          FEISHU_CHAT_ID: ${{ secrets.FEISHU_CHAT_ID }}
+          TRIGGERED_BY: ${{ github.event.client_payload.triggered_by || github.actor }}
+        run: |
+          python .github/scripts/prepare_release.py `
+            --mode notify `
+            --meta-file release_meta.json `
+            --notes-file release_notes.md `
+            --release-url "${{ steps.publish.outputs.release_url }}" `
+            --download-url "${{ steps.publish.outputs.download_url }}" `
+            --triggered-by "$env:TRIGGERED_BY"
+
+      - name: Notify Feishu group on Release failure
+        if: failure()
+        shell: pwsh
+        env:
+          FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
+          FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
+          FEISHU_CHAT_ID: ${{ secrets.FEISHU_CHAT_ID }}
+          TRIGGERED_BY: ${{ github.event.client_payload.triggered_by || github.actor }}
+        run: |
+          python .github/scripts/prepare_release.py `
+            --mode notify `
+            --meta-file release_meta.json `
+            --release-url "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}" `
+            --triggered-by "$env:TRIGGERED_BY" `
+            --failed `
+            --error-detail "GitHub Actions 打包或发布阶段失败，请点击下方按钮查看完整日志。"
