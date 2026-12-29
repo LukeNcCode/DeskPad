@@ -124,31 +124,56 @@ def _run_gh(cfg: BridgeConfig, args: list[str], stdin_text: str | None = None) -
     return res.stdout
 
 
+def _github_rest_get(url: str) -> Any:
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "DeskPad-Feishu-Triage",
+    }
+    tok = (os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip()
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+        return json.loads(raw) if raw else {}
+
+
 def fetch_github_issue(cfg: BridgeConfig, issue_number: int) -> dict[str, Any]:
-    out = _run_gh(cfg, ["api", f"repos/{cfg.github_repo}/issues/{issue_number}"])
-    return json.loads(out)
+    url = f"https://api.github.com/repos/{cfg.github_repo}/issues/{issue_number}"
+    try:
+        return _github_rest_get(url)
+    except Exception:
+        out = _run_gh(cfg, ["api", f"repos/{cfg.github_repo}/issues/{issue_number}"])
+        return json.loads(out)
 
 
 def list_open_github_issues(cfg: BridgeConfig) -> list[dict[str, Any]]:
-    # Use `-X GET -f ...` instead of `?a=1&b=2` so Windows `.cmd` wrappers never split on `&`.
-    out = _run_gh(
-        cfg,
-        [
-            "api",
-            "-X",
-            "GET",
-            f"repos/{cfg.github_repo}/issues",
-            "-f",
-            "state=open",
-            "-f",
-            "sort=created",
-            "-f",
-            "direction=desc",
-            "-f",
-            "per_page=20",
-        ],
+    url = (
+        f"https://api.github.com/repos/{cfg.github_repo}/issues"
+        "?state=open&sort=created&direction=desc&per_page=20"
     )
-    items = json.loads(out)
+    try:
+        items = _github_rest_get(url)
+    except Exception:
+        # Fallback to `gh` CLI (needed only for private repos when GH_TOKEN is absent).
+        out = _run_gh(
+            cfg,
+            [
+                "api",
+                "-X",
+                "GET",
+                f"repos/{cfg.github_repo}/issues",
+                "-f",
+                "state=open",
+                "-f",
+                "sort=created",
+                "-f",
+                "direction=desc",
+                "-f",
+                "per_page=20",
+            ],
+        )
+        items = json.loads(out)
     return [it for it in items if isinstance(it, dict) and "pull_request" not in it]
 
 

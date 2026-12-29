@@ -247,8 +247,8 @@ class TriageBridgeController:
                     rec.gh_comment_url = gh_url
                     self.store.upsert(rec)
                     LOG.info("Posted GitHub dispatch comment for %s -> %s", rec.task_id, gh_url)
-                except Exception:
-                    LOG.exception("GitHub dispatch comment failed for %s", rec.task_id)
+                except Exception as exc:
+                    LOG.info("Skipped optional GitHub mirror comment for %s (%s)", rec.task_id, exc)
 
             # Primary unified channel: publish official structured dispatch message into the Feishu group!
             # Both Antigravity and Codex read from this persistent Feishu group queue (online or offline catch-up).
