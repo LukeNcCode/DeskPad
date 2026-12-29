@@ -2,6 +2,8 @@
 
 欢迎一起参与 DeskPad 的开发！本文档约定团队分支流、代码结构边界、测试规范与权限治理方式，目标是让多人并行开发**少冲突、零回归、易 Review**。
 
+开发前请先阅读 [AGENTS.md](AGENTS.md) 中的工程与安全规范，并在[架构文档](docs/ARCHITECTURE.md)中确认目标 Crate 的入口和模块边界。
+
 ---
 
 ## 1. 仓库权限与评审机制
@@ -38,12 +40,24 @@
    - `feat(dock): ...` / `fix(spotlight): ...` / `refactor(flyout): ...` / `test(launchpad): ...` / `docs: ...` / `chore: ...`
 
 4. **本地全量验证（提 PR 前必跑）**：
+
+   在仓库根目录运行以下 PowerShell 命令。第 3 步沿用 [Windows CI](.github/workflows/ci.yml) 的检查，确保 `packaging/DeskPad.iss` 保留 UTF-8 BOM，避免中文安装界面出现乱码。
+
    ```powershell
    # 1. 零警告编译检查（含全部单元测试）
    $env:RUSTFLAGS = "-D warnings"; cargo check --workspace --tests; Remove-Item Env:RUSTFLAGS
 
    # 2. 运行全部本地单测（含 Win11 桌面 / GPU 管线集成用例）
    cargo test --workspace -- --test-threads=1
+
+   # 3. 校验 Inno Setup 脚本的 UTF-8 BOM（EF BB BF）
+   $issPath = (Resolve-Path "packaging/DeskPad.iss").Path
+   $bytes = [System.IO.File]::ReadAllBytes($issPath)
+   if ($bytes.Length -lt 3 -or $bytes[0] -ne 0xEF -or $bytes[1] -ne 0xBB -or $bytes[2] -ne 0xBF) {
+     Write-Error "packaging/DeskPad.iss MUST retain a UTF-8 BOM (EF BB BF) so Chinese strings render cleanly in Inno Setup."
+     exit 1
+   }
+   Write-Host "packaging/DeskPad.iss UTF-8 BOM verified."
    ```
    > 说明：GitHub Actions 无头 Windows VM 上没有真实 Explorer 桌面与硬件显示器，CI 会自动跳过依赖实时桌面的 7 个集成用例；因此在本地真机上跑完 `cargo test --workspace -- --test-threads=1` 尤为重要。
 
