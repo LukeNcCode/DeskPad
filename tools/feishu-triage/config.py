@@ -72,6 +72,7 @@ class BridgeConfig:
     enable_github_dispatch_comment: bool = True
     enable_local_antigravity_dev: bool = True
     codex_webhook_url: str = ""
+    antigravity_inbox_poll_sec: int = 0
 
     @classmethod
     def load(cls, env_file: Path | None = None) -> "BridgeConfig":
@@ -98,6 +99,12 @@ class BridgeConfig:
         except ValueError:
             poll_sec = 0
 
+        ag_poll_raw = os.environ.get("ANTIGRAVITY_INBOX_POLL_INTERVAL_SEC", "0").strip()
+        try:
+            ag_poll_sec = max(0, int(ag_poll_raw))
+        except ValueError:
+            ag_poll_sec = 0
+
         return cls(
             feishu_app_id=os.environ.get("FEISHU_APP_ID", "").strip(),
             feishu_app_secret=os.environ.get("FEISHU_APP_SECRET", "").strip(),
@@ -120,6 +127,7 @@ class BridgeConfig:
             enable_local_antigravity_dev=os.environ.get("ENABLE_LOCAL_ANTIGRAVITY_DEV", "true").strip().lower()
             not in ("0", "false", "no"),
             codex_webhook_url=os.environ.get("CODEX_WEBHOOK_URL", "").strip(),
+            antigravity_inbox_poll_sec=ag_poll_sec,
         )
 
     def is_approver(self, open_id: str | None) -> bool:

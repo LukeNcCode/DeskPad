@@ -105,13 +105,28 @@ GitHub 新 Issue
 
 ---
 
-## 5. 协作者本地 Codex GUI 接入指南（2 分钟上手）
+## 5. 协作者本地 Codex GUI / CLI 接入指南（2 分钟上手）
 
-仓库根目录已提供 [AGENTS.md](../AGENTS.md)、技能 [.agents/skills/codex-task-claim/SKILL.md](../.agents/skills/codex-task-claim/SKILL.md) 与零依赖接单脚本 [tools/codex-worker/claim_tasks.py](../tools/codex-worker/claim_tasks.py)（纯 Python 标准库，无需 `pip install`）。
+仓库根目录已提供 [AGENTS.md](../AGENTS.md)、技能 [.agents/skills/codex-task-claim/SKILL.md](../.agents/skills/codex-task-claim/SKILL.md)、实时推送桥接 [tools/codex-worker/codex_bridge.py](../tools/codex-worker/codex_bridge.py) 与零依赖接单脚本 [tools/codex-worker/claim_tasks.py](../tools/codex-worker/claim_tasks.py)。
 
-**前提**：协作者本机有 Python 3，并将 [tools/codex-worker/.env.example](../tools/codex-worker/.env.example) 复制到 `%LOCALAPPDATA%\DeskPad\codex_worker.env` 填入飞书群读取凭证（即可**直接从飞书研发群拉取正式派单 & 支持离线重连补收**；若暂不配飞书则自动回退读取 GitHub Issue 派单评论）。
+**前提**：协作者本机有 Python 3，并将 [tools/codex-worker/.env.example](../tools/codex-worker/.env.example) 复制到 `%LOCALAPPDATA%\DeskPad\codex_worker.env` 填入凭证。
 
-### 方式 1：Codex GUI 原生 Automations 全自动定时认领（最推荐）
+### 方式 0：启动补检 1 次 + 飞书长连接实时推送秒接单（终极形态 · 最推荐）
+与反重力 Sidecar 完全同构：**开机启动立刻检索 1 次飞书群补收离线派单，之后零轮询纯等飞书 WebSocket 秒级推送**，收到 DeskPad 主机器人正式派单后自动串行调用 `codex exec`（与 Codex GUI 共享 `~/.codex` 会话记录）：
+
+1. 在飞书开放平台为协作者单独新建一个 **`Codex 接单机器人`**（**严禁与 DeskPad 主机器人共用同一个 App ID 连长连接，否则飞书负载均衡会抢走主机器人的按钮回调**），拉进研发群并开通权限：`im:message`、`im:message:send_as_bot`、`im:message.group_msg`、`im:message.group_msg.include_bot:read`（或 `im:message.group_at_msg.include_bot:readonly`），长连接订阅事件 `im.message.receive_v1`。
+2. 在 `%LOCALAPPDATA%\DeskPad\codex_worker.env` 中填入：
+   - `CODEX_FEISHU_APP_ID` / `CODEX_FEISHU_APP_SECRET`（新的 Codex 接单机器人凭证）
+   - `FEISHU_CHAT_ID`（研发群 ID）
+   - `TRUSTED_FEISHU_APP_ID`（**DeskPad 主派单机器人的 App ID**，防伪造校验基准）
+3. 一键安装依赖并启动（可选 `-InstallAutostart` 注册开机无窗口自启）：
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\codex-worker\start_codex_bridge.ps1 -InstallDeps
+   # 可选：注册 Windows 开机自动后台启动
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\codex-worker\start_codex_bridge.ps1 -InstallAutostart
+   ```
+
+### 方式 1：Codex GUI 原生 Automations 定时认领（零后台脚本）
 在 **Codex GUI → Automations → New Automation**，选择 `DeskPad` 仓库，频率设为每 `15` 或 `30` 分钟，指令粘贴下面一段即可：
 
 ```text

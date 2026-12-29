@@ -705,7 +705,7 @@ def run_bridge() -> None:
         threading.Thread(target=_poll_loop, name="github-issue-poller", daemon=True).start()
         LOG.info("Started GitHub Issue poller (repo=%s interval=%ds)", cfg.github_repo, cfg.github_poll_interval_sec)
 
-    # Background Feishu Inbox Consumer for Antigravity (catches up on offline dispatches immediately on startup!)
+    # Startup catch-up for Antigravity (runs ONCE immediately on boot; pure push afterwards unless poll > 0)
     if cfg.feishu_chat_id and cfg.enable_local_antigravity_dev:
         def _ag_inbox_loop() -> None:
             warned_scope = False
@@ -714,15 +714,24 @@ def run_bridge() -> None:
                     claimed = controller.consume_antigravity_feishu_inbox_once(async_spawn=True)
                     if claimed:
                         LOG.info("Antigravity Feishu inbox caught up %d dispatch(es): %s", len(claimed), claimed)
+                    else:
+                        LOG.info("Antigravity startup Feishu inbox check complete: no missed offline dispatches.")
                     warned_scope = False
                 except Exception as exc:
                     if not warned_scope:
-                        LOG.warning("Antigravity Feishu inbox poll note: %s", exc)
+                        LOG.warning("Antigravity Feishu inbox check note: %s", exc)
                         warned_scope = True
-                time.sleep(30)
+                if cfg.antigravity_inbox_poll_sec <= 0:
+                    LOG.info("Antigravity pure push mode active (zero periodic polling after startup catch-up).")
+                    return
+                time.sleep(cfg.antigravity_inbox_poll_sec)
 
         threading.Thread(target=_ag_inbox_loop, name="antigravity-feishu-inbox", daemon=True).start()
-        LOG.info("Started Antigravity Feishu inbox consumer (chat_id=%s interval=30s)", cfg.feishu_chat_id)
+        LOG.info(
+            "Started Antigravity Feishu startup catch-up (chat_id=%s fallback_poll=%ds)",
+            cfg.feishu_chat_id,
+            cfg.antigravity_inbox_poll_sec,
+        )
 
     def _on_card_action(data: P2CardActionTrigger) -> P2CardActionTriggerResponse:
         operator_id = ""
