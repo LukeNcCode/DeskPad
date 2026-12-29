@@ -43,6 +43,10 @@ jobs:
           }
           Write-Host "packaging/DeskPad.iss UTF-8 BOM verified."
 
+      - name: Test release & GitHub helper scripts
+        shell: pwsh
+        run: python -m unittest discover -s .github/scripts -p "test_*.py" -v
+
       - name: Check workspace and tests (warnings denied)
         shell: pwsh
         run: cargo check --workspace --tests
