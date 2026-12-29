@@ -75,5 +75,39 @@ dist\DeskPad-Setup-4.10.1.exe
 ## 架构与协作开发
 
 - 项目模块分层与目录说明：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- AI 编程与架构规范：[AGENTS.md](AGENTS.md)
 - 多人分支协作流程、本地单测与 PR 规范：[CONTRIBUTING.md](CONTRIBUTING.md)
 - 自动化检查：所有合入 `main` 的 PR 均需通过 `.github/workflows/ci.yml`（Windows 编译零警告检查与单元测试）及审查。
+
+### Workspace 与目录地图
+
+| 路径 | 职责 | 入口 |
+| :--- | :--- | :--- |
+| `crates/deskpad/` | 主程序（`deskpad.exe`）：按 `core/`、`graphics/`、`platform/`、`features/` 四层组织 | `crates/deskpad/src/main.rs` |
+| `crates/deskpad_shell/` | Windows 11 一级桌面右键菜单 Shell Extension（`cdylib` COM DLL） | `crates/deskpad_shell/src/lib.rs` |
+| `packaging/` | Inno Setup 安装脚本与构建、部署、注册、卸载脚本（`DeskPad.iss` 必须保留 UTF-8 BOM） | `packaging/DeskPad.iss` |
+
+> 各层详细职责与子模块说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+
+### 快速本地验证（与 CI 一致）
+
+在仓库根目录执行（PowerShell）：
+
+```powershell
+# 1. 校验 Inno Setup 脚本保留 UTF-8 BOM（EF BB BF）
+$issPath = (Resolve-Path "packaging/DeskPad.iss").Path
+$bytes = [System.IO.File]::ReadAllBytes($issPath)
+if ($bytes.Length -lt 3 -or $bytes[0] -ne 0xEF -or $bytes[1] -ne 0xBB -or $bytes[2] -ne 0xBF) {
+  Write-Error "packaging/DeskPad.iss MUST retain a UTF-8 BOM (EF BB BF) so Chinese strings render cleanly in Inno Setup."
+  exit 1
+}
+Write-Host "packaging/DeskPad.iss UTF-8 BOM verified."
+
+# 2. 零警告编译检查（含全部测试）
+$env:RUSTFLAGS = "-D warnings"; cargo check --workspace --tests; Remove-Item Env:RUSTFLAGS
+
+# 3. 运行工作区全部单元测试
+cargo test --workspace -- --test-threads=1
+```
+
+> 说明：无头 CI 环境（`.github/workflows/ci.yml`）会先执行 `cargo test -p deskpad_shell -- --test-threads=1`，再跳过 7 个依赖实时 Explorer 桌面或硬件显示器的集成用例执行 `cargo test -p deskpad -- --test-threads=1`。
