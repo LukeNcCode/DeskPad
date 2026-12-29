@@ -78,13 +78,73 @@ class TestCodexTaskClaimer(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             store = claim_tasks.CodexWorkerStore(Path(td) / "state.json")
-            self.assertIsNone(store.status_of(9001))
+            did = parsed["dispatch_id"]
+            self.assertIsNone(store.status_of(did))
             self.assertTrue(store.mark_claimed(parsed))
             # Second claim is idempotently rejected
             self.assertFalse(store.mark_claimed(parsed))
-            self.assertEqual(store.status_of(9001), "claimed")
-            store.mark_done(9001, pr_url="https://github.com/LukeNcCode/DeskPad/pull/16")
-            self.assertEqual(store.status_of(9001), "done")
+            self.assertEqual(store.status_of(did), "claimed")
+            store.mark_done(did, pr_url="https://github.com/LukeNcCode/DeskPad/pull/16")
+            self.assertEqual(store.status_of(did), "done")
+
+    def test_feishu_queue_rejects_human_and_other_bot_forgery_and_accepts_trusted_bot(self) -> None:
+        dispatch_payload = {
+            "schema": "deskpad.triage.dispatch.v1",
+            "repo": "LukeNcCode/DeskPad",
+            "source": "feishu",
+            "task_id": "FS-3",
+            "issue_number": 0,
+            "issue_title": "修复顶栏高DPI居中",
+            "mode": "codex_only",
+            "severity": "P2",
+            "antigravity_tasks": [],
+            "codex_tasks": [
+                {
+                    "title": "修正时钟位置",
+                    "files": ["crates/deskpad/src/features/top_bar/layout.rs"],
+                    "branch": "main",
+                    "acceptance": "cargo test top_bar",
+                }
+            ],
+        }
+        msg_text = f"🚀 正式派单\n```json\n{json.dumps(dispatch_payload, ensure_ascii=False)}\n```"
+
+        def _mk_msg(sender_type: str, sender_id: str, mid: str = "om_msg_1") -> dict:
+            return {
+                "message_id": mid,
+                "msg_type": "text",
+                "deleted": False,
+                "sender": {"sender_type": sender_type, "id_type": "app_id", "id": sender_id},
+                "body": {"content": json.dumps({"text": msg_text}, ensure_ascii=False)},
+            }
+
+        # 1. Human user pasting identical JSON in group MUST be rejected!
+        self.assertIsNone(
+            claim_tasks.parse_trusted_feishu_dispatch_message(
+                _mk_msg("user", "ou_someone"), trusted_app_id="cli_deskpad_bot", role="codex"
+            )
+        )
+        # 2. Untrusted third-party bot MUST be rejected!
+        self.assertIsNone(
+            claim_tasks.parse_trusted_feishu_dispatch_message(
+                _mk_msg("app", "cli_evil_bot"), trusted_app_id="cli_deskpad_bot", role="codex"
+            )
+        )
+        # 3. Trusted DeskPad bot accepted, branch `main` sanitized, antigravity role gets None (empty tasks)
+        self.assertIsNone(
+            claim_tasks.parse_trusted_feishu_dispatch_message(
+                _mk_msg("app", "cli_deskpad_bot"), trusted_app_id="cli_deskpad_bot", role="antigravity"
+            )
+        )
+        parsed = claim_tasks.parse_trusted_feishu_dispatch_message(
+            _mk_msg("app", "cli_deskpad_bot"), trusted_app_id="cli_deskpad_bot", role="codex"
+        )
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed["dispatch_id"], "feishu:om_msg_1")
+        self.assertEqual(parsed["task_id"], "FS-3")
+        self.assertEqual(parsed["codex_tasks"][0]["branch"], "fix/fs-3-codex-1")
+        self.assertEqual(parsed["pr_issue_ref"], "Feishu Task FS-3")
 
 
 if __name__ == "__main__":

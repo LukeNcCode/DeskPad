@@ -123,16 +123,16 @@ def build_feishu_incoming_card(
     """Builds a Feishu interactive card (safe, sanitized, optional action buttons)."""
     if risk.level == "high":
         template = "red"
-        header_title = f"🚨 高危风险新 Issue #{issue_number}（已隔离）"
-        status_line = "**安全状态**：检测到疑似恶意注入特征，已严格隔离，禁止 AI 自动读取。"
-    elif risk.requires_human_release:
+        header_title = f"🚨 高危风险新 Issue #{issue_number}（需人工审核）"
+        status_line = "**审核状态**：检测到疑似恶意注入特征，已隔离；确认安全后点击下方「同意审核」才交由反重力核对分工。"
+    elif not risk.trusted_author:
         template = "orange"
-        header_title = f"🛡️ 外部新 Issue #{issue_number}（待人工放行核对）"
-        status_line = "**安全状态**：提交者为外部用户，已进入隔离队列；需管理员确认放行后 AI 才可只读核对。"
+        header_title = f"🛡️ 外部新 Issue #{issue_number}（待群内审核）"
+        status_line = "**审核状态**：提交者为外部用户，点击下方「同意审核」后反重力才会只读核对源码并生成分工确认卡。"
     else:
         template = "blue"
-        header_title = f"📥 新 Issue #{issue_number}（可信协作者 · 等待核对）"
-        status_line = "**处理状态**：可信成员提交，本机 Antigravity 桥接将自动只读核对并输出任务分工确认卡。"
+        header_title = f"📥 新 Issue #{issue_number}（可信成员 · 待群内审核）"
+        status_line = "**审核状态**：点击下方「同意审核」后，反重力将只读核对源码并弹出任务分配确认卡。"
 
     trust_badge = (
         f"✅ 可信成员 (`{risk.author_association}`)"
@@ -177,34 +177,18 @@ def build_feishu_incoming_card(
     ]
 
     if interactive_buttons:
-        action_buttons: list[dict[str, Any]] = []
-        if risk.requires_human_release:
-            action_buttons.append(
-                {
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "🔍 放行并交由 AI 只读核对"},
-                    "type": "primary",
-                    "value": {
-                        "action": "approve_quarantine",
-                        "repo": repo,
-                        "issue_number": issue_number,
-                    },
-                }
-            )
-        else:
-            action_buttons.append(
-                {
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "🔍 立即核对并生成分工"},
-                    "type": "primary",
-                    "value": {
-                        "action": "start_triage",
-                        "repo": repo,
-                        "issue_number": issue_number,
-                    },
-                }
-            )
-        action_buttons.append(
+        action_buttons: list[dict[str, Any]] = [
+            {
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": "✅ 同意审核 · 交由反重力分配任务"},
+                "type": "primary",
+                "value": {
+                    "action": "approve_quarantine",
+                    "repo": repo,
+                    "task_id": f"GH-{issue_number}",
+                    "issue_number": issue_number,
+                },
+            },
             {
                 "tag": "button",
                 "text": {"tag": "plain_text", "content": "❌ 忽略"},
@@ -212,18 +196,17 @@ def build_feishu_incoming_card(
                 "value": {
                     "action": "ignore_issue",
                     "repo": repo,
+                    "task_id": f"GH-{issue_number}",
                     "issue_number": issue_number,
                 },
-            }
-        )
-        action_buttons.append(
+            },
             {
                 "tag": "button",
                 "text": {"tag": "plain_text", "content": "🌐 查看原 Issue"},
                 "type": "default",
                 "url": html_url,
-            }
-        )
+            },
+        ]
         elements.append({"tag": "action", "actions": action_buttons})
     else:
         elements.append(

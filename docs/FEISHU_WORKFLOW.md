@@ -38,10 +38,11 @@ GitHub 新 Issue
 你可以使用现有应用（如 `cli_ab9de6453779dc03`）或新建一个名为 `DeskPad 研发助手` 的企业自建应用（https://open.feishu.cn/app）：
 
 1. **添加应用能力**：左侧「添加应用能力」→ 开启 **机器人（Bot）**（此前 `feishu-mcp` 报错 `232025` 即因未开启此项）。
-2. **开通权限**（「权限管理」→ 批量开通）：
+2. **开通权限**（「权限管理」→ 切换到「应用身份权限」→ 批量开通）：
    - `im:message`
    - `im:message:send_as_bot`
-   - `im:message.group_at_msg:readonly`（接收群里 `@机器人` 消息）
+   - `im:message.group_at_msg:readonly`（接收群聊中 `@机器人` 消息）
+   - `im:message.group_msg`（**必开**：读取群组中历史消息，实现反重力与 Codex 离线重连自动从飞书群补收派单！）
    - `im:chat:readonly`
 3. **配置事件与卡片回调（零服务器长连接模式）**：
    - 「事件与回调」→ **订阅方式** 选择 **「使用长连接接收事件」**（需先在本机跑一次桥接建立连接后再保存）。
@@ -89,8 +90,9 @@ GitHub 新 Issue
   4. 点击「✅ 确认并 @AI 分发任务」验证飞书 `@AI` 播报 + GitHub Issue 派单评论/标签 + 本机自动开启独立分支开发。
 - **群内快捷指令**（仅白名单人类管理员有效，自动忽略所有机器人消息防止死循环）：
   - `@机器人 whoami`：打印当前用户 `open_id` 与群 `chat_id`
-  - `@机器人 核对 #12`：手动对 Issue #12 启动只读核对并出确认卡
-  - `@机器人 状态`：查看近期 Issue 核对与派发状态
+  - `@机器人 派单 <任务描述>`：直接在飞书群发起任务（无需建 GitHub Issue），反重力只读核对后弹出确认卡片
+  - `@机器人 核对 #12` / `@机器人 核对 FS-1`：手动触发只读核对并出确认卡
+  - `@机器人 状态`：查看近期核对与派发状态
 
 ---
 
@@ -107,14 +109,14 @@ GitHub 新 Issue
 
 仓库根目录已提供 [AGENTS.md](../AGENTS.md)、技能 [.agents/skills/codex-task-claim/SKILL.md](../.agents/skills/codex-task-claim/SKILL.md) 与零依赖接单脚本 [tools/codex-worker/claim_tasks.py](../tools/codex-worker/claim_tasks.py)（纯 Python 标准库，无需 `pip install`）。
 
-**前提**：协作者本机已安装 GitHub CLI（`gh auth login` 已登录）与 Python 3，并在 Codex GUI 中打开 `DeskPad` 仓库。
+**前提**：协作者本机有 Python 3，并将 [tools/codex-worker/.env.example](../tools/codex-worker/.env.example) 复制到 `%LOCALAPPDATA%\DeskPad\codex_worker.env` 填入飞书群读取凭证（即可**直接从飞书研发群拉取正式派单 & 支持离线重连补收**；若暂不配飞书则自动回退读取 GitHub Issue 派单评论）。
 
 ### 方式 1：Codex GUI 原生 Automations 全自动定时认领（最推荐）
 在 **Codex GUI → Automations → New Automation**，选择 `DeskPad` 仓库，频率设为每 `15` 或 `30` 分钟，指令粘贴下面一段即可：
 
 ```text
 请按 .agents/skills/codex-task-claim/SKILL.md 执行：先运行 `python tools/codex-worker/claim_tasks.py --check`。
-若输出 `NO_PENDING_TASKS` 则直接结束；若有待认领的已确认派单，认领第一条任务（`--claim <comment_id> --post-ack`），严格在指定独立分支按 TDD 补测修复并验证 `cargo check --workspace --tests` 与 `cargo test --workspace -- --test-threads=1` 全绿后提 PR，最后执行 `--mark-done <comment_id> --pr-url <PR链接>`。
+若输出 `NO_PENDING_TASKS` 则直接结束；若有待认领的已确认飞书派单，执行 `--claim <dispatch_id> --post-ack`（自动在飞书群回复已签收），严格在指定独立分支按 TDD 补测修复并验证 `cargo check --workspace --tests` 与 `cargo test --workspace -- --test-threads=1` 全绿后提 PR，最后执行 `--mark-done <dispatch_id> --pr-url <PR链接> --post-done` 向飞书群汇报完成。
 ```
 
 ### 方式 2：飞书看到通知后在 Codex GUI 一句话领单

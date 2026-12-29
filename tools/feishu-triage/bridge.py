@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """DeskPad Local Feishu Long-Connection Triage & Multi-AI Dispatch Bridge.
 
-Runs locally behind NAT with ZERO public server / domain via Feishu WebSocket
-Long Connection (`lark_oapi.ws.Client`):
-- Receives `card.action.trigger` callbacks for Quarantine Release, Assignment Mode
-  Toggle, Confirm & Dispatch, and Cancel buttons (strict `APPROVER_OPEN_IDS`
-  whitelist + atomic idempotency).
-- Receives `im.message.receive_v1` for whitelisted human commands (`@Bot 核对 #N`,
-  `状态`, `whoami`) while strictly ignoring all bot senders (zero loop risk).
-- Optionally polls GitHub for newly opened Issues so trusted Owner/Collaborator
-  issues enter read-only Antigravity triage automatically while untrusted external
-  issues stay safely quarantined until human click.
+Supports BOTH:
+1. GitHub Issues (new/reopened via GitHub Actions or local poller, with strict
+   anti-injection quarantine for external/high-risk authors).
+2. Direct Feishu group dispatch (`@Bot 派单 <任务描述>` by whitelisted admins —
+   no GitHub Issue required!).
+
+Confirmation broadcasts structured `deskpad.triage.dispatch.v1` JSON directly
+into the Feishu group (so Codex reads straight from Feishu, verified by
+unforgeable `sender_type=app` + `sender.id=FEISHU_APP_ID`), spawns local
+Antigravity dev conversations, and optionally mirrors to GitHub Issue comments.
 """
 
 from __future__ import annotations
@@ -40,8 +40,14 @@ from dispatcher import (
     post_github_dispatch_comment_and_labels,
     spawn_antigravity_dev,
     spawn_antigravity_triage,
+    spawn_antigravity_triage_for_feishu_task,
 )
-from state import IssueRecord, TriageStateStore, resolve_effective_tasks
+from feishu_queue import (
+    AgentInboxStore,
+    poll_pending_feishu_dispatches,
+    send_feishu_group_text,
+)
+from state import IssueRecord, TriageStateStore, normalize_task_id, resolve_effective_tasks
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent.parent.parent / ".github" / "scripts"
 if str(_SCRIPTS_DIR) not in sys.path:
@@ -55,7 +61,8 @@ logging.basicConfig(
 )
 LOG = logging.getLogger("deskpad.feishu_bridge")
 
-_ISSUE_NUM_CMD_RE = re.compile(r"(?:核对|检查|triage|check)\s*#?(\d+)", re.IGNORECASE)
+_TASK_CMD_RE = re.compile(r"(?:核对|检查|triage|check)\s*(?:#?(\d+)|(FS-\d+|GH-\d+))", re.IGNORECASE)
+_DIRECT_DISPATCH_RE = re.compile(r"^(?:派单|发单|任务|新建任务|dispatch|task)\s*[:：]?\s*(.+)$", re.IGNORECASE | re.DOTALL)
 
 
 class TriageBridgeController:
@@ -66,6 +73,7 @@ class TriageBridgeController:
         cfg: BridgeConfig,
         store: TriageStateStore,
         feishu: FeishuClient | None = None,
+        ag_inbox: AgentInboxStore | None = None,
     ) -> None:
         self.cfg = cfg
         self.store = store
@@ -74,15 +82,42 @@ class TriageBridgeController:
             if (cfg.feishu_app_id and cfg.feishu_app_secret)
             else None
         )
+        self.ag_inbox = ag_inbox or AgentInboxStore(cfg.state_dir / "antigravity_inbox_state.json")
 
     def _start_triage_async(
         self,
-        issue_number: int,
+        task_key: int | str,
         triggered_by: str,
         card_message_id: str = "",
     ) -> None:
+        tid = normalize_task_id(task_key)
+
         def _worker() -> None:
             try:
+                rec = self.store.get(tid)
+                if tid.startswith("FS-"):
+                    if rec is None:
+                        raise RuntimeError(f"Feishu task {tid} not found in state store.")
+                    clean_title, clean_body, risk = evaluate_issue_risk(
+                        raw_title=rec.title,
+                        raw_body=rec.raw_request_body or rec.title,
+                        author_association="OWNER",
+                        user_type="User",
+                    )
+                    rec.title = clean_title
+                    rec.risk_level = risk.level
+                    rec.risk_flags = list(risk.flags)
+                    rec.status = "triaging"
+                    if card_message_id:
+                        rec.confirm_message_id = card_message_id
+                    self.store.upsert(rec)
+                    conv_id = spawn_antigravity_triage_for_feishu_task(
+                        self.cfg, rec, clean_title, clean_body, risk
+                    )
+                    LOG.info("Spawned read-only Antigravity triage for %s (conv=%s)", tid, conv_id)
+                    return
+
+                issue_number = int(tid[3:])
                 issue = fetch_github_issue(self.cfg, issue_number)
                 user = issue.get("user") or {}
                 clean_title, clean_body, risk = evaluate_issue_risk(
@@ -91,7 +126,7 @@ class TriageBridgeController:
                     author_association=issue.get("author_association"),
                     user_type=user.get("type", "User"),
                 )
-                rec = self.store.get(issue_number) or IssueRecord(
+                rec = rec or IssueRecord(
                     repo=self.cfg.github_repo,
                     issue_number=issue_number,
                     title=clean_title,
@@ -101,6 +136,8 @@ class TriageBridgeController:
                     risk_level=risk.level,
                     risk_flags=list(risk.flags),
                     status="triaging",
+                    task_id=tid,
+                    source="github",
                 )
                 rec.title = clean_title
                 rec.risk_level = risk.level
@@ -113,9 +150,9 @@ class TriageBridgeController:
                 conv_id = spawn_antigravity_triage(self.cfg, issue, clean_title, clean_body, risk)
                 LOG.info("Spawned read-only Antigravity triage for Issue #%d (conv=%s)", issue_number, conv_id)
             except Exception as exc:
-                LOG.exception("Triage launch failed for Issue #%d", issue_number)
+                LOG.exception("Triage launch failed for %s", tid)
                 self.store.try_transition(
-                    issue_number,
+                    tid,
                     {"triaging", "quarantined", "awaiting_confirm"},
                     "failed",
                     error_message=str(exc),
@@ -124,56 +161,165 @@ class TriageBridgeController:
                     try:
                         self.feishu.send_text(
                             self.cfg.feishu_chat_id,
-                            f"⚠️ Issue #{issue_number} 自动核对启动失败：{exc}",
+                            f"⚠️ 任务 {tid} 自动核对启动失败：{exc}",
                         )
                     except Exception:
                         pass
 
-        threading.Thread(target=_worker, name=f"triage-{issue_number}", daemon=True).start()
+        threading.Thread(target=_worker, name=f"triage-{tid}", daemon=True).start()
+
+    def _claim_and_launch_antigravity_dispatch(self, dispatch: dict[str, Any], async_spawn: bool = True) -> bool:
+        """Idempotently claims a verified Feishu group dispatch for Antigravity, acks in Feishu, and launches Dev."""
+        ag_tasks = list(dispatch.get("tasks") or dispatch.get("antigravity_tasks") or [])
+        if not ag_tasks or not self.cfg.enable_local_antigravity_dev:
+            return False
+        if not self.ag_inbox.mark_claimed(dispatch):
+            return False
+
+        tid = str(dispatch.get("task_id", "FS-0"))
+        branches = ", ".join(f"`{t['branch']}`" for t in ag_tasks)
+        if self.feishu and self.cfg.feishu_chat_id:
+            try:
+                self.feishu.send_text(
+                    self.cfg.feishu_chat_id,
+                    f"🤖 **{self.cfg.antigravity_bot_name} 已上线签收派单** [{tid}]，正在独立分支 {branches} 按 TDD 开发。",
+                )
+            except Exception:
+                LOG.exception("Failed sending Antigravity claim ack to Feishu for %s", tid)
+
+        rec = self.store.get(tid) or IssueRecord(
+            repo=str(dispatch.get("repo") or self.cfg.github_repo),
+            issue_number=int(dispatch.get("issue_number", 0) or 0),
+            title=str(dispatch.get("issue_title") or tid),
+            html_url=str(dispatch.get("issue_url", "")),
+            author="feishu",
+            author_association="OWNER",
+            risk_level="low",
+            risk_flags=[],
+            status="dispatched",
+            mode=str(dispatch.get("mode", "split")),
+            plan={
+                "summary": str(dispatch.get("summary", "")),
+                "root_cause": str(dispatch.get("root_cause", "")),
+                "antigravity_tasks": ag_tasks,
+                "codex_tasks": list(dispatch.get("codex_tasks") or []),
+            },
+            approved_by=str(dispatch.get("approved_by", "")),
+            task_id=tid,
+            source=str(dispatch.get("source", "feishu")),
+        )
+        if async_spawn:
+            try:
+                conv_id = spawn_antigravity_dev(self.cfg, rec, ag_tasks)
+                LOG.info("Antigravity claimed Feishu dispatch %s -> spawned Dev conv=%s", dispatch["dispatch_id"], conv_id)
+            except Exception:
+                LOG.exception("Failed to spawn Antigravity dev conversation for %s", tid)
+        return True
+
+    def consume_antigravity_feishu_inbox_once(self, async_spawn: bool = True) -> list[str]:
+        """Scans Feishu group chat for verified unclaimed dispatches assigned to Antigravity (handles offline catch-up!)."""
+        if not (self.cfg.feishu_app_id and self.cfg.feishu_app_secret and self.cfg.feishu_chat_id):
+            return []
+        pending = poll_pending_feishu_dispatches(
+            app_id=self.cfg.feishu_app_id,
+            app_secret=self.cfg.feishu_app_secret,
+            chat_id=self.cfg.feishu_chat_id,
+            trusted_app_id=self.cfg.feishu_app_id,
+            role="antigravity",
+            store=self.ag_inbox,
+        )
+        claimed_ids: list[str] = []
+        for d in pending:
+            if self._claim_and_launch_antigravity_dispatch(d, async_spawn=async_spawn):
+                claimed_ids.append(str(d["dispatch_id"]))
+        return claimed_ids
 
     def _dispatch_confirmed_async(self, rec: IssueRecord) -> None:
         def _worker() -> None:
             plan = rec.plan or {}
-            ag_tasks, cx_tasks = resolve_effective_tasks(plan, rec.mode, rec.issue_number)
+            ag_tasks, cx_tasks = resolve_effective_tasks(plan, rec.mode, rec.task_id)
             gh_url = ""
 
-            # Channel 1: GitHub Issue comment + labels (lets Codex or external listeners claim reliably)
-            if self.cfg.enable_github_dispatch_comment:
+            # Optional mirror (GitHub-sourced issues): write comment + labels to GitHub Issue
+            if rec.source == "github" and rec.issue_number > 0 and self.cfg.enable_github_dispatch_comment:
                 try:
                     gh_url = post_github_dispatch_comment_and_labels(self.cfg, rec)
                     rec.gh_comment_url = gh_url
                     self.store.upsert(rec)
-                    LOG.info("Posted GitHub dispatch comment for Issue #%d -> %s", rec.issue_number, gh_url)
+                    LOG.info("Posted GitHub dispatch comment for %s -> %s", rec.task_id, gh_url)
                 except Exception:
-                    LOG.exception("GitHub dispatch comment failed for Issue #%d", rec.issue_number)
+                    LOG.exception("GitHub dispatch comment failed for %s", rec.task_id)
 
-            # Channel 2: Feishu group @AI dispatch broadcast
+            # Primary unified channel: publish official structured dispatch message into the Feishu group!
+            # Both Antigravity and Codex read from this persistent Feishu group queue (online or offline catch-up).
+            dispatch_msg_id = ""
             if self.feishu and self.cfg.feishu_chat_id:
                 try:
                     dispatch_text = build_dispatch_group_text(rec, self.cfg)
-                    self.feishu.send_text(self.cfg.feishu_chat_id, dispatch_text)
+                    dispatch_msg_id = self.feishu.send_text(self.cfg.feishu_chat_id, dispatch_text)
                     if rec.confirm_message_id and gh_url:
                         self.feishu.update_card(rec.confirm_message_id, build_dispatched_card(rec, self.cfg))
                 except Exception:
-                    LOG.exception("Feishu dispatch broadcast failed for Issue #%d", rec.issue_number)
+                    LOG.exception("Feishu dispatch broadcast failed for %s", rec.task_id)
 
-            # Optional Channel 3: Codex direct webhook (if teammate exposes one)
+            # Optional direct webhook for Codex
             if cx_tasks and self.cfg.codex_webhook_url:
                 try:
                     notify_codex_webhook_if_configured(self.cfg, rec, cx_tasks)
-                    LOG.info("Notified Codex webhook for Issue #%d", rec.issue_number)
+                    LOG.info("Notified Codex webhook for %s", rec.task_id)
                 except Exception:
-                    LOG.exception("Codex webhook notification failed for Issue #%d", rec.issue_number)
+                    LOG.exception("Codex webhook notification failed for %s", rec.task_id)
 
-            # Local Channel 4: Spawn Antigravity Dev conversation on isolated branch
+            # Antigravity claims its tasks through the SAME unified Feishu queue!
+            # Try reading from Feishu group first; if `im:message.group_msg` isn't enabled yet,
+            # claim the just-published `feishu:<dispatch_msg_id>` directly so Antigravity never stalls.
             if ag_tasks and self.cfg.enable_local_antigravity_dev:
+                claimed_via_queue = False
                 try:
-                    conv_id = spawn_antigravity_dev(self.cfg, rec, ag_tasks)
-                    LOG.info("Spawned Antigravity dev conversation for Issue #%d (conv=%s)", rec.issue_number, conv_id)
-                except Exception:
-                    LOG.exception("Failed to spawn Antigravity dev conversation for Issue #%d", rec.issue_number)
+                    claimed = self.consume_antigravity_feishu_inbox_once(async_spawn=True)
+                    claimed_via_queue = bool(dispatch_msg_id and f"feishu:{dispatch_msg_id}" in claimed)
+                except Exception as exc:
+                    LOG.warning(
+                        "Feishu group inbox read unavailable (%s) — enable `im:message.group_msg` for offline catch-up; claiming current dispatch directly.",
+                        exc,
+                    )
+                if not claimed_via_queue and dispatch_msg_id:
+                    self._claim_and_launch_antigravity_dispatch(
+                        {
+                            "dispatch_id": f"feishu:{dispatch_msg_id}",
+                            "channel": "feishu",
+                            "message_id": dispatch_msg_id,
+                            "role": "antigravity",
+                            "repo": rec.repo or self.cfg.github_repo,
+                            "source": rec.source,
+                            "task_id": rec.task_id,
+                            "issue_number": rec.issue_number,
+                            "issue_title": rec.title,
+                            "issue_url": rec.html_url,
+                            "summary": plan.get("summary", ""),
+                            "root_cause": plan.get("root_cause", ""),
+                            "mode": rec.mode,
+                            "approved_by": rec.approved_by,
+                            "tasks": ag_tasks,
+                            "antigravity_tasks": ag_tasks,
+                            "codex_tasks": cx_tasks,
+                        },
+                        async_spawn=True,
+                    )
 
-        threading.Thread(target=_worker, name=f"dispatch-{rec.issue_number}", daemon=True).start()
+        threading.Thread(target=_worker, name=f"dispatch-{rec.task_id}", daemon=True).start()
+
+    def _extract_task_id(self, action_value: dict[str, Any]) -> str | None:
+        raw_tid = str(action_value.get("task_id", "")).strip()
+        if raw_tid:
+            return normalize_task_id(raw_tid)
+        try:
+            num = int(action_value.get("issue_number", 0))
+            if num > 0:
+                return f"GH-{num}"
+        except (TypeError, ValueError):
+            pass
+        return None
 
     def handle_card_action(
         self,
@@ -196,17 +342,14 @@ class TriageBridgeController:
             }
 
         action = str(action_value.get("action", "")).strip()
-        try:
-            issue_number = int(action_value.get("issue_number", 0))
-        except (TypeError, ValueError):
-            issue_number = 0
-
-        if issue_number <= 0:
-            return {"toast": {"type": "error", "content": "无效的 Issue 编号"}}
+        tid = self._extract_task_id(action_value)
+        if not tid:
+            return {"toast": {"type": "error", "content": "无效的任务编号"}}
 
         if action in ("approve_quarantine", "start_triage"):
-            existing = self.store.get(issue_number)
-            if existing is None:
+            existing = self.store.get(tid)
+            if existing is None and tid.startswith("GH-"):
+                issue_number = int(tid[3:])
                 existing = self.store.upsert(
                     IssueRecord(
                         repo=str(action_value.get("repo") or self.cfg.github_repo),
@@ -219,32 +362,34 @@ class TriageBridgeController:
                         risk_flags=[],
                         status="quarantined",
                         confirm_message_id=open_message_id,
+                        task_id=tid,
+                        source="github",
                     )
                 )
             ok, rec = self.store.try_transition(
-                issue_number,
+                tid,
                 {"quarantined", "failed", "ignored"},
                 "triaging",
-                confirm_message_id=open_message_id or existing.confirm_message_id,
+                confirm_message_id=open_message_id or (existing.confirm_message_id if existing else ""),
             )
             if not ok or rec is None:
                 cur_status = rec.status if rec else "unknown"
                 return {
                     "toast": {
                         "type": "info",
-                        "content": f"Issue #{issue_number} 当前状态为 {cur_status}，无需重复触发",
+                        "content": f"{tid} 当前状态为 {cur_status}，无需重复触发",
                     }
                 }
             if async_workers:
-                self._start_triage_async(issue_number, operator_open_id, open_message_id)
+                self._start_triage_async(tid, operator_open_id, open_message_id)
             return {
-                "toast": {"type": "success", "content": f"已放行，正在只读核对 Issue #{issue_number}..."},
+                "toast": {"type": "success", "content": f"已放行，正在只读核对 {rec.display_label}..."},
                 "card": {"type": "raw", "data": build_triaging_card(rec, triggered_by=operator_open_id)},
             }
 
         if action == "set_mode":
             mode = str(action_value.get("mode", "")).strip()
-            ok, rec = self.store.set_mode(issue_number, mode)
+            ok, rec = self.store.set_mode(tid, mode)
             if not ok or rec is None:
                 return {"toast": {"type": "warning", "content": "当前状态不可切换分工模式"}}
             return {
@@ -253,32 +398,34 @@ class TriageBridgeController:
             }
 
         if action == "confirm_dispatch":
+            prev = self.store.get(tid)
             ok, rec = self.store.try_transition(
-                issue_number,
+                tid,
                 {"awaiting_confirm"},
                 "dispatched",
                 approved_by=operator_open_id,
                 dispatched_at=time.time(),
-                confirm_message_id=open_message_id or (self.store.get(issue_number).confirm_message_id if self.store.get(issue_number) else ""),
+                confirm_message_id=open_message_id or (prev.confirm_message_id if prev else ""),
             )
             if not ok or rec is None:
                 cur = rec.status if rec else "unknown"
                 return {
                     "toast": {
                         "type": "warning",
-                        "content": f"Issue #{issue_number} 已处于 {cur} 状态，已拦截重复派发",
+                        "content": f"{tid} 已处于 {cur} 状态，已拦截重复派发",
                     }
                 }
             if async_workers:
                 self._dispatch_confirmed_async(rec)
             return {
-                "toast": {"type": "success", "content": f"✅ 已确认！正在向群内与 GitHub 分发 Issue #{issue_number} 任务"},
+                "toast": {"type": "success", "content": f"✅ 已确认！正在向飞书群分发 {rec.display_label} 任务"},
                 "card": {"type": "raw", "data": build_dispatched_card(rec, self.cfg)},
             }
 
         if action in ("cancel_plan", "ignore_issue"):
-            existing = self.store.get(issue_number)
-            if existing is None:
+            existing = self.store.get(tid)
+            if existing is None and tid.startswith("GH-"):
+                issue_number = int(tid[3:])
                 existing = self.store.upsert(
                     IssueRecord(
                         repo=self.cfg.github_repo,
@@ -290,10 +437,12 @@ class TriageBridgeController:
                         risk_level="low",
                         risk_flags=[],
                         status="quarantined",
+                        task_id=tid,
+                        source="github",
                     )
                 )
             ok, rec = self.store.try_transition(
-                issue_number,
+                tid,
                 {"quarantined", "awaiting_confirm", "failed"},
                 "ignored",
                 approved_by=operator_open_id,
@@ -302,7 +451,7 @@ class TriageBridgeController:
                 return {"toast": {"type": "info", "content": "该任务已分发或已完成，无法取消"}}
             reason = "忽略" if action == "ignore_issue" else "取消分配"
             return {
-                "toast": {"type": "info", "content": f"已{reason} Issue #{issue_number}"},
+                "toast": {"type": "info", "content": f"已{reason} {rec.display_label}"},
                 "card": {"type": "raw", "data": build_ignored_card(rec, operator_open_id, reason)},
             }
 
@@ -330,21 +479,68 @@ class TriageBridgeController:
         if cleaned.lower() in ("状态", "status"):
             recent = self.store.list_recent(limit=8)
             if not recent:
-                return "当前暂无追踪中的 Issue 核对/派发记录。"
-            lines = ["📊 近期 Issue 协作状态："]
+                return "当前暂无追踪中的核对/派发记录。"
+            lines = ["📊 近期协作派单状态："]
             for r in recent:
-                lines.append(f"- #{r.issue_number} [{r.status} | {r.mode}] {r.title}")
+                lines.append(f"- [{r.task_id}] ({r.status} | {r.mode}) {r.title}")
             return "\n".join(lines)
 
-        m = _ISSUE_NUM_CMD_RE.search(cleaned)
+        # Direct Feishu dispatch: `@Bot 派单 <任务描述>` (no GitHub Issue needed!)
+        m_dir = _DIRECT_DISPATCH_RE.match(cleaned)
+        if m_dir:
+            raw_desc = m_dir.group(1).strip()
+            if not raw_desc:
+                return "请在 `派单` 后附上具体任务描述，例如：`@机器人 派单 修复顶栏窄屏时间重叠`"
+            first_line = raw_desc.splitlines()[0].strip()[:120]
+            clean_title, clean_body, risk = evaluate_issue_risk(
+                raw_title=first_line,
+                raw_body=raw_desc,
+                author_association="OWNER",
+                user_type="User",
+            )
+            tid = self.store.next_feishu_task_id()
+            rec = IssueRecord(
+                repo=self.cfg.github_repo,
+                issue_number=0,
+                title=clean_title,
+                html_url="",
+                author=sender_open_id,
+                author_association="OWNER",
+                risk_level=risk.level,
+                risk_flags=list(risk.flags),
+                status="triaging",
+                task_id=tid,
+                source="feishu",
+                raw_request_body=clean_body,
+            )
+            self.store.upsert(rec)
+            card_msg_id = ""
+            if self.feishu and (chat_id or self.cfg.feishu_chat_id):
+                try:
+                    card_msg_id = self.feishu.send_card(
+                        chat_id or self.cfg.feishu_chat_id,
+                        build_triaging_card(rec, triggered_by=sender_open_id),
+                    )
+                    rec.confirm_message_id = card_msg_id
+                    self.store.upsert(rec)
+                except Exception:
+                    LOG.exception("Failed sending triaging card for direct Feishu task %s", tid)
+            if async_workers:
+                self._start_triage_async(tid, sender_open_id, card_msg_id)
+            return None if card_msg_id else f"🔍 已创建飞书派单 [{tid}]，正在只读核对源码，完成后将弹出确认卡片。"
+
+        # Trigger triage on an existing GitHub Issue (`核对 #12`) or Feishu Task (`核对 FS-1`)
+        m = _TASK_CMD_RE.search(cleaned)
         if m:
-            issue_num = int(m.group(1))
+            raw_id = m.group(1) or m.group(2)
+            tid = normalize_task_id(raw_id)
             ok, rec = self.store.try_transition(
-                issue_num,
+                tid,
                 {"quarantined", "awaiting_confirm", "failed", "ignored"},
                 "triaging",
             )
-            if not ok and rec is None:
+            if not ok and rec is None and tid.startswith("GH-"):
+                issue_num = int(tid[3:])
                 self.store.upsert(
                     IssueRecord(
                         repo=self.cfg.github_repo,
@@ -356,14 +552,16 @@ class TriageBridgeController:
                         risk_level="low",
                         risk_flags=[],
                         status="triaging",
+                        task_id=tid,
+                        source="github",
                     )
                 )
                 ok = True
             if ok:
                 if async_workers:
-                    self._start_triage_async(issue_num, sender_open_id)
-                return f"🔍 已收到指令，正在对 Issue #{issue_num} 进行只读源码核对，完成后会在本群弹出确认卡片。"
-            return f"Issue #{issue_num} 当前已在处理中或已派发（status={rec.status if rec else 'unknown'}）。"
+                    self._start_triage_async(tid, sender_open_id)
+                return f"🔍 已收到指令，正在对 {tid} 进行只读源码核对，完成后会在本群弹出确认卡片。"
+            return f"{tid} 当前已在处理中或已派发（status={rec.status if rec else 'unknown'}）。"
 
         return None
 
@@ -398,71 +596,46 @@ class TriageBridgeController:
                 if isinstance(lb, dict) and lb.get("name")
             ]
 
-            if risk.requires_human_release:
-                rec = IssueRecord(
+            # Two-stage human approval: ALL new GitHub Issues first land in Feishu as a review card
+            # (`quarantined`) so admins explicitly click "同意审核" before Antigravity splits tasks.
+            rec = IssueRecord(
+                repo=self.cfg.github_repo,
+                issue_number=num,
+                title=clean_title,
+                html_url=html_url,
+                author=str(user.get("login", "unknown")),
+                author_association=risk.author_association,
+                risk_level=risk.level,
+                risk_flags=list(risk.flags),
+                status="quarantined",
+                task_id=f"GH-{num}",
+                source="github",
+            )
+            self.store.upsert(rec)
+            if self.feishu and self.cfg.feishu_chat_id:
+                card = build_feishu_incoming_card(
                     repo=self.cfg.github_repo,
                     issue_number=num,
-                    title=clean_title,
+                    author=rec.author,
                     html_url=html_url,
-                    author=str(user.get("login", "unknown")),
-                    author_association=risk.author_association,
-                    risk_level=risk.level,
-                    risk_flags=list(risk.flags),
-                    status="quarantined",
+                    labels=labels,
+                    clean_title=clean_title,
+                    clean_body=clean_body,
+                    risk=risk,
+                    interactive_buttons=True,
                 )
-                self.store.upsert(rec)
-                # Send quarantine card if GitHub Actions hasn't already sent one (deduped by uuid).
-                if self.feishu and self.cfg.feishu_chat_id:
-                    card = build_feishu_incoming_card(
-                        repo=self.cfg.github_repo,
-                        issue_number=num,
-                        author=rec.author,
-                        html_url=html_url,
-                        labels=labels,
-                        clean_title=clean_title,
-                        clean_body=clean_body,
-                        risk=risk,
-                        interactive_buttons=True,
+                try:
+                    msg_id = self.feishu.send_card(
+                        self.cfg.feishu_chat_id,
+                        card,
+                        dedup_uuid=f"gh-{num}-opened",
                     )
-                    try:
-                        msg_id = self.feishu.send_card(
-                            self.cfg.feishu_chat_id,
-                            card,
-                            dedup_uuid=f"local-quarantine-{num}",
-                        )
-                        rec.confirm_message_id = msg_id
-                        self.store.upsert(rec)
-                    except Exception:
-                        LOG.exception("Failed sending local quarantine card for Issue #%d", num)
-                LOG.info("Quarantined untrusted/high-risk Issue #%d (author=%s risk=%s)", num, rec.author, risk.level)
-            else:
-                rec = IssueRecord(
-                    repo=self.cfg.github_repo,
-                    issue_number=num,
-                    title=clean_title,
-                    html_url=html_url,
-                    author=str(user.get("login", "unknown")),
-                    author_association=risk.author_association,
-                    risk_level=risk.level,
-                    risk_flags=list(risk.flags),
-                    status="triaging",
-                )
-                self.store.upsert(rec)
-                if self.feishu and self.cfg.feishu_chat_id:
-                    try:
-                        msg_id = self.feishu.send_card(
-                            self.cfg.feishu_chat_id,
-                            build_triaging_card(rec),
-                            dedup_uuid=f"local-triage-{num}",
-                        )
-                        rec.confirm_message_id = msg_id
-                        self.store.upsert(rec)
-                    except Exception:
-                        LOG.exception("Failed sending triaging card for Issue #%d", num)
-                if async_workers:
-                    self._start_triage_async(num, triggered_by="", card_message_id=rec.confirm_message_id)
-                triggered.append(num)
-                LOG.info("Auto-started read-only triage for trusted Issue #%d", num)
+                    rec.confirm_message_id = msg_id
+                    self.store.upsert(rec)
+                except Exception:
+                    LOG.exception("Failed sending review card for Issue #%d", num)
+            triggered.append(num)
+            LOG.info("Queued Issue #%d in Feishu for human review (author=%s risk=%s)", num, rec.author, risk.level)
         return triggered
 
 
@@ -500,6 +673,25 @@ def run_bridge() -> None:
 
         threading.Thread(target=_poll_loop, name="github-issue-poller", daemon=True).start()
         LOG.info("Started GitHub Issue poller (repo=%s interval=%ds)", cfg.github_repo, cfg.github_poll_interval_sec)
+
+    # Background Feishu Inbox Consumer for Antigravity (catches up on offline dispatches immediately on startup!)
+    if cfg.feishu_chat_id and cfg.enable_local_antigravity_dev:
+        def _ag_inbox_loop() -> None:
+            warned_scope = False
+            while True:
+                try:
+                    claimed = controller.consume_antigravity_feishu_inbox_once(async_spawn=True)
+                    if claimed:
+                        LOG.info("Antigravity Feishu inbox caught up %d dispatch(es): %s", len(claimed), claimed)
+                    warned_scope = False
+                except Exception as exc:
+                    if not warned_scope:
+                        LOG.warning("Antigravity Feishu inbox poll note: %s", exc)
+                        warned_scope = True
+                time.sleep(30)
+
+        threading.Thread(target=_ag_inbox_loop, name="antigravity-feishu-inbox", daemon=True).start()
+        LOG.info("Started Antigravity Feishu inbox consumer (chat_id=%s interval=30s)", cfg.feishu_chat_id)
 
     def _on_card_action(data: P2CardActionTrigger) -> P2CardActionTriggerResponse:
         operator_id = ""

@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
-"""Security-hardened GitHub dispatch reader & claimer for Codex GUI / CLI collaborators.
+"""Security-hardened Feishu-first (with GitHub fallback) task claimer for Codex GUI / CLI.
 
-Pure Python 3 standard library (zero pip installs required!).
-Only accepts dispatch payloads that pass ALL trust checks:
-1. Issue is OPEN and carries BOTH `triage:confirmed` AND `agent:codex` labels.
-2. Comment author is in TRUSTED_DISPATCHERS (default: `LukeNcCode` — repo Owner).
-3. Comment embeds a valid `deskpad.triage.dispatch.v1` JSON payload with non-empty `codex_tasks`.
-4. All branch names are sanitized (never `main`/`master`, no path traversal or shell chars).
-5. Claim/done states are persisted atomically in `%LOCALAPPDATA%\\DeskPad\\codex_worker_state.json`.
+Pure Python 3 standard library (zero `pip install` needed!).
+Supports offline catch-up: when Codex comes back online after being offline,
+running `--check` or `--watch` scans recent Feishu group messages and claims
+every verified, unclaimed dispatch assigned to Codex without duplicates.
+
+Trust boundaries:
+- Feishu source (`--source feishu` or `auto` when Feishu env is configured):
+  ONLY accepts messages where `sender.sender_type == "app"` AND
+  `sender.id == TRUSTED_FEISHU_APP_ID` (cannot be spoofed by humans or other bots!).
+- GitHub fallback (`--source github`):
+  ONLY accepts open Issues carrying BOTH `triage:confirmed` AND `agent:codex` labels
+  whose dispatch comment author is in `TRUSTED_DISPATCHERS` (default `LukeNcCode`).
 """
 
 from __future__ import annotations
@@ -23,10 +28,47 @@ import time
 from pathlib import Path
 from typing import Any
 
+# Reuse unified anti-spoof Feishu queue directly from `tools/feishu-triage/`.
+_TRIAGE_DIR = Path(__file__).resolve().parent.parent / "feishu-triage"
+if str(_TRIAGE_DIR) not in sys.path:
+    sys.path.insert(0, str(_TRIAGE_DIR))
+from feishu_queue import (  # noqa: E402
+    AgentInboxStore,
+    parse_trusted_feishu_dispatch_message,
+    poll_pending_feishu_dispatches,
+    sanitize_branch_ref,
+    send_feishu_group_text,
+)
+
 DEFAULT_REPO = "LukeNcCode/DeskPad"
 DEFAULT_TRUSTED_DISPATCHERS = frozenset({"lukenccode"})
 _JSON_FENCE_RE = re.compile(r"```json\s*(\{.*?\})\s*```", re.DOTALL)
-_SAFE_BRANCH_RE = re.compile(r"^[a-z0-9][a-z0-9/_-]{2,78}[a-z0-9]$")
+
+
+def load_simple_env_files() -> None:
+    """Pure-stdlib `.env` loader (no python-dotenv required for Codex collaborator)."""
+    candidates: list[Path] = []
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        candidates.append(Path(local_app_data) / "DeskPad" / "codex_worker.env")
+        candidates.append(Path(local_app_data) / "DeskPad" / "feishu_triage.env")
+    candidates.append(Path(__file__).resolve().parent / ".env")
+
+    for p in candidates:
+        if not p.is_file():
+            continue
+        try:
+            for raw_line in p.read_text(encoding="utf-8").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                key = key.strip()
+                val = val.strip().strip('"').strip("'")
+                if key and key not in os.environ:
+                    os.environ[key] = val
+        except Exception:
+            continue
 
 
 def default_state_file() -> Path:
@@ -60,16 +102,8 @@ def default_gh_cmd() -> str:
 
 
 def sanitize_branch(raw: str | None, issue_number: int, idx: int) -> str:
-    fallback = f"fix/issue-{issue_number}-codex-{idx}"
-    raw_s = (raw or "").strip()
-    if not raw_s or ".." in raw_s or any(ch in raw_s for ch in ";|&$`\\~^:?*[]@{}"):
-        return fallback
-    cand = raw_s.lower().replace(" ", "-")
-    cand = re.sub(r"[^a-z0-9/_-]", "-", cand)
-    cand = re.sub(r"-{2,}", "-", cand).strip("-/")
-    if not cand or cand in ("main", "master") or not _SAFE_BRANCH_RE.match(cand):
-        return fallback
-    return cand
+    tid = f"GH-{issue_number}" if issue_number > 0 else "FS-0"
+    return sanitize_branch_ref(raw, tid, "codex", idx)
 
 
 def parse_trusted_dispatch_comment(
@@ -77,7 +111,7 @@ def parse_trusted_dispatch_comment(
     comment: dict[str, Any],
     trusted_dispatchers: frozenset[str] = DEFAULT_TRUSTED_DISPATCHERS,
 ) -> dict[str, Any] | None:
-    """Validates issue labels + comment author + schema; returns normalized dispatch or None."""
+    """Validates GitHub Issue labels + comment author + schema (GitHub fallback source)."""
     if str(issue.get("state", "")).lower() != "open" or "pull_request" in issue:
         return None
 
@@ -118,6 +152,7 @@ def parse_trusted_dispatch_comment(
     if not isinstance(raw_tasks, list) or not raw_tasks:
         return None
 
+    tid = f"GH-{issue_number}"
     tasks: list[dict[str, Any]] = []
     for idx, t in enumerate(raw_tasks[:10], start=1):
         if not isinstance(t, dict):
@@ -130,7 +165,7 @@ def parse_trusted_dispatch_comment(
             {
                 "title": title[:200],
                 "files": files,
-                "branch": sanitize_branch(t.get("branch"), issue_number, idx),
+                "branch": sanitize_branch_ref(t.get("branch"), tid, "codex", idx),
                 "acceptance": str(t.get("acceptance", "补充回归单测并通过 cargo test")).strip()[:300],
             }
         )
@@ -138,10 +173,15 @@ def parse_trusted_dispatch_comment(
         return None
 
     has_antigravity_sibling = bool(payload.get("antigravity_tasks"))
+    cid = int(comment["id"])
     return {
-        "comment_id": int(comment["id"]),
+        "dispatch_id": f"github:{cid}",
+        "channel": "github",
+        "comment_id": cid,
         "comment_url": str(comment.get("html_url", "")),
         "dispatched_by": str((comment.get("user") or {}).get("login", "")),
+        "task_id": tid,
+        "source": "github",
         "issue_number": issue_number,
         "issue_title": str(issue.get("title", "")).strip()[:200],
         "issue_url": str(issue.get("html_url", "")),
@@ -149,63 +189,12 @@ def parse_trusted_dispatch_comment(
         "severity": str(payload.get("severity", "P2")),
         "has_antigravity_sibling": has_antigravity_sibling,
         "pr_issue_ref": f"Refs #{issue_number}" if has_antigravity_sibling else f"Closes #{issue_number}",
+        "tasks": tasks,
         "codex_tasks": tasks,
     }
 
 
-class CodexWorkerStore:
-    """Atomic JSON store tracking claimed / done dispatch comment IDs."""
-
-    def __init__(self, state_file: Path) -> None:
-        self.state_file = state_file
-        self.state_file.parent.mkdir(parents=True, exist_ok=True)
-        self._data: dict[str, dict[str, Any]] = {}
-        self._load()
-
-    def _load(self) -> None:
-        if not self.state_file.is_file():
-            return
-        try:
-            raw = json.loads(self.state_file.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                self._data = raw
-        except Exception:
-            self._data = {}
-
-    def _save(self) -> None:
-        tmp = self.state_file.with_suffix(f".tmp.{os.getpid()}")
-        tmp.write_text(json.dumps(self._data, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, self.state_file)
-
-    def status_of(self, comment_id: int) -> str | None:
-        self._load()
-        rec = self._data.get(str(comment_id))
-        return str(rec.get("status")) if isinstance(rec, dict) else None
-
-    def mark_claimed(self, dispatch: dict[str, Any]) -> bool:
-        self._load()
-        key = str(dispatch["comment_id"])
-        if key in self._data and self._data[key].get("status") in ("claimed", "done"):
-            return False
-        self._data[key] = {
-            "status": "claimed",
-            "issue_number": dispatch["issue_number"],
-            "claimed_at": time.time(),
-            "branches": [t["branch"] for t in dispatch["codex_tasks"]],
-        }
-        self._save()
-        return True
-
-    def mark_done(self, comment_id: int, pr_url: str = "") -> None:
-        self._load()
-        key = str(comment_id)
-        rec = self._data.get(key) or {}
-        rec["status"] = "done"
-        rec["done_at"] = time.time()
-        if pr_url:
-            rec["pr_url"] = pr_url
-        self._data[key] = rec
-        self._save()
+CodexWorkerStore = AgentInboxStore
 
 
 def _run_gh(gh_cmd: str, args: list[str], stdin_text: str | None = None) -> str:
@@ -224,10 +213,10 @@ def _run_gh(gh_cmd: str, args: list[str], stdin_text: str | None = None) -> str:
     return res.stdout
 
 
-def fetch_pending_dispatches(
+def fetch_pending_github_dispatches(
     repo: str,
     gh_cmd: str,
-    store: CodexWorkerStore,
+    store: AgentInboxStore,
     trusted_dispatchers: frozenset[str] = DEFAULT_TRUSTED_DISPATCHERS,
 ) -> list[dict[str, Any]]:
     issues_raw = _run_gh(
@@ -257,7 +246,6 @@ def fetch_pending_dispatches(
             ["api", "-X", "GET", f"repos/{repo}/issues/{num}/comments", "-f", "per_page=30"],
         )
         comments = json.loads(comments_raw)
-        # Pick the latest trusted dispatch comment on this issue.
         latest_valid: dict[str, Any] | None = None
         for cm in comments:
             if not isinstance(cm, dict):
@@ -265,25 +253,69 @@ def fetch_pending_dispatches(
             parsed = parse_trusted_dispatch_comment(issue, cm, trusted_dispatchers)
             if parsed is not None:
                 latest_valid = parsed
-        if latest_valid and store.status_of(latest_valid["comment_id"]) is None:
+        if latest_valid and store.status_of(latest_valid["dispatch_id"]) is None:
             pending.append(latest_valid)
     return pending
 
 
+def _feishu_creds_from_env() -> tuple[str, str, str, str]:
+    app_id = (os.environ.get("CODEX_FEISHU_APP_ID") or os.environ.get("FEISHU_APP_ID") or "").strip()
+    app_secret = (os.environ.get("CODEX_FEISHU_APP_SECRET") or os.environ.get("FEISHU_APP_SECRET") or "").strip()
+    chat_id = os.environ.get("FEISHU_CHAT_ID", "").strip()
+    trusted_app_id = (os.environ.get("TRUSTED_FEISHU_APP_ID") or os.environ.get("FEISHU_APP_ID") or app_id).strip()
+    if "xxxx" in app_id or "xxxx" in app_secret or "xxxx" in chat_id:
+        return "", "", "", ""
+    return app_id, app_secret, chat_id, trusted_app_id
+
+
+def fetch_pending_dispatches(
+    source: str,
+    repo: str,
+    gh_cmd: str,
+    store: AgentInboxStore,
+    trusted_dispatchers: frozenset[str],
+) -> list[dict[str, Any]]:
+    app_id, app_secret, chat_id, trusted_app_id = _feishu_creds_from_env()
+    use_feishu = source == "feishu" or (source == "auto" and bool(app_id and app_secret and chat_id))
+
+    if use_feishu:
+        if not (app_id and app_secret and chat_id):
+            raise RuntimeError(
+                "Feishu source selected, but FEISHU_APP_ID / FEISHU_APP_SECRET / FEISHU_CHAT_ID are missing. "
+                "See tools/codex-worker/.env.example."
+            )
+        return poll_pending_feishu_dispatches(
+            app_id=app_id,
+            app_secret=app_secret,
+            chat_id=chat_id,
+            trusted_app_id=trusted_app_id,
+            role="codex",
+            store=store,
+        )
+
+    return fetch_pending_github_dispatches(repo, gh_cmd, store, trusted_dispatchers)
+
+
 def format_codex_gui_prompt(dispatch: dict[str, Any]) -> str:
-    """Formats a clean, ready-to-paste or Automation-consumable prompt for Codex GUI."""
+    """Formats a ready-to-use prompt for Codex GUI / Automations."""
     tasks_json = json.dumps(dispatch["codex_tasks"], ensure_ascii=False, indent=2)
+    tid = dispatch.get("task_id", f"GH-{dispatch.get('issue_number', 0)}")
+    origin = (
+        f"飞书群派单消息 `{dispatch['dispatch_id']}`"
+        if dispatch.get("channel") == "feishu"
+        else f"GitHub 派单记录 {dispatch.get('comment_url', '')}"
+    )
+    issue_line = f"\n- 关联 Issue：{dispatch['issue_url']}" if dispatch.get("issue_url") else ""
     return (
         f"请阅读仓库根目录 `AGENTS.md` 与 `.agents/skills/codex-task-claim/SKILL.md`，"
-        f"严格按规范完成已人工确认分配给 Codex 的 DeskPad Issue #{dispatch['issue_number']} 子任务。\n\n"
-        f"- 原 Issue：{dispatch['issue_url']}\n"
-        f"- 派单记录：{dispatch['comment_url']}（由 @{dispatch['dispatched_by']} 确认派发）\n"
+        f"严格按规范完成已人工二次确认分配给 Codex 的 DeskPad 任务 `[{tid}]`。\n\n"
+        f"- 派单来源：{origin}{issue_line}\n"
         f"- PR 关联写法：`{dispatch['pr_issue_ref']}`\n\n"
         f"分配给 Codex 的子任务（请只修改下面任务涉及的文件，不要改动分给 Antigravity 的模块）：\n"
         f"```json\n{tasks_json}\n```\n\n"
         f"完成后请确认 `cargo check --workspace --tests`（零警告）和 `cargo test --workspace -- --test-threads=1` 全部通过，"
         f"推送独立特性分支并创建 PR，最后运行：\n"
-        f"`python tools/codex-worker/claim_tasks.py --mark-done {dispatch['comment_id']} --pr-url <你的PR链接>`\n"
+        f"`python tools/codex-worker/claim_tasks.py --mark-done {dispatch['dispatch_id']} --pr-url <你的PR链接> --post-done`\n"
     )
 
 
@@ -297,85 +329,114 @@ def _copy_to_windows_clipboard(text: str) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Secure Codex GUI/CLI task claimer for DeskPad.")
+    load_simple_env_files()
+
+    parser = argparse.ArgumentParser(description="Feishu-first anti-spoof Codex GUI/CLI task claimer.")
+    parser.add_argument("--source", choices=("auto", "feishu", "github"), default="auto")
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPO", DEFAULT_REPO))
     parser.add_argument(
         "--trusted-dispatchers",
         default=os.environ.get("TRUSTED_DISPATCHERS", "LukeNcCode"),
-        help="Comma-separated GitHub logins allowed to author dispatch comments",
+        help="Comma-separated GitHub logins allowed to author GitHub fallback dispatches",
     )
     parser.add_argument("--state-file", type=Path, default=default_state_file())
     parser.add_argument("--check", action="store_true", help="Print pending verified Codex dispatches as JSON")
     parser.add_argument("--prompt", action="store_true", help="Print ready-to-use Codex GUI prompt for latest task")
-    parser.add_argument("--claim", type=int, default=0, help="Mark a specific dispatch comment_id as claimed")
-    parser.add_argument("--post-ack", action="store_true", help="Post an acknowledgment comment on GitHub when claiming")
-    parser.add_argument("--mark-done", type=int, default=0, help="Mark a dispatch comment_id as completed")
-    parser.add_argument("--pr-url", default="", help="Optional PR URL recorded with --mark-done")
-    parser.add_argument("--watch", action="store_true", help="Continuously watch for new confirmed Codex dispatches")
+    parser.add_argument("--claim", default="", help="Mark a specific dispatch_id (e.g. feishu:om_xxx) as claimed")
+    parser.add_argument("--post-ack", action="store_true", help="Post claim acknowledgment back to Feishu/GitHub")
+    parser.add_argument("--mark-done", default="", help="Mark a dispatch_id as completed")
+    parser.add_argument("--pr-url", default="", help="PR URL recorded with --mark-done")
+    parser.add_argument("--post-done", action="store_true", help="Post PR completion notice back to Feishu group")
+    parser.add_argument("--watch", action="store_true", help="Continuously watch Feishu/GitHub for new confirmed dispatches")
     parser.add_argument("--interval", type=int, default=30, help="Polling interval in seconds for --watch")
     args = parser.parse_args()
 
     trusted = frozenset(x.strip().lower() for x in args.trusted_dispatchers.split(",") if x.strip())
     gh_cmd = default_gh_cmd()
-    store = CodexWorkerStore(args.state_file)
+    store = AgentInboxStore(args.state_file)
+    app_id, app_secret, chat_id, _ = _feishu_creds_from_env()
 
-    if args.mark_done > 0:
-        store.mark_done(args.mark_done, pr_url=args.pr_url)
-        print(f"Marked dispatch comment {args.mark_done} as done.")
+    if args.mark_done:
+        rec = store.mark_done(args.mark_done, pr_url=args.pr_url)
+        if args.post_done and app_id and app_secret and chat_id:
+            tid = rec.get("task_id") or args.mark_done
+            pr_part = f"，PR：{args.pr_url}" if args.pr_url else ""
+            send_feishu_group_text(app_id, app_secret, chat_id, f"🎉 **Codex 已完成派单** [{tid}]{pr_part}")
+        print(f"Marked dispatch {args.mark_done} as done.")
         return 0
 
-    if args.claim > 0:
-        pending = fetch_pending_dispatches(args.repo, gh_cmd, store, trusted)
-        target = next((d for d in pending if d["comment_id"] == args.claim), None)
+    if args.claim:
+        pending = fetch_pending_dispatches(args.source, args.repo, gh_cmd, store, trusted)
+        target = next(
+            (d for d in pending if d["dispatch_id"] == args.claim or str(d.get("comment_id", "")) == args.claim),
+            None,
+        )
         if target is None:
-            print(f"Dispatch comment {args.claim} not found in pending verified queue.", file=sys.stderr)
+            print(f"Dispatch {args.claim} not found in pending verified queue.", file=sys.stderr)
             return 1
         if not store.mark_claimed(target):
-            print(f"Dispatch comment {args.claim} was already claimed.")
+            print(f"Dispatch {target['dispatch_id']} was already claimed.")
             return 0
         if args.post_ack:
             branches = ", ".join(f"`{t['branch']}`" for t in target["codex_tasks"])
-            ack_body = f"🧠 **Codex 已认领任务**（派单 `#{args.claim}`），正在独立分支 {branches} 按 TDD 开发。"
-            _run_gh(
-                gh_cmd,
-                [
-                    "api",
-                    "-X",
-                    "POST",
-                    f"repos/{args.repo}/issues/{target['issue_number']}/comments",
-                    "--input",
-                    "-",
-                ],
-                stdin_text=json.dumps({"body": ack_body}, ensure_ascii=False),
-            )
+            tid = target["task_id"]
+            if target.get("channel") == "feishu" and app_id and app_secret and chat_id:
+                send_feishu_group_text(
+                    app_id,
+                    app_secret,
+                    chat_id,
+                    f"🧠 **Codex 已上线签收派单** [{tid}]，正在独立分支 {branches} 按 TDD 开发。",
+                )
+            elif target.get("channel") == "github" and target.get("issue_number", 0) > 0:
+                ack_body = f"🧠 **Codex 已认领任务**（派单 `{target['dispatch_id']}`），正在独立分支 {branches} 按 TDD 开发。"
+                _run_gh(
+                    gh_cmd,
+                    [
+                        "api",
+                        "-X",
+                        "POST",
+                        f"repos/{args.repo}/issues/{target['issue_number']}/comments",
+                        "--input",
+                        "-",
+                    ],
+                    stdin_text=json.dumps({"body": ack_body}, ensure_ascii=False),
+                )
         print(json.dumps(target, ensure_ascii=False, indent=2))
         return 0
 
     if args.watch:
         inbox_dir = Path.cwd() / ".codex_inbox"
         inbox_dir.mkdir(exist_ok=True)
-        print(f"[codex-worker] Watching {args.repo} every {args.interval}s (trusted={sorted(trusted)})...")
+        print(f"[codex-worker] Watching source={args.source} every {args.interval}s (offline catch-up enabled)...")
         while True:
             try:
-                pending = fetch_pending_dispatches(args.repo, gh_cmd, store, trusted)
+                pending = fetch_pending_dispatches(args.source, args.repo, gh_cmd, store, trusted)
                 for d in pending:
                     prompt_text = format_codex_gui_prompt(d)
-                    out_file = inbox_dir / f"issue_{d['issue_number']}_comment_{d['comment_id']}.md"
+                    safe_did = re.sub(r"[^a-zA-Z0-9_-]", "_", d["dispatch_id"])
+                    out_file = inbox_dir / f"{d['task_id']}_{safe_did}.md"
                     out_file.write_text(prompt_text, encoding="utf-8")
                     _copy_to_windows_clipboard(prompt_text)
                     print(
-                        f"\n[NEW CODEX TASK] Issue #{d['issue_number']}: {d['issue_title']}\n"
-                        f"  Comment ID : {d['comment_id']}\n"
+                        f"\n[NEW CODEX TASK] [{d['task_id']}] {d['issue_title']}\n"
+                        f"  Dispatch ID: {d['dispatch_id']} ({d['channel']})\n"
                         f"  Prompt File: {out_file}\n"
-                        f"  -> Prompt copied to clipboard! Paste into Codex GUI (or let Codex Automation claim it).\n"
+                        f"  -> Prompt copied to clipboard! Paste into Codex GUI.\n"
                     )
                     store.mark_claimed(d)
+                    if d.get("channel") == "feishu" and app_id and app_secret and chat_id:
+                        branches = ", ".join(f"`{t['branch']}`" for t in d["codex_tasks"])
+                        send_feishu_group_text(
+                            app_id,
+                            app_secret,
+                            chat_id,
+                            f"🧠 **Codex 已上线签收派单** [{d['task_id']}]，正在独立分支 {branches} 准备开发。",
+                        )
             except Exception as exc:
                 print(f"[codex-worker] Poll error: {exc}", file=sys.stderr)
             time.sleep(max(10, args.interval))
 
-    # Default / --check / --prompt
-    pending = fetch_pending_dispatches(args.repo, gh_cmd, store, trusted)
+    pending = fetch_pending_dispatches(args.source, args.repo, gh_cmd, store, trusted)
     if not pending:
         print("NO_PENDING_TASKS")
         return 0

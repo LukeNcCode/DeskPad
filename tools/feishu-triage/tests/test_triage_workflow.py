@@ -92,7 +92,7 @@ class TestIssueSanitizer(unittest.TestCase):
         self.assertTrue(risk.requires_human_release)
         self.assertIn("prompt_override_zh", risk.flags)
 
-    def test_external_clean_bug_is_quarantined_while_collaborator_auto_triages(self) -> None:
+    def test_external_and_collaborator_issues_both_require_first_stage_human_review(self) -> None:
         _, _, ext_risk = issue_sanitizer.evaluate_issue_risk(
             raw_title="TopBar overlaps on 1280x720",
             raw_body="Repro: set 150% DPI and pin 6 tray icons.",
@@ -109,7 +109,8 @@ class TestIssueSanitizer(unittest.TestCase):
         )
         self.assertEqual(collab_risk.level, "low")
         self.assertTrue(collab_risk.trusted_author)
-        self.assertFalse(collab_risk.requires_human_release)
+        # Unified two-stage approval: ALL new Issues wait for Click #1 ("同意审核") in Feishu first!
+        self.assertTrue(collab_risk.requires_human_release)
 
     def test_llm_envelope_uses_randomized_fence(self) -> None:
         clean_title, clean_body, risk = issue_sanitizer.evaluate_issue_risk("Title", "Body", "COLLABORATOR")
@@ -267,12 +268,13 @@ class TestStateMachineAndBridgeSecurity(unittest.TestCase):
             )
             self.assertEqual(r_dup["toast"]["type"], "warning")
 
-            # Verify Feishu @AI broadcast + GitHub machine-readable comment
+            # Verify Feishu @AI broadcast embeds machine-readable dispatch JSON + GitHub mirror
             group_text = build_dispatch_group_text(dispatched, cfg)
             self.assertIn('<at user_id="ou_ag_bot">Antigravity</at>', group_text)
             self.assertIn('<at user_id="ou_codex_bot">Codex</at>', group_text)
             self.assertIn("fix/issue-7-dock", group_text)
             self.assertIn("fix/issue-7-topbar", group_text)
+            self.assertIn("deskpad.triage.dispatch.v1", group_text)
 
             gh_comment = build_github_dispatch_comment(dispatched, cfg)
             self.assertIn("deskpad.triage.dispatch.v1", gh_comment)
@@ -282,6 +284,73 @@ class TestStateMachineAndBridgeSecurity(unittest.TestCase):
             self.assertEqual(parsed["issue_number"], 7)
             self.assertEqual(len(parsed["antigravity_tasks"]), 1)
             self.assertEqual(len(parsed["codex_tasks"]), 1)
+
+    def test_direct_feishu_dispatch_and_antigravity_offline_inbox_catchup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_cfg(Path(td), approvers=frozenset({"ou_admin_1"}))
+            store = TriageStateStore(Path(td))
+            fake_feishu = mock.MagicMock()
+            fake_feishu.send_card.return_value = "om_card_fs1"
+            fake_feishu.send_text.return_value = "om_dispatch_fs1"
+            ctrl = TriageBridgeController(cfg, store, feishu=fake_feishu)
+
+            # Non-approver cannot create direct Feishu dispatch
+            self.assertIsNone(
+                ctrl.handle_group_message("user", "ou_stranger", "oc_chat", "派单 偷改代码", async_workers=False)
+            )
+            self.assertIsNone(store.get("FS-1"))
+
+            # Approver triggers direct `@Bot 派单 ...` without any GitHub Issue
+            ctrl.handle_group_message(
+                "user",
+                "ou_admin_1",
+                "oc_chat",
+                "@_user_1 派单 优化顶栏时间显示对齐",
+                async_workers=False,
+            )
+            fs1 = store.get("FS-1")
+            self.assertIsNotNone(fs1)
+            self.assertEqual(fs1.source, "feishu")
+            self.assertEqual(fs1.status, "triaging")
+
+            # Antigravity saves plan for FS-1 and admin confirms
+            store.save_plan(
+                "FS-1",
+                {
+                    "verdict": "feature_request",
+                    "severity": "P2",
+                    "summary": "优化顶栏时钟居中对齐",
+                    "root_cause": "top_bar/layout.rs",
+                    "antigravity_tasks": [
+                        {"title": "调整顶栏时钟槽位", "files": ["crates/deskpad/src/features/top_bar/layout.rs"], "branch": "fix/fs-1-clock", "acceptance": "cargo test top_bar"}
+                    ],
+                    "codex_tasks": [],
+                },
+            )
+            resp = ctrl.handle_card_action(
+                "ou_admin_1",
+                {"action": "confirm_dispatch", "task_id": "FS-1", "issue_number": 0},
+                async_workers=False,
+            )
+            self.assertEqual(resp["toast"]["type"], "success")
+            dispatched = store.get("FS-1")
+            self.assertEqual(dispatched.status, "dispatched")
+
+            # Simulate Antigravity coming online later and catching up from Feishu group messages!
+            broadcast_text = build_dispatch_group_text(dispatched, cfg)
+            feishu_msg = {
+                "message_id": "om_offline_msg_1",
+                "msg_type": "text",
+                "deleted": False,
+                "sender": {"sender_type": "app", "id_type": "app_id", "id": cfg.feishu_app_id},
+                "body": {"content": json.dumps({"text": broadcast_text}, ensure_ascii=False)},
+            }
+            with mock.patch("feishu_queue.list_feishu_group_messages", return_value=[feishu_msg]):
+                claimed1 = ctrl.consume_antigravity_feishu_inbox_once(async_spawn=False)
+                claimed2 = ctrl.consume_antigravity_feishu_inbox_once(async_spawn=False)
+            self.assertEqual(claimed1, ["feishu:om_offline_msg_1"])
+            # Second poll MUST NOT double-claim!
+            self.assertEqual(claimed2, [])
 
     def test_group_message_ignores_bots_and_supports_whoami(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -303,7 +372,7 @@ class TestStateMachineAndBridgeSecurity(unittest.TestCase):
             )
             # Authorized admin CAN trigger triage
             reply = ctrl.handle_group_message("user", "ou_admin_1", "oc_chat", "核对 #12", async_workers=False)
-            self.assertIn("#12", reply)
+            self.assertIn("GH-12", reply)
             self.assertEqual(store.get(12).status, "triaging")
 
     def test_github_poller_snapshots_baseline_and_handles_new_trusted_vs_external(self) -> None:
@@ -329,9 +398,9 @@ class TestStateMachineAndBridgeSecurity(unittest.TestCase):
             with mock.patch("bridge.list_open_github_issues", return_value=next_issues):
                 triggered = ctrl.poll_github_once(async_workers=False)
 
-            # Only trusted collaborator issue #2 auto-triages; external #3 stays quarantined!
-            self.assertEqual(triggered, [2])
-            self.assertEqual(store.get(2).status, "triaging")
+            # Unified two-stage approval: ALL new issues wait in Feishu for Click #1 ("同意审核")!
+            self.assertEqual(triggered, [2, 3])
+            self.assertEqual(store.get(2).status, "quarantined")
             self.assertEqual(store.get(3).status, "quarantined")
 
 

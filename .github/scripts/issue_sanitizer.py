@@ -192,10 +192,11 @@ def evaluate_issue_risk(
     else:
         level = "low"
 
-    # Security policy:
-    # - Untrusted external authors ALWAYS require human release before AI reads the issue.
-    # - Even trusted authors with HIGH injection flags require explicit human release.
-    requires_human_release = (not trusted) or (level == "high")
+    # Security policy (two-stage human approval):
+    # ALL new GitHub Issues first land in Feishu as a review card requiring explicit
+    # admin approval ("同意审核") before Antigravity reads and splits tasks.
+    # High-risk & external issues remain explicitly flagged with red/orange warnings.
+    requires_human_release = True
 
     return (
         clean_title or "(无标题)",
