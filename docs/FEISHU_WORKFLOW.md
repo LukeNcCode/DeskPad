@@ -92,7 +92,8 @@ GitHub 新 Issue
   - `@机器人 whoami`：打印当前用户 `open_id` 与群 `chat_id`
   - `@机器人 派单 <任务描述>`：直接在飞书群发起任务（无需建 GitHub Issue），反重力只读核对后弹出确认卡片
   - `@机器人 核对 #12` / `@机器人 核对 FS-1`：手动触发只读核对并出确认卡
-  - `@机器人 状态`：查看近期核对与派发状态
+  - `@机器人 审PR #4` / `@机器人 review #4`：手动触发 Antigravity 只读审查指定 PR，完成后在飞书群弹出 Approve / 仅发评论 / 退回修改 / Squash 合并确认卡（新开 PR 也会由 `.github/workflows/pr-review-feishu.yml` 自动推送审 PR 卡片）
+  - `@机器人 状态`：查看近期派单与 PR 审核状态
 
 ---
 

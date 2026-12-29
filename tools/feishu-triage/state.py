@@ -15,6 +15,10 @@ from typing import Any
 VALID_STATUSES = frozenset(
     {"quarantined", "triaging", "awaiting_confirm", "dispatched", "ignored", "failed"}
 )
+VALID_PR_STATUSES = frozenset(
+    {"pending", "reviewing", "awaiting_confirm", "publishing", "published", "merged", "ignored", "failed"}
+)
+VALID_PR_VERDICTS = frozenset({"approve", "request_changes", "comment"})
 VALID_MODES = frozenset({"split", "antigravity_only", "codex_only"})
 VALID_VERDICTS = frozenset(
     {"confirmed_bug", "feature_request", "partial", "cannot_reproduce", "duplicate", "invalid"}
@@ -244,6 +248,7 @@ class TriageStateStore:
         self._baseline_initialized: bool = False
         self._feishu_seq: int = 0
         self._tasks: dict[str, IssueRecord] = {}
+        self._pr_reviews: dict[int, PrReviewRecord] = {}
         self._load_locked()
 
     def _load_locked(self) -> None:
@@ -265,6 +270,16 @@ class TriageStateStore:
                 self._tasks[key] = rec
             except Exception:
                 continue
+        self._pr_reviews = {}
+        for k, v in (raw.get("pr_reviews") or {}).items():
+            try:
+                pr_rec = PrReviewRecord.from_dict(v)
+                pr_num = pr_rec.pr_number or int(k)
+                pr_rec.pr_number = pr_num
+                if pr_num > 0:
+                    self._pr_reviews[pr_num] = pr_rec
+            except Exception:
+                continue
 
     def _save_locked(self) -> None:
         payload = {
@@ -272,6 +287,7 @@ class TriageStateStore:
             "seen_baseline": sorted(self._seen_baseline),
             "feishu_seq": self._feishu_seq,
             "issues": {k: v.to_dict() for k, v in self._tasks.items()},
+            "pr_reviews": {str(k): v.to_dict() for k, v in self._pr_reviews.items()},
         }
         tmp = self.state_file.with_suffix(f".tmp.{os.getpid()}.{threading.get_ident()}")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -409,3 +425,229 @@ class TriageStateStore:
             self._tasks[tid] = rec
             self._save_locked()
             return dataclasses.replace(rec)
+
+    # ==================== Pull Request Review State Machine ====================
+
+    def get_pr(self, pr_number: int) -> "PrReviewRecord | None":
+        num = int(pr_number)
+        with self._lock:
+            self._load_locked()
+            rec = self._pr_reviews.get(num)
+            return dataclasses.replace(rec) if rec else None
+
+    def list_recent_prs(self, limit: int = 10) -> list["PrReviewRecord"]:
+        with self._lock:
+            self._load_locked()
+            items = sorted(self._pr_reviews.values(), key=lambda r: r.updated_at, reverse=True)
+            return [dataclasses.replace(r) for r in items[:limit]]
+
+    def upsert_pr(self, record: "PrReviewRecord") -> "PrReviewRecord":
+        with self._lock:
+            self._load_locked()
+            record.pr_number = int(record.pr_number)
+            record.updated_at = time.time()
+            self._pr_reviews[record.pr_number] = dataclasses.replace(record)
+            self._save_locked()
+            return dataclasses.replace(record)
+
+    def try_pr_transition(
+        self,
+        pr_number: int,
+        allowed_from: set[str] | frozenset[str],
+        target_status: str,
+        **updates: Any,
+    ) -> tuple[bool, "PrReviewRecord | None"]:
+        if target_status not in VALID_PR_STATUSES:
+            raise ValueError(f"Invalid PR review status: {target_status}")
+        num = int(pr_number)
+        with self._lock:
+            self._load_locked()
+            rec = self._pr_reviews.get(num)
+            if rec is None or rec.status not in allowed_from:
+                return False, (dataclasses.replace(rec) if rec else None)
+            rec.status = target_status
+            for k, v in updates.items():
+                if hasattr(rec, k):
+                    setattr(rec, k, v)
+            rec.updated_at = time.time()
+            self._pr_reviews[num] = rec
+            self._save_locked()
+            return True, dataclasses.replace(rec)
+
+    def save_pr_review(
+        self,
+        pr_number: int,
+        raw_review: dict[str, Any],
+        *,
+        repo: str = "",
+        title: str = "",
+        html_url: str = "",
+        author: str = "",
+        head_ref: str = "",
+        base_ref: str = "",
+        head_sha: str = "",
+        card_message_id: str = "",
+    ) -> "PrReviewRecord":
+        num = int(pr_number)
+        normalized = validate_and_normalize_pr_review(raw_review)
+        with self._lock:
+            self._load_locked()
+            rec = self._pr_reviews.get(num)
+            if rec is None:
+                rec = PrReviewRecord(
+                    repo=repo,
+                    pr_number=num,
+                    title=title or f"PR #{num}",
+                    html_url=html_url or (f"https://github.com/{repo}/pull/{num}" if repo else ""),
+                    author=author or "unknown",
+                    head_ref=head_ref,
+                    base_ref=base_ref or "main",
+                    head_sha=head_sha,
+                )
+            if repo:
+                rec.repo = repo
+            if title:
+                rec.title = title
+            if html_url:
+                rec.html_url = html_url
+            if author:
+                rec.author = author
+            if head_ref:
+                rec.head_ref = head_ref
+            if base_ref:
+                rec.base_ref = base_ref
+            if head_sha:
+                rec.head_sha = head_sha
+            if card_message_id:
+                rec.card_message_id = card_message_id
+            rec.review = normalized
+            rec.status = "awaiting_confirm"
+            rec.error_message = ""
+            rec.updated_at = time.time()
+            self._pr_reviews[num] = rec
+            self._save_locked()
+            return dataclasses.replace(rec)
+
+
+def validate_and_normalize_pr_review(raw: dict[str, Any]) -> dict[str, Any]:
+    """Validates a structured Antigravity PR review JSON."""
+    if not isinstance(raw, dict):
+        raise ValueError("PR review payload must be a JSON object.")
+
+    verdict = str(raw.get("verdict", "comment")).strip().lower()
+    if verdict not in VALID_PR_VERDICTS:
+        verdict = "comment"
+
+    risk_level = str(raw.get("risk_level", "low")).strip().lower()
+    if risk_level not in ("low", "medium", "high"):
+        risk_level = "low"
+
+    ci_status = str(raw.get("ci_status", "unknown")).strip().lower()
+    if ci_status not in ("pass", "pending", "fail", "unknown"):
+        ci_status = "unknown"
+
+    summary = str(raw.get("summary", "")).strip()
+    if not summary:
+        raise ValueError("PR review `summary` must not be empty.")
+
+    checklist: list[dict[str, Any]] = []
+    for entry in (raw.get("checklist") or [])[:12]:
+        if not isinstance(entry, dict):
+            continue
+        item = str(entry.get("item", "")).strip()
+        if not item:
+            continue
+        checklist.append(
+            {
+                "item": item[:80],
+                "ok": bool(entry.get("ok", True)),
+                "note": str(entry.get("note", "")).strip()[:160],
+            }
+        )
+
+    findings: list[dict[str, Any]] = []
+    for f in (raw.get("findings") or [])[:15]:
+        if not isinstance(f, dict):
+            continue
+        detail = str(f.get("detail", "")).strip()
+        if not detail:
+            continue
+        sev = str(f.get("severity", "minor")).strip().lower()
+        if sev not in ("blocker", "major", "minor", "nit"):
+            sev = "minor"
+        line_raw = f.get("line", 0)
+        try:
+            line_num = max(0, int(line_raw or 0))
+        except (TypeError, ValueError):
+            line_num = 0
+        findings.append(
+            {
+                "severity": sev,
+                "file": str(f.get("file", "")).strip()[:180],
+                "line": line_num,
+                "detail": detail[:400],
+            }
+        )
+
+    # Safety invariant: any blocker/major finding or failed CI should never recommend blind approve.
+    has_blocking = any(f["severity"] in ("blocker", "major") for f in findings)
+    if (has_blocking or ci_status == "fail") and verdict == "approve":
+        verdict = "request_changes"
+
+    review_body = str(raw.get("github_review_body", "")).strip()
+    if not review_body:
+        review_body = summary
+
+    return {
+        "verdict": verdict,
+        "risk_level": risk_level,
+        "ci_status": ci_status,
+        "summary": summary[:600],
+        "checklist": checklist,
+        "findings": findings,
+        "github_review_body": review_body[:4000],
+    }
+
+
+@dataclasses.dataclass
+class PrReviewRecord:
+    repo: str
+    pr_number: int
+    title: str
+    html_url: str
+    author: str = "unknown"
+    head_ref: str = ""
+    base_ref: str = "main"
+    head_sha: str = ""
+    status: str = "pending"
+    review: dict[str, Any] | None = None
+    card_message_id: str = ""
+    approved_by: str = ""
+    last_action: str = ""
+    published_url: str = ""
+    error_message: str = ""
+    updated_at: float = dataclasses.field(default_factory=time.time)
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "PrReviewRecord":
+        return cls(
+            repo=str(data.get("repo", "")),
+            pr_number=int(data.get("pr_number", 0)),
+            title=str(data.get("title", "")),
+            html_url=str(data.get("html_url", "")),
+            author=str(data.get("author", "unknown")),
+            head_ref=str(data.get("head_ref", "")),
+            base_ref=str(data.get("base_ref", "main")),
+            head_sha=str(data.get("head_sha", "")),
+            status=str(data.get("status", "pending")),
+            review=data.get("review"),
+            card_message_id=str(data.get("card_message_id", "")),
+            approved_by=str(data.get("approved_by", "")),
+            last_action=str(data.get("last_action", "")),
+            published_url=str(data.get("published_url", "")),
+            error_message=str(data.get("error_message", "")),
+            updated_at=float(data.get("updated_at", time.time())),
+        )

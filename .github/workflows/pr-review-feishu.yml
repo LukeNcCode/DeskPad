@@ -1,0 +1,46 @@
+name: PR Review to Feishu
+
+on:
+  pull_request:
+    types: [opened, ready_for_review, reopened]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Manually replay a specific GitHub Pull Request number to Feishu for review"
+        required: true
+        type: string
+
+# Least privilege: untrusted external PRs can trigger this workflow; NEVER grant write permissions here.
+permissions:
+  pull-requests: read
+  contents: read
+
+jobs:
+  notify-feishu-pr:
+    name: Sanitize PR & Notify Feishu
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.draft == false
+    steps:
+      - name: Checkout scripts only
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            .github/scripts
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Security invariant: NEVER interpolate ${{ github.event.pull_request.title/body }} inside `run:`.
+      # The Python script reads `$GITHUB_EVENT_PATH` directly as raw JSON.
+      - name: Sanitize PR metadata & send Feishu review card
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DISPATCH_PR_NUMBER: ${{ inputs.pr_number }}
+          FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
+          FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
+          FEISHU_CHAT_ID: ${{ secrets.FEISHU_CHAT_ID }}
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+          FEISHU_WEBHOOK_SECRET: ${{ secrets.FEISHU_WEBHOOK_SECRET }}
+        run: python3 .github/scripts/pr_to_feishu.py

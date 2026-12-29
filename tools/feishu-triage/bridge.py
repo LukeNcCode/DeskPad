@@ -29,6 +29,9 @@ from cards import (
     build_dispatch_group_text,
     build_dispatched_card,
     build_ignored_card,
+    build_pr_action_done_card,
+    build_pr_ignored_card,
+    build_pr_reviewing_card,
     build_triaging_card,
 )
 from config import BridgeConfig
@@ -39,6 +42,8 @@ from dispatcher import (
     notify_codex_webhook_if_configured,
     post_github_dispatch_comment_and_labels,
     spawn_antigravity_dev,
+    spawn_antigravity_pr_action,
+    spawn_antigravity_pr_review,
     spawn_antigravity_triage,
     spawn_antigravity_triage_delegated_fetch,
     spawn_antigravity_triage_for_feishu_task,
@@ -48,7 +53,7 @@ from feishu_queue import (
     poll_pending_feishu_dispatches,
     send_feishu_group_text,
 )
-from state import IssueRecord, TriageStateStore, normalize_task_id, resolve_effective_tasks
+from state import IssueRecord, PrReviewRecord, TriageStateStore, normalize_task_id, resolve_effective_tasks
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent.parent.parent / ".github" / "scripts"
 if str(_SCRIPTS_DIR) not in sys.path:
@@ -63,6 +68,10 @@ logging.basicConfig(
 LOG = logging.getLogger("deskpad.feishu_bridge")
 
 _TASK_CMD_RE = re.compile(r"(?:核对|检查|triage|check)\s*(?:#?(\d+)|(FS-\d+|GH-\d+))", re.IGNORECASE)
+_PR_REVIEW_CMD_RE = re.compile(
+    r"(?:审\s*pr|审核\s*pr|审查\s*pr|review\s*pr|pr\s*review|审pr|review)\s*#?(\d+)",
+    re.IGNORECASE,
+)
 _DIRECT_DISPATCH_RE = re.compile(r"^(?:派单|发单|任务|新建任务|dispatch|task)\s*[:：]?\s*(.+)$", re.IGNORECASE | re.DOTALL)
 
 
@@ -378,6 +387,21 @@ class TriageBridgeController:
             }
 
         action = str(action_value.get("action", "")).strip()
+        if action in (
+            "start_pr_review",
+            "ignore_pr_review",
+            "dismiss_pr_review",
+            "publish_pr_review",
+            "merge_pr",
+        ):
+            return self._handle_pr_card_action(
+                operator_open_id=operator_open_id,
+                action=action,
+                action_value=action_value,
+                open_message_id=open_message_id,
+                async_workers=async_workers,
+            )
+
         tid = self._extract_task_id(action_value)
         if not tid:
             return {"toast": {"type": "error", "content": "无效的任务编号"}}
@@ -493,6 +517,208 @@ class TriageBridgeController:
 
         return {"toast": {"type": "warning", "content": f"未知操作：{action}"}}
 
+    def _start_pr_review_async(self, pr_number: int, head_sha: str = "") -> None:
+        def _worker() -> None:
+            try:
+                conv_id = spawn_antigravity_pr_review(self.cfg, pr_number, head_sha=head_sha)
+                LOG.info("Spawned read-only Antigravity PR review for PR #%d (conv=%s)", pr_number, conv_id)
+            except Exception as exc:
+                LOG.exception("Failed spawning Antigravity PR review for PR #%d", pr_number)
+                self.store.try_pr_transition(
+                    pr_number,
+                    {"reviewing"},
+                    "failed",
+                    error_message=str(exc)[:300],
+                )
+                if self.feishu and self.cfg.feishu_chat_id:
+                    try:
+                        self.feishu.send_text(
+                            self.cfg.feishu_chat_id,
+                            f"⚠️ PR #{pr_number} 触发只读审核失败：{exc}",
+                        )
+                    except Exception:
+                        pass
+
+        threading.Thread(target=_worker, name=f"pr-review-{pr_number}", daemon=True).start()
+
+    def _run_pr_action_async(self, rec: PrReviewRecord, action_type: str, operator_open_id: str) -> None:
+        def _worker() -> None:
+            try:
+                conv_id = spawn_antigravity_pr_action(self.cfg, rec, action_type, operator_open_id)
+                LOG.info(
+                    "Spawned Antigravity PR action %s for PR #%d (conv=%s)",
+                    action_type,
+                    rec.pr_number,
+                    conv_id,
+                )
+            except Exception as exc:
+                LOG.exception("Failed spawning Antigravity PR action %s for PR #%d", action_type, rec.pr_number)
+                self.store.try_pr_transition(
+                    rec.pr_number,
+                    {"publishing"},
+                    "awaiting_confirm",
+                    error_message=str(exc)[:300],
+                )
+                if self.feishu and self.cfg.feishu_chat_id:
+                    try:
+                        self.feishu.send_text(
+                            self.cfg.feishu_chat_id,
+                            f"⚠️ PR #{rec.pr_number} 执行 {action_type} 失败：{exc}",
+                        )
+                    except Exception:
+                        pass
+
+        threading.Thread(target=_worker, name=f"pr-action-{rec.pr_number}", daemon=True).start()
+
+    def _handle_pr_card_action(
+        self,
+        *,
+        operator_open_id: str,
+        action: str,
+        action_value: dict[str, Any],
+        open_message_id: str,
+        async_workers: bool,
+    ) -> dict[str, Any]:
+        try:
+            pr_number = int(action_value.get("pr_number", 0))
+        except (TypeError, ValueError):
+            pr_number = 0
+        if pr_number <= 0:
+            return {"toast": {"type": "error", "content": "无效的 PR 编号"}}
+
+        repo = str(action_value.get("repo") or self.cfg.github_repo)
+        head_sha = str(action_value.get("head_sha") or "")
+
+        if action == "start_pr_review":
+            existing = self.store.get_pr(pr_number)
+            if existing is None:
+                existing = self.store.upsert_pr(
+                    PrReviewRecord(
+                        repo=repo,
+                        pr_number=pr_number,
+                        title=f"PR #{pr_number}",
+                        html_url=f"https://github.com/{repo}/pull/{pr_number}",
+                        head_sha=head_sha,
+                        status="pending",
+                        card_message_id=open_message_id,
+                    )
+                )
+            ok, rec = self.store.try_pr_transition(
+                pr_number,
+                {"pending", "ignored", "failed", "awaiting_confirm", "published"},
+                "reviewing",
+                head_sha=head_sha or existing.head_sha,
+                card_message_id=open_message_id or existing.card_message_id,
+            )
+            if not ok or rec is None:
+                return {
+                    "toast": {
+                        "type": "info",
+                        "content": f"PR #{pr_number} 当前状态为 {rec.status if rec else 'unknown'}，无需重复触发",
+                    }
+                }
+            if async_workers:
+                self._start_pr_review_async(pr_number, head_sha=rec.head_sha)
+            return {
+                "toast": {"type": "success", "content": f"已启动 Antigravity 只读审核 PR #{pr_number}..."},
+                "card": {"type": "raw", "data": build_pr_reviewing_card(rec, triggered_by=operator_open_id)},
+            }
+
+        if action in ("ignore_pr_review", "dismiss_pr_review"):
+            existing = self.store.get_pr(pr_number)
+            if existing is None:
+                existing = self.store.upsert_pr(
+                    PrReviewRecord(
+                        repo=repo,
+                        pr_number=pr_number,
+                        title=f"PR #{pr_number}",
+                        html_url=f"https://github.com/{repo}/pull/{pr_number}",
+                        status="pending",
+                        card_message_id=open_message_id,
+                    )
+                )
+            ok, rec = self.store.try_pr_transition(
+                pr_number,
+                {"pending", "awaiting_confirm", "failed"},
+                "ignored",
+                approved_by=operator_open_id,
+            )
+            if not ok or rec is None:
+                return {"toast": {"type": "info", "content": f"PR #{pr_number} 当前状态无法忽略"}}
+            reason = "暂不审核" if action == "ignore_pr_review" else "仅群内存档（不发布到 GitHub）"
+            return {
+                "toast": {"type": "info", "content": f"已处理 PR #{pr_number}：{reason}"},
+                "card": {"type": "raw", "data": build_pr_ignored_card(rec, operator_open_id, reason)},
+            }
+
+        if action == "publish_pr_review":
+            event = str(action_value.get("event", "COMMENT")).strip().upper()
+            if event not in ("APPROVE", "COMMENT", "REQUEST_CHANGES"):
+                event = "COMMENT"
+            existing = self.store.get_pr(pr_number)
+            if existing is None or not existing.review:
+                return {"toast": {"type": "warning", "content": f"PR #{pr_number} 暂无审核报告，请先触发审核"}}
+            ok, rec = self.store.try_pr_transition(
+                pr_number,
+                {"awaiting_confirm", "published"},
+                "publishing",
+                approved_by=operator_open_id,
+                last_action=event.lower(),
+                card_message_id=open_message_id or existing.card_message_id,
+            )
+            if not ok or rec is None:
+                return {"toast": {"type": "warning", "content": f"PR #{pr_number} 正在执行或已合并，已拦截重复点击"}}
+            if async_workers:
+                self._run_pr_action_async(rec, event, operator_open_id)
+            label_map = {
+                "APPROVE": "发布 Approve 审核",
+                "COMMENT": "发布 Review 评论",
+                "REQUEST_CHANGES": "发布退回修改意见",
+            }
+            return {
+                "toast": {"type": "success", "content": f"已授权，正在向 GitHub PR #{pr_number} {label_map[event]}..."},
+                "card": {
+                    "type": "raw",
+                    "data": build_pr_action_done_card(
+                        rec,
+                        action_label=f"正在{label_map[event]}...",
+                        operator_id=operator_open_id,
+                        detail="正在调用已认证 GitHub CLI 写入 Review，完成后将自动刷新结果。",
+                    ),
+                },
+            }
+
+        if action == "merge_pr":
+            existing = self.store.get_pr(pr_number)
+            if existing is None:
+                return {"toast": {"type": "warning", "content": f"PR #{pr_number} 尚未审核，请先让 Antigravity 审核后再合并"}}
+            ok, rec = self.store.try_pr_transition(
+                pr_number,
+                {"awaiting_confirm", "published"},
+                "publishing",
+                approved_by=operator_open_id,
+                last_action="merge",
+                card_message_id=open_message_id or existing.card_message_id,
+            )
+            if not ok or rec is None:
+                return {"toast": {"type": "warning", "content": f"PR #{pr_number} 正在处理或已合并，已拦截重复点击"}}
+            if async_workers:
+                self._run_pr_action_async(rec, "MERGE_SQUASH", operator_open_id)
+            return {
+                "toast": {"type": "success", "content": f"已授权，正在对 PR #{pr_number} 执行 Squash 合并..."},
+                "card": {
+                    "type": "raw",
+                    "data": build_pr_action_done_card(
+                        rec,
+                        action_label="正在执行 Squash 合并...",
+                        operator_id=operator_open_id,
+                        detail="正在校验 PR 状态并执行 Squash 合并，完成后将自动刷新结果。",
+                    ),
+                },
+            }
+
+        return {"toast": {"type": "warning", "content": f"未知 PR 操作：{action}"}}
+
     def handle_group_message(
         self,
         sender_type: str,
@@ -514,12 +740,59 @@ class TriageBridgeController:
 
         if cleaned.lower() in ("状态", "status"):
             recent = self.store.list_recent(limit=8)
-            if not recent:
-                return "当前暂无追踪中的核对/派发记录。"
-            lines = ["📊 近期协作派单状态："]
-            for r in recent:
-                lines.append(f"- [{r.task_id}] ({r.status} | {r.mode}) {r.title}")
+            recent_prs = self.store.list_recent_prs(limit=5)
+            if not recent and not recent_prs:
+                return "当前暂无追踪中的核对/派发或 PR 审核记录。"
+            lines: list[str] = []
+            if recent:
+                lines.append("📊 近期协作派单状态：")
+                for r in recent:
+                    lines.append(f"- [{r.task_id}] ({r.status} | {r.mode}) {r.title}")
+            if recent_prs:
+                if lines:
+                    lines.append("")
+                lines.append("🔎 近期 PR 审核状态：")
+                for p in recent_prs:
+                    verdict = (p.review or {}).get("verdict", "-")
+                    lines.append(f"- [PR #{p.pr_number}] ({p.status} | 建议:{verdict}) {p.title}")
             return "\n".join(lines)
+
+        # Trigger read-only Antigravity PR review (`@Bot 审PR #4` / `@Bot review #4`)
+        m_pr = _PR_REVIEW_CMD_RE.search(cleaned)
+        if m_pr:
+            pr_num = int(m_pr.group(1))
+            existing = self.store.get_pr(pr_num)
+            if existing is None:
+                existing = self.store.upsert_pr(
+                    PrReviewRecord(
+                        repo=self.cfg.github_repo,
+                        pr_number=pr_num,
+                        title=f"PR #{pr_num}",
+                        html_url=f"https://github.com/{self.cfg.github_repo}/pull/{pr_num}",
+                        status="pending",
+                    )
+                )
+            ok, rec = self.store.try_pr_transition(
+                pr_num,
+                {"pending", "ignored", "failed", "awaiting_confirm", "published"},
+                "reviewing",
+            )
+            if not ok or rec is None:
+                return f"PR #{pr_num} 当前已在处理中或已合并（status={rec.status if rec else 'unknown'}）。"
+            card_msg_id = ""
+            if self.feishu and (chat_id or self.cfg.feishu_chat_id):
+                try:
+                    card_msg_id = self.feishu.send_card(
+                        chat_id or self.cfg.feishu_chat_id,
+                        build_pr_reviewing_card(rec, triggered_by=sender_open_id),
+                    )
+                    rec.card_message_id = card_msg_id
+                    self.store.upsert_pr(rec)
+                except Exception:
+                    LOG.exception("Failed sending PR reviewing card for PR #%d", pr_num)
+            if async_workers:
+                self._start_pr_review_async(pr_num, head_sha=rec.head_sha)
+            return None if card_msg_id else f"🔍 已收到指令，正在对 PR #{pr_num} 进行只读审核，完成后将在本群弹出确认卡片。"
 
         # Direct Feishu dispatch: `@Bot 派单 <任务描述>` (no GitHub Issue needed!)
         m_dir = _DIRECT_DISPATCH_RE.match(cleaned)

@@ -7,7 +7,7 @@ import json
 from typing import Any
 
 from config import BridgeConfig
-from state import IssueRecord, resolve_effective_tasks
+from state import IssueRecord, PrReviewRecord, resolve_effective_tasks
 
 _VERDICT_LABELS = {
     "confirmed_bug": "✅ 已复现确认（真实 Bug）",
@@ -427,4 +427,241 @@ def build_dev_completed_card(
             "title": {"tag": "plain_text", "content": header_title},
         },
         "elements": elements,
+    }
+
+
+_PR_VERDICT_BADGES = {
+    "approve": ("green", "✅ 建议通过（Approve）"),
+    "request_changes": ("orange", "🟠 建议修改后再合（Request Changes）"),
+    "comment": ("indigo", "💬 建议评论讨论（Comment）"),
+}
+
+_CI_LABELS = {
+    "pass": "✅ CI 全绿通过",
+    "pending": "⏳ CI 运行中",
+    "fail": "❌ CI 未通过",
+    "unknown": "❔ CI 状态未知",
+}
+
+_FINDING_ICONS = {
+    "blocker": "🛑 [阻断]",
+    "major": "🟠 [重要]",
+    "minor": "🟡 [建议]",
+    "nit": "💡 [细节]",
+}
+
+
+def build_pr_reviewing_card(record: PrReviewRecord, triggered_by: str = "") -> dict[str, Any]:
+    actor = f"<at id={triggered_by}></at>" if triggered_by else "管理员"
+    branch_info = f"`{record.head_ref}` → `{record.base_ref}`" if record.head_ref else f"→ `{record.base_ref}`"
+    elements: list[dict[str, Any]] = [
+        {
+            "tag": "markdown",
+            "content": (
+                f"**PR #{record.pr_number}**：{record.title}\n"
+                f"**分支**：{branch_info} · **触发人**：{actor}\n\n"
+                "⏳ Antigravity 正在以**严格只读模式**审查 Diff、分层架构、安全红线与 CI 状态，"
+                "完成后将在本群弹出审查报告与一键决策卡片（不会擅自合并或发 GitHub 评论）。"
+            ),
+        }
+    ]
+    if record.html_url:
+        elements.append(
+            {
+                "tag": "action",
+                "actions": [
+                    {
+                        "tag": "button",
+                        "text": {"tag": "plain_text", "content": "🌐 查看 GitHub PR"},
+                        "type": "default",
+                        "url": record.html_url,
+                    }
+                ],
+            }
+        )
+    return {
+        "config": {"wide_screen_mode": True},
+        "header": {
+            "template": "blue",
+            "title": {"tag": "plain_text", "content": f"🔍 PR #{record.pr_number} 正在只读审查中..."},
+        },
+        "elements": elements,
+    }
+
+
+def build_pr_review_result_card(record: PrReviewRecord) -> dict[str, Any]:
+    review = record.review or {}
+    verdict = str(review.get("verdict", "comment"))
+    template, verdict_label = _PR_VERDICT_BADGES.get(verdict, ("indigo", "💬 评论建议"))
+    ci_label = _CI_LABELS.get(str(review.get("ci_status", "unknown")), "❔ 未知")
+    risk_level = str(review.get("risk_level", "low")).upper()
+
+    checklist_lines: list[str] = []
+    for c in review.get("checklist") or []:
+        icon = "✅" if c.get("ok") else "❌"
+        note = f" — {c['note']}" if c.get("note") else ""
+        checklist_lines.append(f"- {icon} **{c.get('item', '')}**{note}")
+    checklist_md = "\n".join(checklist_lines) if checklist_lines else "- （未提供逐项清单）"
+
+    finding_lines: list[str] = []
+    for f in (review.get("findings") or [])[:8]:
+        icon = _FINDING_ICONS.get(str(f.get("severity", "minor")), "🟡")
+        loc = ""
+        if f.get("file"):
+            loc = f"`{f['file']}:{f['line']}` " if f.get("line") else f"`{f['file']}` "
+        finding_lines.append(f"- {icon} {loc}{f.get('detail', '')}")
+    findings_md = "\n".join(finding_lines) if finding_lines else "- ✅ 未发现阻塞性或重要问题"
+
+    draft_preview = str(review.get("github_review_body", "")).strip()
+    if len(draft_preview) > 500:
+        draft_preview = draft_preview[:497] + "..."
+
+    branch_part = f" · **分支**：`{record.head_ref}` → `{record.base_ref}`" if record.head_ref else ""
+    elements: list[dict[str, Any]] = [
+        {
+            "tag": "markdown",
+            "content": (
+                f"**PR #{record.pr_number}**：{record.title}\n"
+                f"**作者**：`@{record.author}`{branch_part}\n"
+                f"**审核建议**：{verdict_label} · **CI**：{ci_label} · **风险**：`{risk_level}`\n\n"
+                f"**审核摘要**：{review.get('summary', '')}"
+            ),
+        },
+        {"tag": "hr"},
+        {"tag": "markdown", "content": f"**六维核验清单**：\n{checklist_md}"},
+        {"tag": "hr"},
+        {"tag": "markdown", "content": f"**问题与建议清单**：\n{findings_md}"},
+        {"tag": "hr"},
+        {"tag": "markdown", "content": f"**拟发 GitHub 评语预览**：\n{draft_preview}"},
+        {
+            "tag": "action",
+            "actions": [
+                {
+                    "tag": "button",
+                    "text": {"tag": "plain_text", "content": "✅ 发布 Approve"},
+                    "type": "primary" if verdict == "approve" else "default",
+                    "value": {"action": "publish_pr_review", "pr_number": record.pr_number, "event": "APPROVE"},
+                },
+                {
+                    "tag": "button",
+                    "text": {"tag": "plain_text", "content": "💬 仅发评论"},
+                    "type": "primary" if verdict == "comment" else "default",
+                    "value": {"action": "publish_pr_review", "pr_number": record.pr_number, "event": "COMMENT"},
+                },
+                {
+                    "tag": "button",
+                    "text": {"tag": "plain_text", "content": "🟠 退回修改"},
+                    "type": "danger" if verdict == "request_changes" else "default",
+                    "value": {"action": "publish_pr_review", "pr_number": record.pr_number, "event": "REQUEST_CHANGES"},
+                },
+            ],
+        },
+        {
+            "tag": "action",
+            "actions": [
+                {
+                    "tag": "button",
+                    "text": {"tag": "plain_text", "content": "🚀 Squash 合并 PR"},
+                    "type": "primary",
+                    "value": {"action": "merge_pr", "pr_number": record.pr_number, "method": "squash"},
+                },
+                {
+                    "tag": "button",
+                    "text": {"tag": "plain_text", "content": "🚫 不发布到 GitHub"},
+                    "type": "default",
+                    "value": {"action": "dismiss_pr_review", "pr_number": record.pr_number},
+                },
+                *(
+                    [
+                        {
+                            "tag": "button",
+                            "text": {"tag": "plain_text", "content": "🌐 打开 GitHub PR"},
+                            "type": "default",
+                            "url": record.html_url,
+                        }
+                    ]
+                    if record.html_url
+                    else []
+                ),
+            ],
+        },
+        {
+            "tag": "note",
+            "elements": [
+                {
+                    "tag": "plain_text",
+                    "content": "注：GitHub 不允许对自己的 PR 点 Approve（本人 PR 可选「仅发评论」或「Squash 合并」）；协作者 PR 支持全部操作。",
+                }
+            ],
+        },
+    ]
+    return {
+        "config": {"wide_screen_mode": True, "enable_forward": True},
+        "header": {
+            "template": template,
+            "title": {"tag": "plain_text", "content": f"📋 PR #{record.pr_number} 审核完成 · 请确认操作"},
+        },
+        "elements": elements,
+    }
+
+
+def build_pr_action_done_card(
+    record: PrReviewRecord,
+    *,
+    action_label: str,
+    operator_id: str = "",
+    result_url: str = "",
+    detail: str = "",
+    is_error: bool = False,
+) -> dict[str, Any]:
+    actor = f"<at id={operator_id}></at>" if operator_id else "管理员"
+    link = result_url or record.published_url or record.html_url
+    template = "orange" if is_error else "green"
+    header = (
+        f"⚠️ PR #{record.pr_number} {action_label}失败"
+        if is_error
+        else f"✅ PR #{record.pr_number} 已完成：{action_label}"
+    )
+    lines = [
+        f"**PR #{record.pr_number}**：{record.title}",
+        f"**确认人**：{actor} · **操作**：{action_label}",
+    ]
+    if detail:
+        lines.append(f"\n{detail[:1000]}")
+    elements: list[dict[str, Any]] = [{"tag": "markdown", "content": "\n".join(lines)}]
+    if link:
+        elements.append(
+            {
+                "tag": "action",
+                "actions": [
+                    {
+                        "tag": "button",
+                        "text": {"tag": "plain_text", "content": "🌐 查看 GitHub PR"},
+                        "type": "primary" if not is_error else "default",
+                        "url": link,
+                    }
+                ],
+            }
+        )
+    return {
+        "config": {"wide_screen_mode": True},
+        "header": {"template": template, "title": {"tag": "plain_text", "content": header}},
+        "elements": elements,
+    }
+
+
+def build_pr_ignored_card(record: PrReviewRecord, operator_id: str, reason: str = "忽略审核") -> dict[str, Any]:
+    actor = f"<at id={operator_id}></at>" if operator_id else "管理员"
+    return {
+        "config": {"wide_screen_mode": True},
+        "header": {
+            "template": "grey",
+            "title": {"tag": "plain_text", "content": f"⏹️ PR #{record.pr_number} 已{reason}"},
+        },
+        "elements": [
+            {
+                "tag": "markdown",
+                "content": f"**标题**：{record.title}\n**操作人**：{actor}（如需重新审核，可在群内发送 `@机器人 审PR #{record.pr_number}`）。",
+            }
+        ],
     }
