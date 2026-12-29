@@ -17,3 +17,10 @@ desktop.ini
 *.swp
 *.tmp
 *.log
+
+# Local secrets & triage runtime state (NEVER commit credentials!)
+.env
+.env.local
+tools/feishu-triage/.env
+tools/feishu-triage/__pycache__/
+.github/scripts/__pycache__/

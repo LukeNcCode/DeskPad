@@ -1,0 +1,46 @@
+name: Issue Triage to Feishu
+
+on:
+  issues:
+    types: [opened, reopened]
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: "Manually replay a specific GitHub Issue number to Feishu"
+        required: true
+        type: string
+
+# Least privilege: untrusted public users can open issues, so NEVER grant write permissions here.
+permissions:
+  issues: read
+
+jobs:
+  notify-feishu:
+    name: Sanitize Issue & Notify Feishu
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' || github.event.issue.user.type != 'Bot'
+    steps:
+      - name: Checkout scripts only
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            .github/scripts
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Security invariant: NEVER interpolate ${{ github.event.issue.title/body }} inside `run:`.
+      # The Python script reads `$GITHUB_EVENT_PATH` directly as raw JSON.
+      - name: Sanitize untrusted Issue & send Feishu card
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_EVENT_ACTION: ${{ github.event.action }}
+          DISPATCH_ISSUE_NUMBER: ${{ inputs.issue_number }}
+          FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
+          FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
+          FEISHU_CHAT_ID: ${{ secrets.FEISHU_CHAT_ID }}
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+          FEISHU_WEBHOOK_SECRET: ${{ secrets.FEISHU_WEBHOOK_SECRET }}
+        run: python3 .github/scripts/issue_to_feishu.py
