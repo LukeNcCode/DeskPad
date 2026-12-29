@@ -22,6 +22,7 @@ desktop.ini
 .env
 .env.local
 tools/feishu-triage/.env
+.codex_inbox/
 __pycache__/
 *.pyc
 *.pyo

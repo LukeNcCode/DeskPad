@@ -43,9 +43,11 @@ jobs:
           }
           Write-Host "packaging/DeskPad.iss UTF-8 BOM verified."
 
-      - name: Test Feishu Issue triage security & state machine
+      - name: Test Feishu Issue triage & Codex claim security
         shell: pwsh
-        run: python -m unittest discover -s tools/feishu-triage/tests -v
+        run: |
+          python -m unittest discover -s tools/feishu-triage/tests -v
+          python -m unittest discover -s tools/codex-worker/tests -v
 
       - name: Check workspace and tests (warnings denied)
         shell: pwsh

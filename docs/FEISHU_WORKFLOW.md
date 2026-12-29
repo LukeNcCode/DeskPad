@@ -100,3 +100,34 @@ GitHub 新 Issue
 1. **飞书群 `@Codex` 播报**：若对方机器人开启了群消息监听或人类在群内顺手点一下，可直接看到任务清单；
 2. **GitHub Issue 结构化派单评论 + 标签（`agent:codex` + `deskpad.triage.dispatch.v1` JSON）**：推荐让协作者的 Codex 监听 `agent:codex` 标签或 Issue 评论中的 JSON 载荷自动认领对应分支与文件，彻底绕开飞书 Bot 互 `@` 限制；
 3. **可选 `CODEX_WEBHOOK_URL`**：若协作者的 Codex 桥接暴露了 HTTP Webhook，填进 `feishu_triage.env` 即可在人类点确认的瞬间直推派单 JSON。
+
+---
+
+## 5. 协作者本地 Codex GUI 接入指南（2 分钟上手）
+
+仓库根目录已提供 [AGENTS.md](../AGENTS.md)、技能 [.agents/skills/codex-task-claim/SKILL.md](../.agents/skills/codex-task-claim/SKILL.md) 与零依赖接单脚本 [tools/codex-worker/claim_tasks.py](../tools/codex-worker/claim_tasks.py)（纯 Python 标准库，无需 `pip install`）。
+
+**前提**：协作者本机已安装 GitHub CLI（`gh auth login` 已登录）与 Python 3，并在 Codex GUI 中打开 `DeskPad` 仓库。
+
+### 方式 1：Codex GUI 原生 Automations 全自动定时认领（最推荐）
+在 **Codex GUI → Automations → New Automation**，选择 `DeskPad` 仓库，频率设为每 `15` 或 `30` 分钟，指令粘贴下面一段即可：
+
+```text
+请按 .agents/skills/codex-task-claim/SKILL.md 执行：先运行 `python tools/codex-worker/claim_tasks.py --check`。
+若输出 `NO_PENDING_TASKS` 则直接结束；若有待认领的已确认派单，认领第一条任务（`--claim <comment_id> --post-ack`），严格在指定独立分支按 TDD 补测修复并验证 `cargo check --workspace --tests` 与 `cargo test --workspace -- --test-threads=1` 全绿后提 PR，最后执行 `--mark-done <comment_id> --pr-url <PR链接>`。
+```
+
+### 方式 2：飞书看到通知后在 Codex GUI 一句话领单
+看到飞书群播报 `@Codex` 任务后，直接在 Codex GUI 里对 `DeskPad` 仓库说一句：
+> `检查并领取我最新分配到的 DeskPad 派单任务并按 TDD 开发提 PR`
+
+Codex GUI 会自动遵循 `AGENTS.md` 和 `codex-task-claim` 技能运行 `claim_tasks.py --check` 接单，不会漏读也不会误改分给 Antigravity 的模块。
+
+### 方式 3：桌面实时弹窗提醒 + 自动复制 Prompt（可选）
+协作者也可以运行：
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\codex-worker\watch_codex_tasks.ps1
+```
+每 30 秒检查一次 GitHub 已确认派单，有新任务会自动生成 `.codex_inbox/issue_<N>_comment_<ID>.md` 并自动复制到剪贴板，切回 Codex GUI 直接 `Ctrl+V` 即可开工。
+
+> **安全防注入保证**：`claim_tasks.py` 只接受同时满足「Issue 为 open + 具备 `triage:confirmed` 与 `agent:codex` 双标签 + 派单评论作者是 `@LukeNcCode` + 通过分支名安全校验」的任务；任何陌生人在公开 Issue 下伪造的 JSON 评论都会被自动丢弃。
