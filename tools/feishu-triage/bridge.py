@@ -55,7 +55,9 @@ from feishu_queue import (
     poll_pending_feishu_dispatches,
     send_feishu_group_text,
 )
+from github_app import GitHubAppClient
 from state import IssueRecord, PrReviewRecord, TriageStateStore, normalize_task_id, resolve_effective_tasks
+from submit_pr_review import report_pr_action_result
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent.parent.parent / ".github" / "scripts"
 if str(_SCRIPTS_DIR) not in sys.path:
@@ -86,6 +88,7 @@ class TriageBridgeController:
         store: TriageStateStore,
         feishu: FeishuClient | None = None,
         ag_inbox: AgentInboxStore | None = None,
+        github_app: GitHubAppClient | None = None,
     ) -> None:
         self.cfg = cfg
         self.store = store
@@ -95,6 +98,16 @@ class TriageBridgeController:
             else None
         )
         self.ag_inbox = ag_inbox or AgentInboxStore(cfg.state_dir / "antigravity_inbox_state.json")
+        self.github_app = github_app or (
+            GitHubAppClient(
+                app_id=cfg.github_app_id,
+                private_key_path=cfg.github_app_private_key_path,
+                installation_id=cfg.github_app_installation_id,
+                app_slug=cfg.github_app_bot_login.removesuffix("[bot]"),
+            )
+            if cfg.has_github_app()
+            else None
+        )
 
     def _start_triage_async(
         self,
@@ -564,8 +577,88 @@ class TriageBridgeController:
 
         threading.Thread(target=_worker, name=f"pr-review-{pr_number}", daemon=True).start()
 
+    def _execute_pr_action_via_github_app(
+        self,
+        rec: PrReviewRecord,
+        action_type: str,
+        operator_open_id: str,
+    ) -> None:
+        """Directly executes Approve/Comment/RequestChanges/SquashMerge via GitHub App Bot (~1-2s, 0 LLM tokens)."""
+        assert self.github_app is not None
+        act = action_type.strip().upper()
+        repo = rec.repo or self.cfg.github_repo
+        bot_label = self.cfg.effective_github_reviewer_login()
+        try:
+            if act == "MERGE_SQUASH":
+                res = self.github_app.squash_merge_pr(repo, rec.pr_number, delete_branch=True)
+                sha_short = str(res.get("sha", ""))[:7]
+                del_note = (
+                    f"，已清理远端分支 `{res.get('head_ref')}`"
+                    if res.get("branch_deleted") and res.get("head_ref")
+                    else ""
+                )
+                msg = (
+                    f"已通过 GitHub App 机器人（`{bot_label}`）完成 Squash 合并"
+                    f"{f'（commit `{sha_short}`）' if sha_short else ''}{del_note}。"
+                )
+                report_pr_action_result(
+                    self.cfg,
+                    self.store,
+                    rec.pr_number,
+                    action="merge",
+                    result_url=str(res.get("html_url") or rec.html_url),
+                    message=msg,
+                    feishu_client=self.feishu,
+                )
+                LOG.info("GitHub App Bot merged PR #%d (%s)", rec.pr_number, sha_short)
+                return
+
+            review = rec.review or {}
+            base_body = str(
+                review.get("github_review_body")
+                or review.get("summary")
+                or f"Reviewed PR #{rec.pr_number} via DeskPad Feishu Triage."
+            ).strip()
+            audit_footer = (
+                f"\n\n---\n_Reviewed by Antigravity · Confirmed in Feishu by `{operator_open_id}` "
+                f"· Published by `{bot_label}`_"
+            )
+            res = self.github_app.submit_pr_review(
+                repo,
+                rec.pr_number,
+                event=act,
+                body=base_body + audit_footer,
+            )
+            action_key = act.lower() if act in ("APPROVE", "COMMENT", "REQUEST_CHANGES") else "comment"
+            result_url = str(res.get("html_url") or rec.html_url)
+            msg = f"已通过 GitHub App 机器人（`{bot_label}`）成功发布 `{act}` 审核。"
+            report_pr_action_result(
+                self.cfg,
+                self.store,
+                rec.pr_number,
+                action=action_key,
+                result_url=result_url,
+                message=msg,
+                feishu_client=self.feishu,
+            )
+            LOG.info("GitHub App Bot published %s review on PR #%d -> %s", act, rec.pr_number, result_url)
+        except Exception as exc:
+            LOG.exception("GitHub App Bot action %s failed on PR #%d", act, rec.pr_number)
+            report_pr_action_result(
+                self.cfg,
+                self.store,
+                rec.pr_number,
+                action="failed",
+                result_url=rec.html_url,
+                message=f"GitHub App 机器人（`{bot_label}`）执行 `{act}` 失败：\n{exc}",
+                feishu_client=self.feishu,
+            )
+
     def _run_pr_action_async(self, rec: PrReviewRecord, action_type: str, operator_open_id: str) -> None:
         def _worker() -> None:
+            if self.github_app is not None and self.github_app.is_configured():
+                self._execute_pr_action_via_github_app(rec, action_type, operator_open_id)
+                return
             try:
                 conv_id = spawn_antigravity_pr_action(self.cfg, rec, action_type, operator_open_id)
                 LOG.info(
@@ -726,6 +819,12 @@ class TriageBridgeController:
                 "COMMENT": "发布 Review 评论",
                 "REQUEST_CHANGES": "发布退回修改意见",
             }
+            using_bot = self.github_app is not None and self.github_app.is_configured()
+            progress_detail = (
+                f"正在通过 GitHub App 机器人（`{reviewer_login}`）直连写入 Review，约 1~2 秒自动刷新结果。"
+                if using_bot
+                else "正在调用已认证 GitHub CLI 写入 Review，完成后将自动刷新结果。"
+            )
             return {
                 "toast": {"type": "success", "content": f"已授权，正在向 GitHub PR #{pr_number} {label_map[event]}..."},
                 "card": {
@@ -734,7 +833,7 @@ class TriageBridgeController:
                         rec,
                         action_label=f"正在{label_map[event]}...",
                         operator_id=operator_open_id,
-                        detail="正在调用已认证 GitHub CLI 写入 Review，完成后将自动刷新结果。",
+                        detail=progress_detail,
                     ),
                 },
             }
@@ -755,6 +854,12 @@ class TriageBridgeController:
                 return {"toast": {"type": "warning", "content": f"PR #{pr_number} 正在处理或已合并，已拦截重复点击"}}
             if async_workers:
                 self._run_pr_action_async(rec, "MERGE_SQUASH", operator_open_id)
+            using_bot = self.github_app is not None and self.github_app.is_configured()
+            merge_detail = (
+                f"正在通过 GitHub App 机器人（`{self.cfg.effective_github_reviewer_login()}`）执行 Squash 合并并清理分支..."
+                if using_bot
+                else "正在校验 PR 状态并执行 Squash 合并，完成后将自动刷新结果。"
+            )
             return {
                 "toast": {"type": "success", "content": f"已授权，正在对 PR #{pr_number} 执行 Squash 合并..."},
                 "card": {
@@ -763,7 +868,7 @@ class TriageBridgeController:
                         rec,
                         action_label="正在执行 Squash 合并...",
                         operator_id=operator_open_id,
-                        detail="正在校验 PR 状态并执行 Squash 合并，完成后将自动刷新结果。",
+                        detail=merge_detail,
                     ),
                 },
             }

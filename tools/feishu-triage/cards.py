@@ -624,7 +624,12 @@ def build_pr_review_result_card(record: PrReviewRecord, *, reviewer_login: str =
                 ],
             },
         ]
-        note_text = "注：点击按钮后由本机 Antigravity 经已认证 GitHub CLI 执行写入，未经人工点击绝不自动评论或合并。"
+        if (reviewer_login or "").strip().lower().endswith("[bot]"):
+            note_text = (
+                f"注：点击按钮后由专属 GitHub App 机器人（{reviewer_login.strip()}）直连执行并附带飞书确认人审计记录，本人与协作者 PR 均支持 Approve 与 Squash 合并。"
+            )
+        else:
+            note_text = "注：点击按钮后由本机 Antigravity 经已认证 GitHub CLI 执行写入，未经人工点击绝不自动评论或合并。"
 
     branch_part = f" · **分支**：`{record.head_ref}` → `{record.base_ref}`" if record.head_ref else ""
     elements: list[dict[str, Any]] = [

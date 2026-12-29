@@ -793,6 +793,152 @@ class TestStateMachineAndBridgeSecurity(unittest.TestCase):
             no_rev_vals = _extract_action_values(no_rev_card)
             self.assertEqual([v.get("action") for v in no_rev_vals], ["start_pr_review"])
 
+    def test_github_app_jwt_signing_and_bot_direct_pr_review_merge_flow(self) -> None:
+        import jwt
+        from cards import build_pr_review_result_card
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        from github_app import GitHubAppClient
+
+        private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        pem_bytes = private_key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+        pub_pem = private_key.public_key().public_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            pem_path = tmp / "test_app.pem"
+            pem_path.write_bytes(pem_bytes)
+
+            # 1. Verify RS256 App JWT signature and claims
+            app_client = GitHubAppClient("6444065", pem_path, app_slug="deskpad-reviewer")
+            self.assertTrue(app_client.is_configured())
+            token_jwt = app_client.build_app_jwt(now=1_700_000_000)
+            decoded = jwt.decode(
+                token_jwt,
+                pub_pem,
+                algorithms=["RS256"],
+                options={"verify_exp": False, "verify_iat": False},
+            )
+            self.assertEqual(decoded["iss"], "6444065")
+            self.assertEqual(decoded["iat"], 1_700_000_000 - 60)
+            self.assertEqual(decoded["exp"], 1_700_000_000 + 540)
+
+            # 2. Verify installation auto-discovery + caching + review + squash merge
+            api_calls: list[tuple[str, str]] = []
+
+            def fake_request(method: str, path: str, *, bearer_token: str, payload=None, timeout: int = 25):
+                api_calls.append((method, path))
+                if method == "GET" and path == "/repos/LukeNcCode/DeskPad/installation":
+                    return {"id": 998877}
+                if method == "POST" and path == "/app/installations/998877/access_tokens":
+                    return {"token": "ghs_test_cached_tok", "expires_at": "2099-01-01T00:00:00Z"}
+                if method == "POST" and path == "/repos/LukeNcCode/DeskPad/pulls/4/reviews":
+                    return {
+                        "id": 555,
+                        "state": "APPROVED",
+                        "html_url": "https://github.com/LukeNcCode/DeskPad/pull/4#pullrequestreview-555",
+                    }
+                if method == "GET" and path == "/repos/LukeNcCode/DeskPad/pulls/4":
+                    return {
+                        "state": "open",
+                        "draft": False,
+                        "merged": False,
+                        "html_url": "https://github.com/LukeNcCode/DeskPad/pull/4",
+                        "head": {
+                            "sha": "deadbeef1234",
+                            "ref": "docs/issue-3-arch-ci",
+                            "repo": {"full_name": "LukeNcCode/DeskPad"},
+                        },
+                    }
+                if method == "PUT" and path == "/repos/LukeNcCode/DeskPad/pulls/4/merge":
+                    return {"merged": True, "sha": "cafebabe9999", "message": "Pull Request successfully merged"}
+                if method == "DELETE" and path == "/repos/LukeNcCode/DeskPad/git/refs/heads/docs/issue-3-arch-ci":
+                    return {}
+                raise AssertionError(f"Unexpected call: {method} {path}")
+
+            with mock.patch.object(app_client, "_request_json", side_effect=fake_request):
+                cfg = BridgeConfig(
+                    feishu_app_id="cli_test",
+                    feishu_app_secret="sec_test",
+                    feishu_chat_id="oc_test_chat",
+                    github_repo="LukeNcCode/DeskPad",
+                    repo_local_path=REPO_ROOT,
+                    approver_open_ids=frozenset({"ou_admin_1"}),
+                    antigravity_bot_open_id="ou_ag_bot",
+                    antigravity_bot_name="Antigravity",
+                    codex_bot_open_id="ou_codex_bot",
+                    codex_bot_name="Codex",
+                    github_poll_interval_sec=0,
+                    triage_model="pro",
+                    dev_model="pro",
+                    gh_cmd="gh",
+                    agentapi_cmd="agentapi",
+                    state_dir=tmp,
+                    github_app_id="6444065",
+                    github_app_private_key_path=str(pem_path),
+                    github_app_bot_login="deskpad-reviewer[bot]",
+                )
+                self.assertTrue(cfg.has_github_app())
+                self.assertEqual(cfg.effective_github_reviewer_login(), "deskpad-reviewer[bot]")
+
+                store = TriageStateStore(tmp)
+                fake_feishu = mock.MagicMock()
+                fake_feishu.send_card.return_value = "om_bot_card_1"
+                ctrl = TriageBridgeController(cfg, store, feishu=fake_feishu, github_app=app_client)
+
+                # Even owner's own PR #4 MUST show APPROVE button when GitHub App Bot is active!
+                rec = store.save_pr_review(
+                    4,
+                    {
+                        "verdict": "approve",
+                        "risk_level": "low",
+                        "ci_status": "pass",
+                        "summary": "Owner PR audited.",
+                        "github_review_body": "LGTM from Antigravity.",
+                    },
+                    repo="LukeNcCode/DeskPad",
+                    title="docs: owner PR",
+                    author="LukeNcCode",
+                    head_ref="docs/issue-3-arch-ci",
+                    card_message_id="om_bot_card_1",
+                )
+                card = build_pr_review_result_card(rec, reviewer_login=cfg.effective_github_reviewer_login())
+                card_json = json.dumps(card, ensure_ascii=False)
+                self.assertIn("APPROVE", card_json)
+                self.assertIn("deskpad-reviewer[bot]", card_json)
+
+                # Clicking APPROVE on owner's own PR is ALLOWED in Bot mode
+                r_app = ctrl.handle_card_action(
+                    "ou_admin_1",
+                    {"action": "publish_pr_review", "pr_number": 4, "event": "APPROVE"},
+                    async_workers=False,
+                )
+                self.assertEqual(r_app["toast"]["type"], "success")
+                ctrl._execute_pr_action_via_github_app(store.get_pr(4), "APPROVE", "ou_admin_1")
+                self.assertEqual(store.get_pr(4).status, "published")
+
+                # Clicking Squash Merge executes directly via Bot and deletes remote branch
+                r_merge = ctrl.handle_card_action(
+                    "ou_admin_1",
+                    {"action": "merge_pr", "pr_number": 4, "method": "squash"},
+                    async_workers=False,
+                )
+                self.assertEqual(r_merge["toast"]["type"], "success")
+                ctrl._execute_pr_action_via_github_app(store.get_pr(4), "MERGE_SQUASH", "ou_admin_1")
+                self.assertEqual(store.get_pr(4).status, "merged")
+
+            # Verify installation token was fetched ONLY ONCE (cached across review + merge!)
+            token_fetches = [c for c in api_calls if c[1].endswith("/access_tokens")]
+            self.assertEqual(len(token_fetches), 1)
+            self.assertIn(("DELETE", "/repos/LukeNcCode/DeskPad/git/refs/heads/docs/issue-3-arch-ci"), api_calls)
+
 
 if __name__ == "__main__":
     unittest.main()

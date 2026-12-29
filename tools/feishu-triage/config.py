@@ -74,6 +74,10 @@ class BridgeConfig:
     codex_webhook_url: str = ""
     antigravity_inbox_poll_sec: int = 0
     github_reviewer_login: str = ""
+    github_app_id: str = ""
+    github_app_private_key_path: str = ""
+    github_app_installation_id: str = ""
+    github_app_bot_login: str = ""
 
     @classmethod
     def load(cls, env_file: Path | None = None) -> "BridgeConfig":
@@ -130,10 +134,27 @@ class BridgeConfig:
             codex_webhook_url=os.environ.get("CODEX_WEBHOOK_URL", "").strip(),
             antigravity_inbox_poll_sec=ag_poll_sec,
             github_reviewer_login=os.environ.get("GITHUB_REVIEWER_LOGIN", "").strip(),
+            github_app_id=os.environ.get("GITHUB_APP_ID", "").strip(),
+            github_app_private_key_path=os.path.expandvars(
+                os.environ.get("GITHUB_APP_PRIVATE_KEY_PATH", "").strip()
+            ),
+            github_app_installation_id=os.environ.get("GITHUB_APP_INSTALLATION_ID", "").strip(),
+            github_app_bot_login=os.environ.get("GITHUB_APP_BOT_LOGIN", "").strip(),
+        )
+
+    def has_github_app(self) -> bool:
+        """Returns True when a dedicated GitHub App Bot (App ID + PEM private key) is configured."""
+        return bool(
+            self.github_app_id
+            and self.github_app_private_key_path
+            and Path(self.github_app_private_key_path).is_file()
         )
 
     def effective_github_reviewer_login(self) -> str:
-        """Returns the GitHub account used to post PR reviews (defaults to repo owner)."""
+        """Returns the GitHub identity used to post PR reviews (App Bot if configured, else repo owner)."""
+        if self.has_github_app():
+            bot = self.github_app_bot_login.strip().lstrip("@")
+            return bot or "deskpad-reviewer[bot]"
         if self.github_reviewer_login:
             return self.github_reviewer_login.strip().lstrip("@")
         if "/" in self.github_repo:
