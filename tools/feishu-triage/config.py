@@ -73,6 +73,7 @@ class BridgeConfig:
     enable_local_antigravity_dev: bool = True
     codex_webhook_url: str = ""
     antigravity_inbox_poll_sec: int = 0
+    github_reviewer_login: str = ""
 
     @classmethod
     def load(cls, env_file: Path | None = None) -> "BridgeConfig":
@@ -128,7 +129,16 @@ class BridgeConfig:
             not in ("0", "false", "no"),
             codex_webhook_url=os.environ.get("CODEX_WEBHOOK_URL", "").strip(),
             antigravity_inbox_poll_sec=ag_poll_sec,
+            github_reviewer_login=os.environ.get("GITHUB_REVIEWER_LOGIN", "").strip(),
         )
+
+    def effective_github_reviewer_login(self) -> str:
+        """Returns the GitHub account used to post PR reviews (defaults to repo owner)."""
+        if self.github_reviewer_login:
+            return self.github_reviewer_login.strip().lstrip("@")
+        if "/" in self.github_repo:
+            return self.github_repo.split("/", 1)[0].strip().lstrip("@")
+        return ""
 
     def is_approver(self, open_id: str | None) -> bool:
         """Fail-closed authorization: empty whitelist ALWAYS denies button actions."""

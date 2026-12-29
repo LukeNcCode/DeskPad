@@ -489,12 +489,24 @@ def build_pr_reviewing_card(record: PrReviewRecord, triggered_by: str = "") -> d
     }
 
 
-def build_pr_review_result_card(record: PrReviewRecord) -> dict[str, Any]:
+def is_self_authored_pr(record: PrReviewRecord, reviewer_login: str = "") -> bool:
+    """Returns True when the PR author matches the GitHub reviewer account (defaulting to repo owner)."""
+    author = (record.author or "").strip().lstrip("@").lower()
+    if not author or author == "unknown":
+        return False
+    reviewer = (reviewer_login or "").strip().lstrip("@").lower()
+    if not reviewer and "/" in (record.repo or ""):
+        reviewer = record.repo.split("/", 1)[0].strip().lstrip("@").lower()
+    return bool(reviewer) and author == reviewer
+
+
+def build_pr_review_result_card(record: PrReviewRecord, *, reviewer_login: str = "") -> dict[str, Any]:
     review = record.review or {}
     verdict = str(review.get("verdict", "comment"))
     template, verdict_label = _PR_VERDICT_BADGES.get(verdict, ("indigo", "💬 评论建议"))
     ci_label = _CI_LABELS.get(str(review.get("ci_status", "unknown")), "❔ 未知")
     risk_level = str(review.get("risk_level", "low")).upper()
+    self_pr = is_self_authored_pr(record, reviewer_login)
 
     checklist_lines: list[str] = []
     for c in review.get("checklist") or []:
@@ -516,6 +528,104 @@ def build_pr_review_result_card(record: PrReviewRecord) -> dict[str, Any]:
     if len(draft_preview) > 500:
         draft_preview = draft_preview[:497] + "..."
 
+    open_pr_btn = (
+        [
+            {
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": "🌐 打开 GitHub PR"},
+                "type": "default",
+                "url": record.html_url,
+            }
+        ]
+        if record.html_url
+        else []
+    )
+
+    if self_pr:
+        action_rows = [
+            {
+                "tag": "action",
+                "actions": [
+                    {
+                        "tag": "button",
+                        "text": {"tag": "plain_text", "content": "💬 仅发评论"},
+                        "type": "primary" if verdict != "approve" else "default",
+                        "value": {"action": "publish_pr_review", "pr_number": record.pr_number, "event": "COMMENT"},
+                    },
+                    {
+                        "tag": "button",
+                        "text": {"tag": "plain_text", "content": "🚀 Squash 合并 PR"},
+                        "type": "primary" if verdict == "approve" else "default",
+                        "value": {"action": "merge_pr", "pr_number": record.pr_number, "method": "squash"},
+                    },
+                ],
+            },
+            {
+                "tag": "action",
+                "actions": [
+                    {
+                        "tag": "button",
+                        "text": {"tag": "plain_text", "content": "🚫 不发布到 GitHub"},
+                        "type": "default",
+                        "value": {"action": "dismiss_pr_review", "pr_number": record.pr_number},
+                    },
+                    *open_pr_btn,
+                ],
+            },
+        ]
+        note_text = (
+            f"注：检测到本 PR 由当前仓库账号（@{record.author}）创建，GitHub 不允许对本人 PR 点 Approve / 退回修改，已自动隐藏不可用按钮。"
+        )
+    else:
+        action_rows = [
+            {
+                "tag": "action",
+                "actions": [
+                    {
+                        "tag": "button",
+                        "text": {"tag": "plain_text", "content": "✅ 发布 Approve"},
+                        "type": "primary" if verdict == "approve" else "default",
+                        "value": {"action": "publish_pr_review", "pr_number": record.pr_number, "event": "APPROVE"},
+                    },
+                    {
+                        "tag": "button",
+                        "text": {"tag": "plain_text", "content": "💬 仅发评论"},
+                        "type": "primary" if verdict == "comment" else "default",
+                        "value": {"action": "publish_pr_review", "pr_number": record.pr_number, "event": "COMMENT"},
+                    },
+                    {
+                        "tag": "button",
+                        "text": {"tag": "plain_text", "content": "🟠 退回修改"},
+                        "type": "danger" if verdict == "request_changes" else "default",
+                        "value": {
+                            "action": "publish_pr_review",
+                            "pr_number": record.pr_number,
+                            "event": "REQUEST_CHANGES",
+                        },
+                    },
+                ],
+            },
+            {
+                "tag": "action",
+                "actions": [
+                    {
+                        "tag": "button",
+                        "text": {"tag": "plain_text", "content": "🚀 Squash 合并 PR"},
+                        "type": "primary" if verdict == "approve" else "default",
+                        "value": {"action": "merge_pr", "pr_number": record.pr_number, "method": "squash"},
+                    },
+                    {
+                        "tag": "button",
+                        "text": {"tag": "plain_text", "content": "🚫 不发布到 GitHub"},
+                        "type": "default",
+                        "value": {"action": "dismiss_pr_review", "pr_number": record.pr_number},
+                    },
+                    *open_pr_btn,
+                ],
+            },
+        ]
+        note_text = "注：点击按钮后由本机 Antigravity 经已认证 GitHub CLI 执行写入，未经人工点击绝不自动评论或合并。"
+
     branch_part = f" · **分支**：`{record.head_ref}` → `{record.base_ref}`" if record.head_ref else ""
     elements: list[dict[str, Any]] = [
         {
@@ -533,64 +643,13 @@ def build_pr_review_result_card(record: PrReviewRecord) -> dict[str, Any]:
         {"tag": "markdown", "content": f"**问题与建议清单**：\n{findings_md}"},
         {"tag": "hr"},
         {"tag": "markdown", "content": f"**拟发 GitHub 评语预览**：\n{draft_preview}"},
-        {
-            "tag": "action",
-            "actions": [
-                {
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "✅ 发布 Approve"},
-                    "type": "primary" if verdict == "approve" else "default",
-                    "value": {"action": "publish_pr_review", "pr_number": record.pr_number, "event": "APPROVE"},
-                },
-                {
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "💬 仅发评论"},
-                    "type": "primary" if verdict == "comment" else "default",
-                    "value": {"action": "publish_pr_review", "pr_number": record.pr_number, "event": "COMMENT"},
-                },
-                {
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "🟠 退回修改"},
-                    "type": "danger" if verdict == "request_changes" else "default",
-                    "value": {"action": "publish_pr_review", "pr_number": record.pr_number, "event": "REQUEST_CHANGES"},
-                },
-            ],
-        },
-        {
-            "tag": "action",
-            "actions": [
-                {
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "🚀 Squash 合并 PR"},
-                    "type": "primary",
-                    "value": {"action": "merge_pr", "pr_number": record.pr_number, "method": "squash"},
-                },
-                {
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "🚫 不发布到 GitHub"},
-                    "type": "default",
-                    "value": {"action": "dismiss_pr_review", "pr_number": record.pr_number},
-                },
-                *(
-                    [
-                        {
-                            "tag": "button",
-                            "text": {"tag": "plain_text", "content": "🌐 打开 GitHub PR"},
-                            "type": "default",
-                            "url": record.html_url,
-                        }
-                    ]
-                    if record.html_url
-                    else []
-                ),
-            ],
-        },
+        *action_rows,
         {
             "tag": "note",
             "elements": [
                 {
                     "tag": "plain_text",
-                    "content": "注：GitHub 不允许对自己的 PR 点 Approve（本人 PR 可选「仅发评论」或「Squash 合并」）；协作者 PR 支持全部操作。",
+                    "content": note_text,
                 }
             ],
         },
@@ -613,6 +672,7 @@ def build_pr_action_done_card(
     result_url: str = "",
     detail: str = "",
     is_error: bool = False,
+    reviewer_login: str = "",
 ) -> dict[str, Any]:
     actor = f"<at id={operator_id}></at>" if operator_id else "管理员"
     link = result_url or record.published_url or record.html_url
@@ -629,20 +689,164 @@ def build_pr_action_done_card(
     if detail:
         lines.append(f"\n{detail[:1000]}")
     elements: list[dict[str, Any]] = [{"tag": "markdown", "content": "\n".join(lines)}]
-    if link:
-        elements.append(
+
+    open_btn = (
+        [
             {
-                "tag": "action",
-                "actions": [
-                    {
-                        "tag": "button",
-                        "text": {"tag": "plain_text", "content": "🌐 查看 GitHub PR"},
-                        "type": "primary" if not is_error else "default",
-                        "url": link,
-                    }
-                ],
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": "🌐 查看 GitHub PR"},
+                "type": "default" if (is_error or record.status == "published") else "primary",
+                "url": link,
             }
-        )
+        ]
+        if link
+        else []
+    )
+
+    if is_error:
+        self_pr = is_self_authored_pr(record, reviewer_login)
+        last_act = (record.last_action or "").strip().lower()
+        retry_review_btn = {
+            "tag": "button",
+            "text": {"tag": "plain_text", "content": "🔄 重新审核 PR"},
+            "type": "default" if record.review else "primary",
+            "value": {
+                "action": "start_pr_review",
+                "pr_number": record.pr_number,
+                "repo": record.repo,
+                "head_sha": record.head_sha,
+            },
+        }
+        if record.review and record.status != "merged":
+            dismiss_btn = {
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": "🚫 不发布到 GitHub"},
+                "type": "default",
+                "value": {"action": "dismiss_pr_review", "pr_number": record.pr_number},
+            }
+            merge_btn = {
+                "tag": "button",
+                "text": {
+                    "tag": "plain_text",
+                    "content": "🔁 重试 Squash 合并" if last_act == "merge" else "🚀 Squash 合并 PR",
+                },
+                "type": "primary" if last_act == "merge" else "default",
+                "value": {"action": "merge_pr", "pr_number": record.pr_number, "method": "squash"},
+            }
+            if self_pr:
+                elements.append(
+                    {
+                        "tag": "action",
+                        "actions": [
+                            {
+                                "tag": "button",
+                                "text": {
+                                    "tag": "plain_text",
+                                    "content": "🔁 重试评论" if last_act == "comment" else "💬 仅发评论",
+                                },
+                                "type": "primary" if last_act != "merge" else "default",
+                                "value": {
+                                    "action": "publish_pr_review",
+                                    "pr_number": record.pr_number,
+                                    "event": "COMMENT",
+                                },
+                            },
+                            merge_btn,
+                        ],
+                    }
+                )
+                elements.append(
+                    {
+                        "tag": "action",
+                        "actions": [retry_review_btn, dismiss_btn, *open_btn],
+                    }
+                )
+            else:
+                elements.append(
+                    {
+                        "tag": "action",
+                        "actions": [
+                            {
+                                "tag": "button",
+                                "text": {
+                                    "tag": "plain_text",
+                                    "content": "🔁 重试 Approve" if last_act == "approve" else "✅ 发布 Approve",
+                                },
+                                "type": "primary" if last_act == "approve" else "default",
+                                "value": {
+                                    "action": "publish_pr_review",
+                                    "pr_number": record.pr_number,
+                                    "event": "APPROVE",
+                                },
+                            },
+                            {
+                                "tag": "button",
+                                "text": {
+                                    "tag": "plain_text",
+                                    "content": "🔁 重试评论" if last_act == "comment" else "💬 仅发评论",
+                                },
+                                "type": "primary" if last_act == "comment" else "default",
+                                "value": {
+                                    "action": "publish_pr_review",
+                                    "pr_number": record.pr_number,
+                                    "event": "COMMENT",
+                                },
+                            },
+                            {
+                                "tag": "button",
+                                "text": {
+                                    "tag": "plain_text",
+                                    "content": "🔁 重试退回修改" if last_act == "request_changes" else "🟠 退回修改",
+                                },
+                                "type": "danger" if last_act == "request_changes" else "default",
+                                "value": {
+                                    "action": "publish_pr_review",
+                                    "pr_number": record.pr_number,
+                                    "event": "REQUEST_CHANGES",
+                                },
+                            },
+                        ],
+                    }
+                )
+                elements.append(
+                    {
+                        "tag": "action",
+                        "actions": [merge_btn, retry_review_btn, dismiss_btn, *open_btn],
+                    }
+                )
+            elements.append(
+                {
+                    "tag": "note",
+                    "elements": [
+                        {
+                            "tag": "plain_text",
+                            "content": "可直接点击上方回退按钮重试、改发评论、合并或重新审核，无需重新在群里 @机器人 审PR。",
+                        }
+                    ],
+                }
+            )
+        else:
+            elements.append(
+                {
+                    "tag": "action",
+                    "actions": [retry_review_btn, *open_btn],
+                }
+            )
+    else:
+        done_actions: list[dict[str, Any]] = []
+        if record.status == "published":
+            done_actions.append(
+                {
+                    "tag": "button",
+                    "text": {"tag": "plain_text", "content": "🚀 Squash 合并 PR"},
+                    "type": "primary",
+                    "value": {"action": "merge_pr", "pr_number": record.pr_number, "method": "squash"},
+                }
+            )
+        done_actions.extend(open_btn)
+        if done_actions:
+            elements.append({"tag": "action", "actions": done_actions})
+
     return {
         "config": {"wide_screen_mode": True},
         "header": {"template": template, "title": {"tag": "plain_text", "content": header}},

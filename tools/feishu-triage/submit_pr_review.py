@@ -58,7 +58,7 @@ def submit_pr_review_report(
         base_ref=base_ref,
         head_sha=head_sha,
     )
-    card = build_pr_review_result_card(rec)
+    card = build_pr_review_result_card(rec, reviewer_login=cfg.effective_github_reviewer_login())
 
     client = feishu_client
     if client is None and cfg.feishu_app_id and cfg.feishu_app_secret:
@@ -119,6 +119,7 @@ def report_pr_action_result(
         result_url=result_url,
         detail=message,
         is_error=is_error,
+        reviewer_login=cfg.effective_github_reviewer_login(),
     )
 
     client = feishu_client
@@ -134,6 +135,9 @@ def report_pr_action_result(
         except Exception:
             pass
     msg_id = client.send_card(cfg.feishu_chat_id, card)
+    if msg_id:
+        rec.card_message_id = msg_id
+        store.upsert_pr(rec)
     return rec, msg_id
 
 

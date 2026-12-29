@@ -614,6 +614,185 @@ class TestStateMachineAndBridgeSecurity(unittest.TestCase):
                 self.assertIn("--squash --delete-branch", p_act)
                 self.assertIn("--report-action merge", p_act)
 
+    def test_self_authored_pr_hides_invalid_buttons_and_error_card_has_fallbacks(self) -> None:
+        import submit_pr_review
+        from cards import build_pr_action_done_card, build_pr_review_result_card, is_self_authored_pr
+        from state import PrReviewRecord
+
+        def _extract_action_values(card: dict) -> list[dict]:
+            vals = []
+            for el in card.get("elements", []):
+                if el.get("tag") == "action":
+                    for act in el.get("actions", []):
+                        if isinstance(act.get("value"), dict):
+                            vals.append(act["value"])
+            return vals
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_cfg(Path(td), approvers=frozenset({"ou_admin_1"}))
+            store = TriageStateStore(Path(td))
+            fake_feishu = mock.MagicMock()
+            fake_feishu.send_card.return_value = "om_err_card_1"
+            ctrl = TriageBridgeController(cfg, store, feishu=fake_feishu)
+
+            # 1. Self-authored PR (owner LukeNcCode, case-insensitive)
+            self_rec = store.save_pr_review(
+                10,
+                {
+                    "verdict": "approve",
+                    "risk_level": "low",
+                    "ci_status": "pass",
+                    "summary": "Self PR looks clean.",
+                    "github_review_body": "LGTM",
+                },
+                repo="LukeNcCode/DeskPad",
+                title="fix: self PR",
+                author="lukenccode",
+                head_ref="fix/self",
+            )
+            self.assertTrue(is_self_authored_pr(self_rec, cfg.effective_github_reviewer_login()))
+            self_card = build_pr_review_result_card(self_rec, reviewer_login=cfg.effective_github_reviewer_login())
+            self_vals = _extract_action_values(self_card)
+            self_events = {v.get("event") for v in self_vals if v.get("action") == "publish_pr_review"}
+            self.assertEqual(self_events, {"COMMENT"})
+            self.assertTrue(any(v.get("action") == "merge_pr" for v in self_vals))
+            self.assertTrue(any(v.get("action") == "dismiss_pr_review" for v in self_vals))
+
+            # Guard against stale cards: clicking APPROVE / REQUEST_CHANGES on self PR is blocked cleanly
+            for blocked_event in ("APPROVE", "REQUEST_CHANGES"):
+                r_block = ctrl.handle_card_action(
+                    "ou_admin_1",
+                    {"action": "publish_pr_review", "pr_number": 10, "event": blocked_event},
+                    async_workers=False,
+                )
+                self.assertEqual(r_block["toast"]["type"], "warning")
+                self.assertIn("card", r_block)
+                refreshed_vals = _extract_action_values(r_block["card"]["data"])
+                self.assertEqual(
+                    {v.get("event") for v in refreshed_vals if v.get("action") == "publish_pr_review"},
+                    {"COMMENT"},
+                )
+                self.assertEqual(store.get_pr(10).status, "awaiting_confirm")
+
+            # Merge attempt fails -> orange card MUST include fallback buttons without APPROVE/REQUEST_CHANGES
+            r_merge = ctrl.handle_card_action(
+                "ou_admin_1",
+                {"action": "merge_pr", "pr_number": 10, "method": "squash"},
+                async_workers=False,
+            )
+            self.assertEqual(r_merge["toast"]["type"], "success")
+            failed_rec, err_mid = submit_pr_review.report_pr_action_result(
+                cfg,
+                store,
+                10,
+                action="failed",
+                result_url=self_rec.html_url,
+                message="Merge conflict on main",
+                feishu_client=fake_feishu,
+            )
+            self.assertEqual(err_mid, "om_err_card_1")
+            self.assertEqual(failed_rec.status, "awaiting_confirm")
+            self.assertEqual(store.get_pr(10).card_message_id, "om_err_card_1")
+            sent_err_card = fake_feishu.send_card.call_args[0][1]
+            self.assertEqual(sent_err_card["header"]["template"], "orange")
+            err_vals = _extract_action_values(sent_err_card)
+            self.assertEqual(
+                {v.get("event") for v in err_vals if v.get("action") == "publish_pr_review"},
+                {"COMMENT"},
+            )
+            self.assertTrue(any(v.get("action") == "merge_pr" for v in err_vals))
+            self.assertTrue(any(v.get("action") == "start_pr_review" for v in err_vals))
+            self.assertTrue(any(v.get("action") == "dismiss_pr_review" for v in err_vals))
+            self.assertIn("重试 Squash 合并", json.dumps(sent_err_card, ensure_ascii=False))
+
+            # Clicking fallback COMMENT button directly from the orange failure card works!
+            r_retry_comment = ctrl.handle_card_action(
+                "ou_admin_1",
+                {"action": "publish_pr_review", "pr_number": 10, "event": "COMMENT"},
+                open_message_id="om_err_card_1",
+                async_workers=False,
+            )
+            self.assertEqual(r_retry_comment["toast"]["type"], "success")
+            self.assertEqual(store.get_pr(10).status, "publishing")
+
+            # 2. Collaborator PR (Han12342) keeps APPROVE, COMMENT, REQUEST_CHANGES on both review & error cards
+            collab_rec = store.save_pr_review(
+                11,
+                {
+                    "verdict": "approve",
+                    "risk_level": "low",
+                    "ci_status": "pass",
+                    "summary": "Collaborator PR looks great.",
+                    "github_review_body": "Approved!",
+                },
+                repo="LukeNcCode/DeskPad",
+                title="test: collaborator PR",
+                author="Han12342",
+                head_ref="test/issue-3-sanitize-branch",
+            )
+            self.assertFalse(is_self_authored_pr(collab_rec, cfg.effective_github_reviewer_login()))
+            collab_card = build_pr_review_result_card(collab_rec, reviewer_login=cfg.effective_github_reviewer_login())
+            collab_vals = _extract_action_values(collab_card)
+            self.assertEqual(
+                {v.get("event") for v in collab_vals if v.get("action") == "publish_pr_review"},
+                {"APPROVE", "COMMENT", "REQUEST_CHANGES"},
+            )
+
+            # Collaborator PR APPROVE click succeeds -> published card offers 1-click Squash merge
+            r_app = ctrl.handle_card_action(
+                "ou_admin_1",
+                {"action": "publish_pr_review", "pr_number": 11, "event": "APPROVE"},
+                async_workers=False,
+            )
+            self.assertEqual(r_app["toast"]["type"], "success")
+            pub_rec, _ = submit_pr_review.report_pr_action_result(
+                cfg,
+                store,
+                11,
+                action="approve",
+                result_url=collab_rec.html_url,
+                message="Approved",
+                feishu_client=fake_feishu,
+            )
+            self.assertEqual(pub_rec.status, "published")
+            pub_card = fake_feishu.send_card.call_args[0][1]
+            self.assertEqual(pub_card["header"]["template"], "green")
+            self.assertTrue(any(v.get("action") == "merge_pr" for v in _extract_action_values(pub_card)))
+
+            # Collaborator PR failure card includes all 3 review buttons + merge + re-review
+            collab_err_card = build_pr_action_done_card(
+                collab_rec,
+                action_label="Approve 审核通过",
+                detail="502 Bad Gateway",
+                is_error=True,
+                reviewer_login=cfg.effective_github_reviewer_login(),
+            )
+            collab_err_vals = _extract_action_values(collab_err_card)
+            self.assertEqual(
+                {v.get("event") for v in collab_err_vals if v.get("action") == "publish_pr_review"},
+                {"APPROVE", "COMMENT", "REQUEST_CHANGES"},
+            )
+            self.assertTrue(any(v.get("action") == "merge_pr" for v in collab_err_vals))
+            self.assertTrue(any(v.get("action") == "start_pr_review" for v in collab_err_vals))
+
+            # 3. Failure card before any review report exists -> only offers "重新审核 PR" (no publish/merge)
+            unreviewed = PrReviewRecord(
+                repo="LukeNcCode/DeskPad",
+                pr_number=12,
+                title="PR #12",
+                html_url="https://github.com/LukeNcCode/DeskPad/pull/12",
+                author="Han12342",
+                status="failed",
+            )
+            no_rev_card = build_pr_action_done_card(
+                unreviewed,
+                action_label="触发只读审核",
+                detail="agentapi timeout",
+                is_error=True,
+            )
+            no_rev_vals = _extract_action_values(no_rev_card)
+            self.assertEqual([v.get("action") for v in no_rev_vals], ["start_pr_review"])
+
 
 if __name__ == "__main__":
     unittest.main()

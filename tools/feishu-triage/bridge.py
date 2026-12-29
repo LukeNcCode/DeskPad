@@ -31,8 +31,10 @@ from cards import (
     build_ignored_card,
     build_pr_action_done_card,
     build_pr_ignored_card,
+    build_pr_review_result_card,
     build_pr_reviewing_card,
     build_triaging_card,
+    is_self_authored_pr,
 )
 from config import BridgeConfig
 from dispatcher import (
@@ -524,7 +526,7 @@ class TriageBridgeController:
                 LOG.info("Spawned read-only Antigravity PR review for PR #%d (conv=%s)", pr_number, conv_id)
             except Exception as exc:
                 LOG.exception("Failed spawning Antigravity PR review for PR #%d", pr_number)
-                self.store.try_pr_transition(
+                _, failed_rec = self.store.try_pr_transition(
                     pr_number,
                     {"reviewing"},
                     "failed",
@@ -532,12 +534,33 @@ class TriageBridgeController:
                 )
                 if self.feishu and self.cfg.feishu_chat_id:
                     try:
-                        self.feishu.send_text(
-                            self.cfg.feishu_chat_id,
-                            f"⚠️ PR #{pr_number} 触发只读审核失败：{exc}",
+                        err_rec = failed_rec or PrReviewRecord(
+                            repo=self.cfg.github_repo,
+                            pr_number=pr_number,
+                            title=f"PR #{pr_number}",
+                            html_url=f"https://github.com/{self.cfg.github_repo}/pull/{pr_number}",
+                            head_sha=head_sha,
+                            status="failed",
                         )
+                        err_card = build_pr_action_done_card(
+                            err_rec,
+                            action_label="触发只读审核",
+                            detail=str(exc),
+                            is_error=True,
+                            reviewer_login=self.cfg.effective_github_reviewer_login(),
+                        )
+                        new_mid = self.feishu.send_card(self.cfg.feishu_chat_id, err_card)
+                        if new_mid and failed_rec:
+                            failed_rec.card_message_id = new_mid
+                            self.store.upsert_pr(failed_rec)
                     except Exception:
-                        pass
+                        try:
+                            self.feishu.send_text(
+                                self.cfg.feishu_chat_id,
+                                f"⚠️ PR #{pr_number} 触发只读审核失败：{exc}",
+                            )
+                        except Exception:
+                            pass
 
         threading.Thread(target=_worker, name=f"pr-review-{pr_number}", daemon=True).start()
 
@@ -553,20 +576,36 @@ class TriageBridgeController:
                 )
             except Exception as exc:
                 LOG.exception("Failed spawning Antigravity PR action %s for PR #%d", action_type, rec.pr_number)
-                self.store.try_pr_transition(
+                target_status = "awaiting_confirm" if rec.review else "failed"
+                _, fallback_rec = self.store.try_pr_transition(
                     rec.pr_number,
                     {"publishing"},
-                    "awaiting_confirm",
+                    target_status,
                     error_message=str(exc)[:300],
                 )
                 if self.feishu and self.cfg.feishu_chat_id:
                     try:
-                        self.feishu.send_text(
-                            self.cfg.feishu_chat_id,
-                            f"⚠️ PR #{rec.pr_number} 执行 {action_type} 失败：{exc}",
+                        err_rec = fallback_rec or rec
+                        err_card = build_pr_action_done_card(
+                            err_rec,
+                            action_label=f"执行 {action_type}",
+                            operator_id=operator_open_id,
+                            detail=str(exc),
+                            is_error=True,
+                            reviewer_login=self.cfg.effective_github_reviewer_login(),
                         )
+                        new_mid = self.feishu.send_card(self.cfg.feishu_chat_id, err_card)
+                        if new_mid and fallback_rec:
+                            fallback_rec.card_message_id = new_mid
+                            self.store.upsert_pr(fallback_rec)
                     except Exception:
-                        pass
+                        try:
+                            self.feishu.send_text(
+                                self.cfg.feishu_chat_id,
+                                f"⚠️ PR #{rec.pr_number} 执行 {action_type} 失败：{exc}",
+                            )
+                        except Exception:
+                            pass
 
         threading.Thread(target=_worker, name=f"pr-action-{rec.pr_number}", daemon=True).start()
 
@@ -658,6 +697,18 @@ class TriageBridgeController:
             existing = self.store.get_pr(pr_number)
             if existing is None or not existing.review:
                 return {"toast": {"type": "warning", "content": f"PR #{pr_number} 暂无审核报告，请先触发审核"}}
+            reviewer_login = self.cfg.effective_github_reviewer_login()
+            if event in ("APPROVE", "REQUEST_CHANGES") and is_self_authored_pr(existing, reviewer_login):
+                return {
+                    "toast": {
+                        "type": "warning",
+                        "content": f"GitHub 不允许对本人（@{existing.author}）的 PR 执行 {event}，已刷新为可用按钮",
+                    },
+                    "card": {
+                        "type": "raw",
+                        "data": build_pr_review_result_card(existing, reviewer_login=reviewer_login),
+                    },
+                }
             ok, rec = self.store.try_pr_transition(
                 pr_number,
                 {"awaiting_confirm", "published"},
