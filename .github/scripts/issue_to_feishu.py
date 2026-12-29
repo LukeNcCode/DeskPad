@@ -19,6 +19,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -88,6 +89,26 @@ def _load_issue_payload() -> tuple[str, dict[str, Any]]:
     return repo, issue
 
 
+_CARD_BODY_MAX_CHARS = 3500
+_ITEM_HEADING_RE = re.compile(
+    r"^\s*(?:#{1,4}\s+.+|(?:\d{1,2}|QA-\d{1,2})[\.、:：\)]\s+.+)$"
+)
+
+
+def _extract_outline_lines(clean_body: str, max_items: int = 24) -> list[str]:
+    outline: list[str] = []
+    for raw_line in clean_body.splitlines():
+        line = raw_line.strip()
+        if not line or len(line) < 4:
+            continue
+        if _ITEM_HEADING_RE.match(line):
+            cleaned = re.sub(r"^#{1,4}\s+", "", line).strip()
+            outline.append(cleaned[:90])
+            if len(outline) >= max_items:
+                break
+    return outline
+
+
 def build_feishu_incoming_card(
     repo: str,
     issue_number: int,
@@ -123,7 +144,20 @@ def build_feishu_incoming_card(
     flags_line = f"\n**检测标签**：`{', '.join(risk.flags)}`" if risk.flags else ""
     labels_line = f"`{'`, `'.join(labels)}`" if labels else "无"
 
-    preview_body = clean_body if len(clean_body) <= 700 else clean_body[:700].rstrip() + "\n...(已截断)"
+    if len(clean_body) <= _CARD_BODY_MAX_CHARS:
+        body_section = f"**净化后完整正文（纯数据，已清除隐藏注释与非法 @）**：\n{clean_body}"
+    else:
+        outline = _extract_outline_lines(clean_body)
+        outline_block = ""
+        if outline:
+            outline_md = "\n".join(f"- {item}" for item in outline)
+            outline_block = f"**📑 超长正文自动目录（共 {len(clean_body)} 字，AI 核对将读取完整全文）**：\n{outline_md}\n\n"
+        preview = clean_body[:2400].rstrip()
+        body_section = (
+            f"{outline_block}"
+            f"**正文节选（前 2400 字，点击下方「🌐 查看原 Issue」可看完整版）**：\n{preview}\n"
+            f"...\n_（卡片展示因飞书 30KB 限制已折叠剩余 {len(clean_body) - 2400} 字；AI 只读核对时仍会完整读取全部内容）_"
+        )
 
     elements: list[dict[str, Any]] = [
         {
@@ -138,7 +172,7 @@ def build_feishu_incoming_card(
         {"tag": "hr"},
         {
             "tag": "markdown",
-            "content": f"**净化后正文预览（纯数据，已清除隐藏注释与非法 @）**：\n{preview_body}",
+            "content": body_section,
         },
     ]
 

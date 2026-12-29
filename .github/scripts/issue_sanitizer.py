@@ -106,7 +106,7 @@ def _strip_invisible_and_control(text: str) -> tuple[str, bool]:
     return "".join(out), removed
 
 
-def sanitize_untrusted_text(raw: str | None, max_chars: int = 1800) -> tuple[str, list[str]]:
+def sanitize_untrusted_text(raw: str | None, max_chars: int = 32000) -> tuple[str, list[str]]:
     """Sanitizes untrusted GitHub Issue text for safe Feishu display and LLM quoting."""
     if not raw:
         return "", []
@@ -154,10 +154,11 @@ def evaluate_issue_risk(
     raw_body: str | None,
     author_association: str | None,
     user_type: str | None = "User",
+    max_body_chars: int = 32000,
 ) -> tuple[str, str, RiskReport]:
     """Sanitizes title/body and classifies injection risk + quarantine requirement."""
-    clean_title, title_flags = sanitize_untrusted_text(raw_title, max_chars=200)
-    clean_body, body_flags = sanitize_untrusted_text(raw_body, max_chars=1800)
+    clean_title, title_flags = sanitize_untrusted_text(raw_title, max_chars=240)
+    clean_body, body_flags = sanitize_untrusted_text(raw_body, max_chars=max_body_chars)
 
     assoc = (author_association or "NONE").upper()
     is_bot = (user_type or "").lower() == "bot"

@@ -138,6 +138,32 @@ class TestIssueSanitizer(unittest.TestCase):
         self.assertEqual(len(hook_actions), 1)
         self.assertIn("url", hook_actions[0])
 
+    def test_long_multi_item_issue_preserves_full_text_for_ai_and_extracts_card_outline(self) -> None:
+        sections = [
+            f"### QA-{i:02d}: 详细问题标题 {i}\n" + ("复现步骤与现象描述。" * 35)
+            for i in range(1, 20)
+        ]
+        long_body = "\n\n".join(sections)
+        self.assertGreater(len(long_body), 6000)
+
+        clean_title, clean_body, risk = issue_sanitizer.evaluate_issue_risk(
+            "19 项体验报告", long_body, "COLLABORATOR"
+        )
+        # AI triage receives ALL 19 items with zero truncation!
+        self.assertIn("QA-01", clean_body)
+        self.assertIn("QA-19", clean_body)
+        self.assertEqual(risk.level, "low")
+
+        # Feishu card auto-extracts an outline covering QA-01 through QA-19 while staying well below 30KB
+        card = issue_to_feishu.build_feishu_incoming_card(
+            "LukeNcCode/DeskPad", 2, "Han12342", "https://github.com/LukeNcCode/DeskPad/issues/2", ["bug"], clean_title, clean_body, risk, interactive_buttons=True
+        )
+        card_json = json.dumps(card, ensure_ascii=False)
+        self.assertLess(len(card_json.encode("utf-8")), 24000)
+        self.assertIn("QA-01", card_json)
+        self.assertIn("QA-19", card_json)
+        self.assertIn("超长正文自动目录", card_json)
+
 
 class TestStateMachineAndBridgeSecurity(unittest.TestCase):
     def test_branch_name_sanitizer_blocks_main_and_unsafe_refs(self) -> None:
