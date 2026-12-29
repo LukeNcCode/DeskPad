@@ -29,6 +29,42 @@ _INSTALLER_REF_RE = re.compile(r"DeskPad-Setup-[^\s`\"']+\.exe", re.IGNORECASE)
 _FEISHU_AT_RE = re.compile(r"<\s*/?\s*at\b[^>]*>", re.IGNORECASE)
 _MASS_MENTION_RE = re.compile(r"(?i)(?:@all\b|@everyone\b|@here\b|@所有人)")
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069]")
+_MD_LINK_RE = re.compile(r"!?\[([^\]]*)\]\((?:[^()]*|\([^()]*\))*\)")
+
+
+def _strip_markdown_links(text: str) -> str:
+    """Flattens Markdown links/images `[label](url)` into plain `label` to prevent card phishing."""
+    s = text
+    for _ in range(5):
+        updated = _MD_LINK_RE.sub(r"\1", s)
+        if updated == s:
+            break
+        s = updated
+    return s
+
+
+def _detect_newline(raw_bytes: bytes) -> str:
+    """Preserves CRLF vs LF line endings when rewriting repository text files."""
+    crlf = raw_bytes.count(b"\r\n")
+    lf_only = raw_bytes.count(b"\n") - crlf
+    return "\r\n" if crlf > 0 and crlf >= lf_only else "\n"
+
+
+def _read_text_preserving_format(path: Path, *, require_bom: bool = False) -> tuple[str, bool, str]:
+    raw = path.read_bytes()
+    has_bom = raw.startswith(UTF8_BOM)
+    if has_bom:
+        raw = raw[len(UTF8_BOM) :]
+    nl = _detect_newline(raw)
+    text = raw.decode("utf-8").replace("\r\n", "\n")
+    return text, (has_bom or require_bom), nl
+
+
+def _write_text_preserving_format(path: Path, text: str, *, with_bom: bool, newline: str) -> None:
+    payload = text.replace("\n", newline).encode("utf-8")
+    if with_bom:
+        payload = UTF8_BOM + payload
+    path.write_bytes(payload)
 
 
 def sanitize_untrusted_text(raw: str, redact_hashes: bool = False) -> str:
@@ -86,14 +122,14 @@ def compute_next_version(
 
 
 def bump_version_files(repo_root: Path, new_version: str) -> list[str]:
-    """Updates version strings in DeskPad's 4 canonical files while strictly preserving DeskPad.iss UTF-8 BOM."""
+    """Updates version strings in DeskPad's canonical files while preserving line endings and DeskPad.iss UTF-8 BOM."""
     parse_semver(new_version)
     changed: list[str] = []
 
     # 1. crates/deskpad/Cargo.toml (first version line under [package])
     cargo_toml = repo_root / "crates" / "deskpad" / "Cargo.toml"
     if cargo_toml.is_file():
-        text = cargo_toml.read_text(encoding="utf-8")
+        text, with_bom, nl = _read_text_preserving_format(cargo_toml)
         updated, n = re.subn(
             r'^(version\s*=\s*")[^"]+(")',
             rf'\g<1>{new_version}\g<2>',
@@ -103,16 +139,13 @@ def bump_version_files(repo_root: Path, new_version: str) -> list[str]:
         )
         if n == 0:
             raise RuntimeError(f"Could not find package version in {cargo_toml}")
-        cargo_toml.write_text(updated, encoding="utf-8", newline="\n")
+        _write_text_preserving_format(cargo_toml, updated, with_bom=with_bom, newline=nl)
         changed.append("crates/deskpad/Cargo.toml")
 
     # 2. packaging/DeskPad.iss (MUST preserve UTF-8 BOM EF BB BF!)
     iss_file = repo_root / "packaging" / "DeskPad.iss"
     if iss_file.is_file():
-        raw_bytes = iss_file.read_bytes()
-        if raw_bytes.startswith(UTF8_BOM):
-            raw_bytes = raw_bytes[len(UTF8_BOM) :]
-        text = raw_bytes.decode("utf-8")
+        text, with_bom, nl = _read_text_preserving_format(iss_file, require_bom=True)
         updated, n = re.subn(
             r'^(#define\s+MyAppVersion\s+")[^"]+(")',
             rf'\g<1>{new_version}\g<2>',
@@ -122,8 +155,7 @@ def bump_version_files(repo_root: Path, new_version: str) -> list[str]:
         )
         if n == 0:
             raise RuntimeError(f"Could not find MyAppVersion in {iss_file}")
-        out_bytes = UTF8_BOM + updated.encode("utf-8")
-        iss_file.write_bytes(out_bytes)
+        _write_text_preserving_format(iss_file, updated, with_bom=with_bom, newline=nl)
         if not iss_file.read_bytes().startswith(UTF8_BOM):
             raise RuntimeError("UTF-8 BOM verification failed for packaging/DeskPad.iss")
         changed.append("packaging/DeskPad.iss")
@@ -131,7 +163,7 @@ def bump_version_files(repo_root: Path, new_version: str) -> list[str]:
     # 3. packaging/AppxManifest.xml (strictly anchored to `<Identity ... Version="X.Y.Z.0">`)
     appx = repo_root / "packaging" / "AppxManifest.xml"
     if appx.is_file():
-        text = appx.read_text(encoding="utf-8")
+        text, with_bom, nl = _read_text_preserving_format(appx)
         updated, n = re.subn(
             r'(<Identity\b[^>]*\bVersion=")\d+\.\d+\.\d+\.\d+(")',
             rf'\g<1>{new_version}.0\g<2>',
@@ -140,13 +172,13 @@ def bump_version_files(repo_root: Path, new_version: str) -> list[str]:
             flags=re.DOTALL,
         )
         if n > 0:
-            appx.write_text(updated, encoding="utf-8", newline="\n")
+            _write_text_preserving_format(appx, updated, with_bom=with_bom, newline=nl)
             changed.append("packaging/AppxManifest.xml")
 
     # 4. README.md (title `(vX.Y.Z)` and installer `dist\DeskPad-Setup-X.Y.Z.exe`)
     readme = repo_root / "README.md"
     if readme.is_file():
-        text = readme.read_text(encoding="utf-8")
+        text, with_bom, nl = _read_text_preserving_format(readme)
         updated = re.sub(r"\(v\d+\.\d+\.\d+\)", f"(v{new_version})", text, count=1)
         updated = re.sub(
             r"DeskPad-Setup-\d+\.\d+\.\d+\.exe",
@@ -154,8 +186,22 @@ def bump_version_files(repo_root: Path, new_version: str) -> list[str]:
             updated,
         )
         if updated != text:
-            readme.write_text(updated, encoding="utf-8", newline="\n")
+            _write_text_preserving_format(readme, updated, with_bom=with_bom, newline=nl)
             changed.append("README.md")
+
+    # 5. docs/ARCHITECTURE.md (deskpad crate version row)
+    arch_doc = repo_root / "docs" / "ARCHITECTURE.md"
+    if arch_doc.is_file():
+        text, with_bom, nl = _read_text_preserving_format(arch_doc)
+        updated, n = re.subn(
+            r"(\|\s*\[`deskpad`\]\(\.\./crates/deskpad/Cargo\.toml\)\s*\|\s*`)\d+\.\d+\.\d+(`\s*\|)",
+            rf"\g<1>{new_version}\g<2>",
+            text,
+            count=1,
+        )
+        if n > 0 and updated != text:
+            _write_text_preserving_format(arch_doc, updated, with_bom=with_bom, newline=nl)
+            changed.append("docs/ARCHITECTURE.md")
 
     return changed
 
@@ -176,16 +222,20 @@ def _git(repo_root: Path, *args: str) -> str:
     return res.stdout
 
 
-def detect_latest_semver_tag(repo_root: Path) -> str:
-    """Returns the latest `vX.Y.Z` tag in git history, or falls back to `crates/deskpad/Cargo.toml`."""
+def list_semver_tags(repo_root: Path) -> list[str]:
+    """Lists `vX.Y.Z` tags in descending version order."""
     try:
         out = _git(repo_root, "tag", "--list", "v*", "--sort=-v:refname")
-        for line in out.splitlines():
-            tag = line.strip()
-            if SEMVER_RE.match(tag):
-                return tag
+        return [line.strip() for line in out.splitlines() if SEMVER_RE.match(line.strip())]
     except Exception:
-        pass
+        return []
+
+
+def detect_latest_semver_tag(repo_root: Path) -> str:
+    """Returns the latest `vX.Y.Z` tag in git history, or falls back to `crates/deskpad/Cargo.toml`."""
+    tags = list_semver_tags(repo_root)
+    if tags:
+        return tags[0]
     cargo_toml = repo_root / "crates" / "deskpad" / "Cargo.toml"
     if cargo_toml.is_file():
         m = re.search(r'^version\s*=\s*"(\d+\.\d+\.\d+)"', cargo_toml.read_text(encoding="utf-8"), re.MULTILINE)
@@ -194,16 +244,25 @@ def detect_latest_semver_tag(repo_root: Path) -> str:
     return "v0.0.0"
 
 
-def collect_commits_since_tag(repo_root: Path, prev_tag: str) -> list[dict[str, str]]:
-    """Collects non-merge commits on HEAD since `prev_tag` (fails loudly if git history is incomplete)."""
+def detect_previous_semver_tag_before(repo_root: Path, target_tag: str) -> str:
+    """Returns the highest `vX.Y.Z` tag strictly older than `target_tag`, or empty string."""
+    target_ver = parse_semver(target_tag)
+    for tag in list_semver_tags(repo_root):
+        if parse_semver(tag) < target_ver:
+            return tag
+    return ""
+
+
+def collect_commits_between_refs(repo_root: Path, prev_tag: str, end_ref: str) -> list[dict[str, str]]:
+    """Collects non-merge commits in `prev_tag..end_ref` (fails loudly if `prev_tag` is missing)."""
     if prev_tag:
         # Verify prev_tag exists before running range log (avoids silent shallow-clone fallback!)
         existing = set(_git(repo_root, "tag", "--list", prev_tag).splitlines())
         if prev_tag not in existing:
             raise RuntimeError(f"Previous release tag {prev_tag!r} not found in git tags (ensure fetch-depth: 0).")
-        rev_range = f"{prev_tag}..HEAD"
+        rev_range = f"{prev_tag}..{end_ref}"
     else:
-        rev_range = "HEAD"
+        rev_range = end_ref
     raw = _git(repo_root, "log", "--no-merges", rev_range, "--format=%H%x1f%an%x1f%ae%x1f%s%x1e")
 
     commits: list[dict[str, str]] = []
@@ -224,6 +283,83 @@ def collect_commits_since_tag(repo_root: Path, prev_tag: str) -> list[dict[str, 
             }
         )
     return commits
+
+
+def collect_commits_since_tag(repo_root: Path, prev_tag: str) -> list[dict[str, str]]:
+    """Collects non-merge commits on HEAD since `prev_tag`."""
+    return collect_commits_between_refs(repo_root, prev_tag, "HEAD")
+
+
+def plan_release(
+    repo_root: Path,
+    *,
+    repo: str,
+    override_version: str = "",
+    resume_existing_tag: bool = False,
+    github_token: str = "",
+) -> dict[str, Any]:
+    """Plans a new release or resumes publishing an already-pushed tag."""
+    ov = str(override_version or "").strip()
+    if resume_existing_tag:
+        if not ov:
+            raise ValueError("--resume-existing-tag requires an explicit --version (e.g. v4.11.0).")
+        maj, min_, pat = parse_semver(ov)
+        next_ver = f"{maj}.{min_}.{pat}"
+        tag = f"v{next_ver}"
+        existing_tags = set(_git(repo_root, "tag", "--list", tag).splitlines())
+        if tag not in existing_tags:
+            raise ValueError(f"Cannot resume: release tag {tag} does not exist in git history.")
+        prev_tag = detect_previous_semver_tag_before(repo_root, tag)
+        commits = collect_commits_between_refs(repo_root, prev_tag, tag)
+        enrich_github_logins(repo, commits, github_token)
+        return {
+            "repo": repo,
+            "prev_tag": prev_tag,
+            "version": next_ver,
+            "tag": tag,
+            "bump_kind": "resume",
+            "resumed": True,
+            "changed_files": [],
+            "commits": commits,
+        }
+
+    prev_tag = detect_latest_semver_tag(repo_root)
+    commits = collect_commits_since_tag(repo_root, prev_tag)
+    if not ov and not commits:
+        raise ValueError(
+            f"No new commits found since {prev_tag}; refusing to bump an empty release version. "
+            "Pass --version explicitly to override."
+        )
+    if ov:
+        ov_maj, ov_min, ov_pat = parse_semver(ov)
+        ov_tag = f"v{ov_maj}.{ov_min}.{ov_pat}"
+        existing_tags = set(_git(repo_root, "tag", "--list", ov_tag).splitlines())
+        if ov_tag in existing_tags:
+            raise ValueError(
+                f"Release tag {ov_tag} already exists; specify a newer version or re-run with "
+                "--resume-existing-tag to retry publishing the existing tag."
+            )
+    subjects = [c["subject"] for c in commits]
+    next_ver, bump_kind = compute_next_version(prev_tag, subjects, override_version=ov)
+    tag = f"v{next_ver}"
+    existing_tags = set(_git(repo_root, "tag", "--list", tag).splitlines())
+    if tag in existing_tags:
+        raise ValueError(
+            f"Release tag {tag} already exists; specify a newer version or re-run with "
+            "--resume-existing-tag to retry publishing the existing tag."
+        )
+    enrich_github_logins(repo, commits, github_token)
+    changed = bump_version_files(repo_root, next_ver)
+    return {
+        "repo": repo,
+        "prev_tag": prev_tag,
+        "version": next_ver,
+        "tag": tag,
+        "bump_kind": bump_kind,
+        "resumed": False,
+        "changed_files": changed,
+        "commits": commits,
+    }
 
 
 def enrich_github_logins(repo: str, commits: list[dict[str, str]], github_token: str) -> None:
@@ -318,7 +454,7 @@ def build_release_notes(
         formatted = _format_commit_bullet(c)
         if formatted is None:
             continue
-        login = str(c.get("github_login") or "").strip()
+        login = sanitize_untrusted_text(str(c.get("github_login") or ""))
         if login and login.lower() not in seen_logins:
             seen_logins.add(login.lower())
             contributors.append(login)
@@ -428,7 +564,12 @@ def send_release_feishu_card(
         print("Feishu secrets not configured; skipping release notification.", file=sys.stderr)
         return
 
-    bump_labels = {"minor": "次版本升级 (feat)", "patch": "修订版本升级 (fix/perf)", "manual": "手动指定版本"}
+    bump_labels = {
+        "minor": "次版本升级 (feat)",
+        "patch": "修订版本升级 (fix/perf)",
+        "manual": "手动指定版本",
+        "resume": "断点续传重试发布",
+    }
     bump_label = bump_labels.get(bump_kind, bump_kind)
     safe_trigger = sanitize_untrusted_text(triggered_by or "GitHub Actions")[:120]
 
@@ -459,7 +600,7 @@ def send_release_feishu_card(
             ],
         }
     else:
-        preview_clean = re.sub(r"`", "", sanitize_untrusted_text(notes_preview)).strip()
+        preview_clean = re.sub(r"`", "", _strip_markdown_links(sanitize_untrusted_text(notes_preview))).strip()
         if len(preview_clean) > 900:
             preview_clean = preview_clean[:897] + "..."
         actions = [
@@ -527,6 +668,11 @@ def main() -> int:
     parser.add_argument("--repo-root", type=Path, default=Path.cwd())
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", "LukeNcCode/DeskPad"))
     parser.add_argument("--version", default="", help="Optional manual version override (e.g. v4.11.0)")
+    parser.add_argument(
+        "--resume-existing-tag",
+        action="store_true",
+        help="Resume publishing an already-pushed tag specified by --version (skips version bump/tag creation)",
+    )
     parser.add_argument("--meta-file", type=Path, default=Path("release_meta.json"))
     parser.add_argument("--notes-file", type=Path, default=Path("release_notes.md"))
     parser.add_argument("--installer", type=Path, default=None)
@@ -541,36 +687,31 @@ def main() -> int:
     gh_token = (os.environ.get("GITHUB_TOKEN") or "").strip()
 
     if args.mode == "plan":
-        prev_tag = detect_latest_semver_tag(repo_root)
-        commits = collect_commits_since_tag(repo_root, prev_tag)
-        enrich_github_logins(args.repo, commits, gh_token)
-        subjects = [c["subject"] for c in commits]
-        next_ver, bump_kind = compute_next_version(prev_tag, subjects, override_version=args.version)
-        tag = f"v{next_ver}"
-        existing_tags = set(_git(repo_root, "tag", "--list", tag).splitlines())
-        if tag in existing_tags:
-            raise SystemExit(f"Release tag {tag} already exists; specify a newer version.")
-        changed = bump_version_files(repo_root, next_ver)
-        meta = {
-            "repo": args.repo,
-            "prev_tag": prev_tag,
-            "version": next_ver,
-            "tag": tag,
-            "bump_kind": bump_kind,
-            "changed_files": changed,
-            "commits": commits,
-        }
+        try:
+            meta = plan_release(
+                repo_root,
+                repo=args.repo,
+                override_version=args.version,
+                resume_existing_tag=args.resume_existing_tag,
+                github_token=gh_token,
+            )
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
         args.meta_file.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
         _write_github_output(
             {
-                "version": next_ver,
-                "tag": tag,
-                "prev_tag": prev_tag,
-                "bump_kind": bump_kind,
-                "commit_count": str(len(commits)),
+                "version": meta["version"],
+                "tag": meta["tag"],
+                "prev_tag": meta["prev_tag"],
+                "bump_kind": meta["bump_kind"],
+                "resumed": "true" if meta.get("resumed") else "false",
+                "commit_count": str(len(meta["commits"])),
             }
         )
-        print(f"Planned DeskPad release {tag} (prev={prev_tag}, bump={bump_kind}, commits={len(commits)})")
+        print(
+            f"Planned DeskPad release {meta['tag']} "
+            f"(prev={meta['prev_tag']}, bump={meta['bump_kind']}, resumed={meta['resumed']}, commits={len(meta['commits'])})"
+        )
         return 0
 
     if args.mode == "notes":

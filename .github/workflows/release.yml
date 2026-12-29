@@ -10,6 +10,11 @@ on:
         required: false
         default: ""
         type: string
+      resume_existing_tag:
+        description: "Set true with an explicit version (e.g. v4.11.0) to retry publishing an already-pushed tag"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -51,12 +56,43 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPO_NAME: ${{ github.repository }}
           INPUT_VERSION: ${{ inputs.version || github.event.client_payload.version || '' }}
+          RESUME_EXISTING_TAG: ${{ inputs.resume_existing_tag || github.event.client_payload.resume_existing_tag || 'false' }}
         run: |
-          python .github/scripts/prepare_release.py `
-            --mode plan `
-            --repo "$env:GITHUB_REPO_NAME" `
-            --version "$env:INPUT_VERSION" `
-            --meta-file release_meta.json
+          $scriptPath = ".github/scripts/prepare_release.py"
+          $planArgs = @(
+            $scriptPath,
+            "--mode", "plan",
+            "--repo", "$env:GITHUB_REPO_NAME",
+            "--version", "$env:INPUT_VERSION",
+            "--meta-file", "release_meta.json"
+          )
+          $isResume = ($env:RESUME_EXISTING_TAG.Trim().ToLowerInvariant() -eq "true")
+          if ($isResume) {
+            if (-not ($env:INPUT_VERSION.Trim() -match '^v?(\d+)\.(\d+)\.(\d+)$')) {
+              Write-Error "resume_existing_tag requires an explicit SemVer version (e.g. v4.11.0)."
+              exit 1
+            }
+            $resumeTag = "v$($Matches[1]).$($Matches[2]).$($Matches[3])"
+            $savedScript = Join-Path ([System.IO.Path]::GetTempPath()) "deskpad_prepare_release.py"
+            Copy-Item -Path $scriptPath -Destination $savedScript -Force
+            & git checkout --detach "refs/tags/$resumeTag"
+            if ($LASTEXITCODE -ne 0) {
+              Write-Error "Failed to checkout existing tag refs/tags/$resumeTag for resume."
+              exit $LASTEXITCODE
+            }
+            $scriptPath = $savedScript
+            $planArgs = @(
+              $scriptPath,
+              "--mode", "plan",
+              "--repo-root", (Get-Location).Path,
+              "--repo", "$env:GITHUB_REPO_NAME",
+              "--version", "$resumeTag",
+              "--meta-file", "release_meta.json",
+              "--resume-existing-tag"
+            )
+          }
+          "helper_script=$scriptPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          python @planArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify packaging/DeskPad.iss UTF-8 BOM
@@ -113,8 +149,9 @@ jobs:
         shell: pwsh
         env:
           INSTALLER_PATH: ${{ steps.pack.outputs.installer_path }}
+          HELPER_SCRIPT: ${{ steps.plan.outputs.helper_script || '.github/scripts/prepare_release.py' }}
         run: |
-          python .github/scripts/prepare_release.py `
+          python "$env:HELPER_SCRIPT" `
             --mode notes `
             --meta-file release_meta.json `
             --notes-file release_notes.md `
@@ -129,6 +166,7 @@ jobs:
           GITHUB_REPO_NAME: ${{ github.repository }}
           REL_TAG: ${{ steps.plan.outputs.tag }}
           REL_VERSION: ${{ steps.plan.outputs.version }}
+          RESUMED: ${{ steps.plan.outputs.resumed }}
           INSTALLER_PATH: ${{ steps.pack.outputs.installer_path }}
         run: |
           function Invoke-Strict {
@@ -139,15 +177,42 @@ jobs:
             }
           }
 
-          Invoke-Strict "git" @("config", "user.name", "deskpad-release[bot]")
-          Invoke-Strict "git" @("config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com")
-          Invoke-Strict "git" @("add", "crates/deskpad/Cargo.toml", "Cargo.lock", "packaging/DeskPad.iss", "packaging/AppxManifest.xml", "README.md")
-          Invoke-Strict "git" @("commit", "-m", "chore(release): DeskPad $env:REL_TAG")
-
           $remoteTag = (& git ls-remote --tags origin "refs/tags/$env:REL_TAG")
-          if (-not $remoteTag) {
-            Invoke-Strict "git" @("tag", "-a", "$env:REL_TAG", "-m", "DeskPad $env:REL_TAG")
-            Invoke-Strict "git" @("push", "origin", "$env:REL_TAG")
+          if ($LASTEXITCODE -ne 0) {
+            throw "git ls-remote failed ($LASTEXITCODE) while checking tag $env:REL_TAG"
+          }
+
+          if ($env:RESUMED -eq "true") {
+            if (-not $remoteTag) {
+              throw "Resume mode expected remote tag refs/tags/$env:REL_TAG to exist on origin."
+            }
+            Write-Host "Resuming release publication for existing tag $env:REL_TAG (skipping commit/tag push)."
+          } else {
+            Invoke-Strict "git" @("config", "user.name", "deskpad-release[bot]")
+            Invoke-Strict "git" @("config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com")
+            $meta = Get-Content -Path "release_meta.json" -Raw -Encoding utf8 | ConvertFrom-Json
+            $filesToAdd = @()
+            foreach ($f in $meta.changed_files) {
+              if ($f) { $filesToAdd += [string]$f }
+            }
+            if ((Test-Path "Cargo.lock") -and ($filesToAdd -notcontains "Cargo.lock")) {
+              $filesToAdd += "Cargo.lock"
+            }
+            if ($filesToAdd.Count -gt 0) {
+              Invoke-Strict "git" (@("add", "--") + $filesToAdd)
+            }
+            & git diff --cached --quiet
+            if ($LASTEXITCODE -eq 0) {
+              Write-Host "No staged version-file changes to commit."
+            } elseif ($LASTEXITCODE -eq 1) {
+              Invoke-Strict "git" @("commit", "-m", "chore(release): DeskPad $env:REL_TAG")
+            } else {
+              throw "git diff --cached --quiet failed ($LASTEXITCODE)"
+            }
+            if (-not $remoteTag) {
+              Invoke-Strict "git" @("tag", "-a", "$env:REL_TAG", "-m", "DeskPad $env:REL_TAG")
+              Invoke-Strict "git" @("push", "origin", "$env:REL_TAG")
+            }
           }
 
           # Idempotent Release creation (handles safe retry if tag was pushed earlier)
@@ -165,18 +230,41 @@ jobs:
             $relUrl = ($relOut | Select-Object -Last 1).Trim()
           }
 
-          # Best-effort: open a version-sync branch & PR back to protected `main` so Cargo.toml / DeskPad.iss / README.md stay current
+          # Best-effort: open a version-sync branch & PR back to protected `main` so version files stay current
           $syncBranch = "chore/release-version-$env:REL_TAG"
+          $prBodyPath = Join-Path ([System.IO.Path]::GetTempPath()) "deskpad_release_pr_body_$env:REL_TAG.md"
           try {
             Invoke-Strict "git" @("push", "origin", "HEAD:refs/heads/$syncBranch", "--force")
-            & gh pr create `
-              --repo "$env:GITHUB_REPO_NAME" `
-              --base main `
-              --head "$syncBranch" `
-              --title "chore(release): sync version files to $env:REL_TAG" `
-              --body "Automatically generated after publishing GitHub Release $env:REL_TAG to sync version metadata (`Cargo.toml`, `DeskPad.iss`, `AppxManifest.xml`, `README.md`) back to `main`." | Out-Null
+            $existingPrJson = ((& gh pr list --repo "$env:GITHUB_REPO_NAME" --head "$syncBranch" --state open --json url) -join "`n").Trim()
+            if ($LASTEXITCODE -ne 0) {
+              throw "gh pr list failed ($LASTEXITCODE)"
+            }
+            $existingPrUrls = @()
+            if ($existingPrJson) {
+              foreach ($prItem in (ConvertFrom-Json -InputObject $existingPrJson)) {
+                if ($prItem -and $prItem.url) {
+                  $existingPrUrls += [string]$prItem.url
+                }
+              }
+            }
+            if ($existingPrUrls.Count -gt 0) {
+              Write-Host "Version-sync PR already exists: $($existingPrUrls[0])"
+            } else {
+              $prBody = 'Automatically generated after publishing GitHub Release {0} to sync version metadata (`Cargo.toml`, `DeskPad.iss`, `AppxManifest.xml`, `README.md`, `docs/ARCHITECTURE.md`) back to `main`.' -f $env:REL_TAG
+              [System.IO.File]::WriteAllText($prBodyPath, $prBody, (New-Object System.Text.UTF8Encoding($false)))
+              Invoke-Strict "gh" @(
+                "pr", "create",
+                "--repo", "$env:GITHUB_REPO_NAME",
+                "--base", "main",
+                "--head", "$syncBranch",
+                "--title", "chore(release): sync version files to $env:REL_TAG",
+                "--body-file", $prBodyPath
+              )
+            }
           } catch {
-            Write-Warning "Optional version-sync PR skipped: $_"
+            Write-Warning "Optional version-sync PR skipped (check Settings -> Actions -> General -> Allow GitHub Actions to create and approve pull requests): $_"
+          } finally {
+            Remove-Item -Path $prBodyPath -ErrorAction SilentlyContinue
           }
 
           $dlUrl = "https://github.com/$env:GITHUB_REPO_NAME/releases/download/$env:REL_TAG/DeskPad-Setup-$env:REL_VERSION.exe"
@@ -195,8 +283,9 @@ jobs:
           RELEASE_URL: ${{ steps.publish.outputs.release_url }}
           DOWNLOAD_URL: ${{ steps.publish.outputs.download_url }}
           TRIGGERED_BY: ${{ github.event.client_payload.triggered_by || github.actor }}
+          HELPER_SCRIPT: ${{ steps.plan.outputs.helper_script || '.github/scripts/prepare_release.py' }}
         run: |
-          python .github/scripts/prepare_release.py `
+          python "$env:HELPER_SCRIPT" `
             --mode notify `
             --repo "$env:GITHUB_REPO_NAME" `
             --meta-file release_meta.json `
@@ -216,8 +305,9 @@ jobs:
           GITHUB_REPO_NAME: ${{ github.repository }}
           RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
           TRIGGERED_BY: ${{ github.event.client_payload.triggered_by || github.actor }}
+          HELPER_SCRIPT: ${{ steps.plan.outputs.helper_script || '.github/scripts/prepare_release.py' }}
         run: |
-          python .github/scripts/prepare_release.py `
+          python "$env:HELPER_SCRIPT" `
             --mode notify `
             --repo "$env:GITHUB_REPO_NAME" `
             --meta-file release_meta.json `

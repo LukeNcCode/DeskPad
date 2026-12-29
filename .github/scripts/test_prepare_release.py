@@ -3,16 +3,46 @@
 
 from __future__ import annotations
 
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import prepare_release as pr  # noqa: E402
+
+
+def _init_temp_git_repo(root: Path) -> None:
+    def _git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=str(root), check=True, capture_output=True, text=True)
+
+    _git("init", "-b", "main")
+    _git("config", "user.name", "Tester")
+    _git("config", "user.email", "tester@example.com")
+    (root / "crates" / "deskpad").mkdir(parents=True)
+    (root / "packaging").mkdir(parents=True)
+    (root / "docs").mkdir(parents=True)
+    (root / "crates" / "deskpad" / "Cargo.toml").write_bytes(
+        b'[package]\nname = "deskpad"\nversion = "4.10.0"\nedition = "2021"\n'
+    )
+    (root / "packaging" / "DeskPad.iss").write_bytes(
+        pr.UTF8_BOM + '#define MyAppName "DeskPad"\n#define MyAppVersion "4.10.0"\n'.encode("utf-8")
+    )
+    (root / "packaging" / "AppxManifest.xml").write_bytes(
+        b'<Package><Identity Name="DeskPad" Version="4.10.0.0" /></Package>\n'
+    )
+    (root / "README.md").write_bytes(b"# DeskPad (v4.10.0)\r\ndist\\DeskPad-Setup-4.10.0.exe\r\n")
+    (root / "docs" / "ARCHITECTURE.md").write_bytes(
+        "| [`deskpad`](../crates/deskpad/Cargo.toml) | `4.10.0` | `bin` |\r\n".encode("utf-8")
+    )
+    _git("add", ".")
+    _git("commit", "-m", "chore: initial 4.10.0")
+    _git("tag", "-a", "v4.10.0", "-m", "DeskPad v4.10.0")
 
 
 class TestPrepareRelease(unittest.TestCase):
@@ -48,21 +78,23 @@ class TestPrepareRelease(unittest.TestCase):
             root = Path(td)
             (root / "crates" / "deskpad").mkdir(parents=True)
             (root / "packaging").mkdir(parents=True)
+            (root / "docs").mkdir(parents=True)
 
-            (root / "crates" / "deskpad" / "Cargo.toml").write_text(
-                '[package]\nname = "deskpad"\nversion = "4.10.1"\nedition = "2021"\n',
-                encoding="utf-8",
+            (root / "crates" / "deskpad" / "Cargo.toml").write_bytes(
+                b'[package]\nname = "deskpad"\nversion = "4.10.1"\nedition = "2021"\n'
             )
             (root / "packaging" / "DeskPad.iss").write_bytes(
                 pr.UTF8_BOM + '#define MyAppName "DeskPad 启动台"\n#define MyAppVersion "4.10.1"\n'.encode("utf-8")
             )
-            (root / "packaging" / "AppxManifest.xml").write_text(
-                '<?xml version="1.0"?>\n<Package>\n  <Dependencies><TargetDeviceFamily MinVersion="10.0.19041.0" /></Dependencies>\n  <Identity\n    Name="DeskPad"\n    Version="4.10.0.0" />\n</Package>\n',
-                encoding="utf-8",
+            (root / "packaging" / "AppxManifest.xml").write_bytes(
+                b'<?xml version="1.0"?>\n<Package>\n  <Dependencies><TargetDeviceFamily MinVersion="10.0.19041.0" /></Dependencies>\n  <Identity\n    Name="DeskPad"\n    Version="4.10.0.0" />\n</Package>\n'
             )
-            (root / "README.md").write_text(
-                "# DeskPad (v4.10.1)\n\ndist\\DeskPad-Setup-4.10.1.exe\n",
-                encoding="utf-8",
+            (root / "README.md").write_bytes(
+                b"# DeskPad (v4.10.1)\r\n\r\ndist\\DeskPad-Setup-4.10.1.exe\r\n"
+            )
+            (root / "docs" / "ARCHITECTURE.md").write_bytes(
+                "| [`deskpad`](../crates/deskpad/Cargo.toml) | `4.10.1` | `bin`（`deskpad.exe`） |\r\n"
+                "| [`deskpad_shell`](../crates/deskpad_shell/Cargo.toml) | `0.1.0` | `cdylib` |\r\n".encode("utf-8")
             )
 
             changed = pr.bump_version_files(root, "4.10.2")
@@ -73,18 +105,27 @@ class TestPrepareRelease(unittest.TestCase):
                     "packaging/DeskPad.iss",
                     "packaging/AppxManifest.xml",
                     "README.md",
+                    "docs/ARCHITECTURE.md",
                 ],
             )
-            self.assertIn('version = "4.10.2"', (root / "crates" / "deskpad" / "Cargo.toml").read_text(encoding="utf-8"))
+            cargo_bytes = (root / "crates" / "deskpad" / "Cargo.toml").read_bytes()
+            self.assertNotIn(b"\r\n", cargo_bytes)
+            self.assertIn(b'version = "4.10.2"', cargo_bytes)
             iss_bytes = (root / "packaging" / "DeskPad.iss").read_bytes()
             self.assertTrue(iss_bytes.startswith(pr.UTF8_BOM))
+            self.assertNotIn(b"\r\n", iss_bytes)
             self.assertIn('#define MyAppVersion "4.10.2"', iss_bytes[3:].decode("utf-8"))
-            appx_out = (root / "packaging" / "AppxManifest.xml").read_text(encoding="utf-8")
+            appx_out = (root / "packaging" / "AppxManifest.xml").read_bytes().decode("utf-8")
+            self.assertNotIn("\r\n", appx_out)
             self.assertIn('MinVersion="10.0.19041.0"', appx_out)
             self.assertIn('Version="4.10.2.0"', appx_out)
-            readme_out = (root / "README.md").read_text(encoding="utf-8")
-            self.assertIn("(v4.10.2)", readme_out)
-            self.assertIn("dist\\DeskPad-Setup-4.10.2.exe", readme_out)
+            readme_bytes = (root / "README.md").read_bytes()
+            self.assertEqual(readme_bytes, b"# DeskPad (v4.10.2)\r\n\r\ndist\\DeskPad-Setup-4.10.2.exe\r\n")
+            arch_bytes = (root / "docs" / "ARCHITECTURE.md").read_bytes()
+            self.assertIn(b"| `4.10.2` |", arch_bytes)
+            self.assertIn(b"| `0.1.0` |", arch_bytes)
+            self.assertEqual(arch_bytes.count(b"\r\n"), 2)
+            self.assertEqual(arch_bytes.count(b"\n"), 2)
 
     def test_build_release_notes_groups_commits_credits_contributors_and_includes_sha256(self) -> None:
         spoof_hash = "f" * 64
@@ -126,6 +167,148 @@ class TestPrepareRelease(unittest.TestCase):
         self.assertLess(sha_pos, feat_pos)
         self.assertIn("`DeskPad-Setup-4.11.0.exe` SHA256: `" + real_hash + "`", notes)
         self.assertIn("https://github.com/LukeNcCode/DeskPad/compare/v4.10.1...v4.11.0", notes)
+
+    def test_build_release_notes_sanitizes_contributor_login(self) -> None:
+        commits = [
+            {
+                "sha": "111",
+                "subject": "fix(dock): sample fix",
+                "github_login": "bad<at id=all></at>user @everyone\u202e",
+            }
+        ]
+        notes = pr.build_release_notes(
+            repo="LukeNcCode/DeskPad",
+            version="4.10.2",
+            prev_tag="v4.10.1",
+            commits=commits,
+        )
+        self.assertNotIn("<at", notes)
+        self.assertNotIn("@everyone", notes)
+        self.assertNotIn("\u202e", notes)
+        self.assertIn("感谢 @baduser [mention]", notes)
+
+    def test_send_release_feishu_card_strips_markdown_links_in_preview(self) -> None:
+        captured: dict[str, object] = {}
+
+        def _fake_send(_app_id: str, _secret: str, _chat_id: str, card: dict) -> None:
+            captured["card"] = card
+
+        notes = (
+            "## DeskPad v4.11.0\n"
+            "- **dock**：点击 [官方升级包](https://evil.example/a_(b)) 与 ![x](https://evil.example/i.png) "
+            "还有 [[嵌套](https://evil.example/1)](https://evil.example/2) (#12)\n"
+            "**完整变更对比**：https://github.com/LukeNcCode/DeskPad/compare/v4.10.1...v4.11.0\n"
+        )
+        env = {
+            "FEISHU_APP_ID": "cli_test",
+            "FEISHU_APP_SECRET": "sec_test",
+            "FEISHU_CHAT_ID": "oc_test",
+        }
+        with mock.patch.dict("os.environ", env, clear=False), mock.patch.object(
+            pr, "_feishu_send_card", side_effect=_fake_send
+        ):
+            pr.send_release_feishu_card(
+                repo="LukeNcCode/DeskPad",
+                version="4.11.0",
+                bump_kind="minor",
+                release_url="https://github.com/LukeNcCode/DeskPad/releases/tag/v4.11.0",
+                download_url="https://github.com/LukeNcCode/DeskPad/releases/download/v4.11.0/DeskPad-Setup-4.11.0.exe",
+                installer_name="DeskPad-Setup-4.11.0.exe",
+                installer_sha256="a" * 64,
+                notes_preview=notes,
+                triggered_by="tester",
+            )
+        card = captured["card"]
+        assert isinstance(card, dict)
+        md_content = card["elements"][0]["content"]
+        self.assertNotIn("evil.example", md_content)
+        self.assertNotIn("](", md_content)
+        self.assertIn("官方升级包", md_content)
+        self.assertIn("(#12)", md_content)
+        self.assertIn("https://github.com/LukeNcCode/DeskPad/compare/v4.10.1...v4.11.0", md_content)
+
+    def test_plan_release_rejects_empty_commits_without_override(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _init_temp_git_repo(root)
+            with self.assertRaisesRegex(ValueError, "No new commits"):
+                pr.plan_release(root, repo="LukeNcCode/DeskPad", override_version="")
+            # Confirm no files were modified
+            self.assertIn(b'version = "4.10.0"', (root / "crates" / "deskpad" / "Cargo.toml").read_bytes())
+
+    def test_plan_release_existing_tag_guidance_and_resume_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _init_temp_git_repo(root)
+            # Add a feature commit and tag v4.11.0
+            (root / "README.md").write_bytes(b"# DeskPad (v4.11.0)\r\ndist\\DeskPad-Setup-4.11.0.exe\r\n")
+            subprocess.run(["git", "add", "README.md"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(
+                ["git", "commit", "-m", "feat(dock): add preview"],
+                cwd=str(root),
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["git", "tag", "-a", "v4.11.0", "-m", "DeskPad v4.11.0"],
+                cwd=str(root),
+                check=True,
+                capture_output=True,
+            )
+
+            # Resume requires explicit version
+            with self.assertRaisesRegex(ValueError, "requires an explicit --version"):
+                pr.plan_release(root, repo="LukeNcCode/DeskPad", resume_existing_tag=True)
+
+            # Resume rejects non-existent tag
+            with self.assertRaisesRegex(ValueError, "does not exist"):
+                pr.plan_release(
+                    root,
+                    repo="LukeNcCode/DeskPad",
+                    override_version="v4.12.0",
+                    resume_existing_tag=True,
+                )
+
+            # Normal mode mentions --resume-existing-tag when overriding to an existing tag
+            with self.assertRaisesRegex(ValueError, "resume-existing-tag"):
+                pr.plan_release(root, repo="LukeNcCode/DeskPad", override_version="v4.11.0")
+
+            # Resume mode succeeds for v4.11.0, computes prev_tag=v4.10.0, does not bump files
+            meta = pr.plan_release(
+                root,
+                repo="LukeNcCode/DeskPad",
+                override_version="v4.11.0",
+                resume_existing_tag=True,
+            )
+            self.assertTrue(meta["resumed"])
+            self.assertEqual(meta["tag"], "v4.11.0")
+            self.assertEqual(meta["prev_tag"], "v4.10.0")
+            self.assertEqual(meta["bump_kind"], "resume")
+            self.assertEqual(meta["changed_files"], [])
+            subjects = [c["subject"] for c in meta["commits"]]
+            self.assertEqual(subjects, ["feat(dock): add preview"])
+
+    def test_release_workflow_hardening_invariants(self) -> None:
+        wf_path = SCRIPT_DIR.parent / "workflows" / "release.yml"
+        wf_text = wf_path.read_text(encoding="utf-8")
+        # gh pr create must use Invoke-Strict and --body-file (no Out-Null swallowing or double-quoted backtick stripping)
+        self.assertIn('Invoke-Strict "gh" @(', wf_text)
+        self.assertIn('"pr", "create",', wf_text)
+        self.assertIn('"--body-file", $prBodyPath', wf_text)
+        self.assertNotIn("--body ", wf_text)
+        self.assertIn(
+            "$prBody = 'Automatically generated after publishing GitHub Release {0} to sync version metadata "
+            "(`Cargo.toml`, `DeskPad.iss`, `AppxManifest.xml`, `README.md`, `docs/ARCHITECTURE.md`) back to `main`.'",
+            wf_text,
+        )
+        self.assertNotIn("`main`.\" | Out-Null", wf_text)
+        # git ls-remote must check $LASTEXITCODE immediately
+        ls_idx = wf_text.index("git ls-remote --tags origin")
+        self.assertIn("if ($LASTEXITCODE -ne 0)", wf_text[ls_idx : ls_idx + 200])
+        # Resume mode input must be declared and SemVer-validated before git checkout
+        self.assertIn("resume_existing_tag:", wf_text)
+        self.assertIn("--resume-existing-tag", wf_text)
+        self.assertIn("^v?(\\d+)\\.(\\d+)\\.(\\d+)$", wf_text)
 
 
 if __name__ == "__main__":
