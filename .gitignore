@@ -18,12 +18,9 @@ desktop.ini
 *.tmp
 *.log
 
-# Local secrets & triage runtime state (NEVER commit credentials!)
+# Local secrets & Python cache
 .env
 .env.local
-tools/feishu-triage/.env
-tools/codex-worker/.env
-.codex_inbox/
 __pycache__/
 *.pyc
 *.pyo

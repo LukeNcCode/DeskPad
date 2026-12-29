@@ -76,5 +76,4 @@ dist\DeskPad-Setup-4.10.1.exe
 
 - 项目模块分层与目录说明：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - 多人分支协作流程、本地单测与 PR 规范：[CONTRIBUTING.md](CONTRIBUTING.md)
-- GitHub Issue → 飞书群防注入审核与多 AI（Antigravity + Codex）派单工作流：[docs/FEISHU_WORKFLOW.md](docs/FEISHU_WORKFLOW.md)
-- 自动化检查：所有合入 `main` 的 PR 均需通过 `.github/workflows/ci.yml`（Windows 编译零警告检查与单元测试）及 `CODEOWNERS` 审查。
+- 自动化检查：所有合入 `main` 的 PR 均需通过 `.github/workflows/ci.yml`（Windows 编译零警告检查与单元测试）及审查。
