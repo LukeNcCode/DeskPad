@@ -47,12 +47,10 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
-#[cfg(test)]
-use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIFactory2};
 use windows::Win32::Graphics::Dxgi::{
     DXGI_PRESENT, DXGI_PRESENT_PARAMETERS, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
     DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
-    IDXGISurface, IDXGISwapChain1,
+    IDXGIDevice, IDXGIDevice3, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
 };
 
 use crate::graphics::icon_loader::IconPixels;
@@ -73,7 +71,7 @@ pub struct Renderer {
     _d2d_device: ID2D1Device,
     pub ctx: ID2D1DeviceContext,
     pub dwrite: IDWriteFactory,
-    swap_chain: IDXGISwapChain1,
+    swap_chain: Option<IDXGISwapChain1>,
 
     dcomp_device: Option<IDCompositionDesktopDevice>,
     dcomp_target: Option<IDCompositionTarget>,
@@ -214,7 +212,7 @@ impl Renderer {
                 _d2d_device: shared.d2d_device.clone(),
                 ctx,
                 dwrite,
-                swap_chain,
+                swap_chain: Some(swap_chain),
                 dcomp_device: Some(shared.dcomp_device.clone()),
                 dcomp_target: Some(dcomp_target),
                 _root_visual: Some(root_visual),
@@ -378,7 +376,7 @@ impl Renderer {
                 _d2d_device: d2d_device,
                 ctx,
                 dwrite,
-                swap_chain,
+                swap_chain: Some(swap_chain),
                 dcomp_device: Some(dcomp_device),
                 dcomp_target: Some(dcomp_target),
                 _root_visual: Some(root_visual),
@@ -426,6 +424,89 @@ impl Renderer {
         self.wallpaper_loaded && self.wallpaper_surface.is_some()
     }
 
+    #[cfg(test)]
+    pub fn has_swapchain(&self) -> bool {
+        self.swap_chain.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn label_layout_count(&self) -> usize {
+        self.label_layouts.len()
+    }
+
+    /// Releases heavy idle resources when Launchpad is hidden (DirectWrite `label_layouts`,
+    /// cached blur effect, `target_bitmap`, and the full-screen double-buffered SwapChain) while
+    /// preserving the tiny ~1 MiB 1/4-res `wallpaper_surface` and icon atlas for instant reopen.
+    pub fn release_idle_resources(&mut self) {
+        self.label_layouts.clear();
+        self.label_layouts.shrink_to_fit();
+        self.icon_bitmaps.shrink_to_fit();
+        self.blur_effect = None;
+        unsafe {
+            self.ctx.SetTarget(None);
+        }
+        self.target_bitmap = None;
+        if let Some(ref ui_v) = self.ui_visual {
+            unsafe {
+                let _ = ui_v.SetContent(None);
+            }
+        }
+        self.swap_chain = None;
+        unsafe {
+            if let Ok(d3d_ctx) = self._d3d_device.GetImmediateContext() {
+                d3d_ctx.OMSetRenderTargets(None, None);
+                d3d_ctx.Flush();
+            }
+            if let Some(ref dc) = self.dcomp_device {
+                let _ = dc.Commit();
+            }
+            if let Ok(dxgi3) = self._d3d_device.cast::<IDXGIDevice3>() {
+                dxgi3.Trim();
+            }
+        }
+    }
+
+    fn ensure_swapchain(&mut self) -> windows::core::Result<()> {
+        if self.swap_chain.is_some() {
+            if self.target_bitmap.is_none() {
+                self.bind_swapchain_target()?;
+            }
+            return Ok(());
+        }
+        let w = self.width_px.max(64);
+        let h = self.height_px.max(64);
+        unsafe {
+            let dxgi_device: IDXGIDevice = self._d3d_device.cast()?;
+            let adapter = dxgi_device.GetAdapter()?;
+            let dxgi_factory: IDXGIFactory2 = adapter.GetParent()?;
+            let swap_desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: w,
+                Height: h,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Stereo: false.into(),
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                Flags: 0,
+            };
+            let swap_chain =
+                dxgi_factory.CreateSwapChainForComposition(&self._d3d_device, &swap_desc, None)?;
+            if let Some(ref ui_v) = self.ui_visual {
+                ui_v.SetContent(&swap_chain)?;
+            }
+            self.swap_chain = Some(swap_chain);
+        }
+        self.bind_swapchain_target()?;
+        self.sync_dcomp_geometry();
+        Ok(())
+    }
+
     pub fn resize(&mut self, width_px: u32, height_px: u32, dpi: f32) -> windows::core::Result<()> {
         let w = width_px.max(64);
         let h = height_px.max(64);
@@ -449,6 +530,21 @@ impl Renderer {
         unsafe {
             self.ctx.SetDpi(dpi, dpi);
         }
+        if self.swap_chain.is_none() {
+            self.width_px = w;
+            self.height_px = h;
+            if let Err(e) = self.ensure_swapchain() {
+                if is_device_lost_hr(e.code().0 as u32) {
+                    self.needs_recreate = true;
+                    if self.try_recreate_with_backoff() {
+                        self.reset_since_last_draw = true;
+                        return Ok(());
+                    }
+                }
+                return Err(e);
+            }
+            return Ok(());
+        }
         if w == self.width_px && h == self.height_px && self.target_bitmap.is_some() {
             return Ok(());
         }
@@ -459,13 +555,14 @@ impl Renderer {
                 d3d_ctx.OMSetRenderTargets(None, None);
                 d3d_ctx.Flush();
             }
-            if let Err(e) = self.swap_chain.ResizeBuffers(
+            let resize_res = self.swap_chain.as_ref().unwrap().ResizeBuffers(
                 2,
                 w,
                 h,
                 DXGI_FORMAT_B8G8R8A8_UNORM,
                 DXGI_SWAP_CHAIN_FLAG(0),
-            ) {
+            );
+            if let Err(e) = resize_res {
                 let code = e.code().0 as u32;
                 if is_device_lost_hr(code) {
                     self.width_px = w;
@@ -507,8 +604,13 @@ impl Renderer {
     }
 
     fn bind_swapchain_target(&mut self) -> windows::core::Result<()> {
+        let Some(ref sc) = self.swap_chain else {
+            return Err(windows::core::Error::from(
+                windows::Win32::Foundation::E_FAIL,
+            ));
+        };
         unsafe {
-            let surface: IDXGISurface = self.swap_chain.GetBuffer(0)?;
+            let surface: IDXGISurface = sc.GetBuffer(0)?;
             let props = D2D1_BITMAP_PROPERTIES1 {
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -756,7 +858,9 @@ impl Renderer {
 
     pub fn retain_icons<F: Fn(&str) -> bool>(&mut self, keep: F) {
         self.icon_bitmaps.retain(|k, _| keep(k));
+        self.icon_bitmaps.shrink_to_fit();
         self.label_layouts.retain(|k, _| keep(k));
+        self.label_layouts.shrink_to_fit();
     }
 
     /// Returns a cached DirectWrite `IDWriteTextLayout` for an app tile label so pagination and
@@ -875,7 +979,7 @@ impl Renderer {
     /// so Windows DWM only re-composites the tiny modified icon tiles instead of all 4.1M pixels!
     pub fn end_frame_dirty(&mut self, dirty_px_rects: &[RECT]) -> bool {
         let reset_by_resize = std::mem::take(&mut self.reset_since_last_draw);
-        if self.needs_recreate || self.target_bitmap.is_none() {
+        if self.needs_recreate || self.target_bitmap.is_none() || self.swap_chain.is_none() {
             unsafe {
                 let _ = self.ctx.EndDraw(None, None);
             }
@@ -890,8 +994,9 @@ impl Renderer {
                 }
             }
             if !device_lost {
+                let sc = self.swap_chain.as_ref().unwrap();
                 let hr = if dirty_px_rects.is_empty() {
-                    self.swap_chain.Present(0, DXGI_PRESENT(0))
+                    sc.Present(0, DXGI_PRESENT(0))
                 } else {
                     let mut rects: Vec<RECT> = dirty_px_rects
                         .iter()
@@ -906,7 +1011,7 @@ impl Renderer {
                         })
                         .collect();
                     if rects.is_empty() {
-                        self.swap_chain.Present(0, DXGI_PRESENT(0))
+                        sc.Present(0, DXGI_PRESENT(0))
                     } else {
                         let params = DXGI_PRESENT_PARAMETERS {
                             DirtyRectsCount: rects.len() as u32,
@@ -914,10 +1019,10 @@ impl Renderer {
                             pScrollRect: std::ptr::null_mut(),
                             pScrollOffset: std::ptr::null_mut(),
                         };
-                        let res = self.swap_chain.Present1(0, DXGI_PRESENT(0), &params);
+                        let res = sc.Present1(0, DXGI_PRESENT(0), &params);
                         if res.is_err() && !is_device_lost_hr(res.0 as u32) {
                             // Graceful fallback if driver rejects dirty rects on a cold/mode-changed buffer
-                            self.swap_chain.Present(0, DXGI_PRESENT(0))
+                            sc.Present(0, DXGI_PRESENT(0))
                         } else {
                             res
                         }

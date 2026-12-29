@@ -408,13 +408,13 @@ fn qa18_closed_launchpad_rejects_late_search_only_icon_callbacks() {
         let id = format!("so_{i:02}");
         let fb = icon_loader::make_fallback_icon(32);
         let _ = inner.renderer.ensure_icon(&id, &fb);
-        inner.icon_cache.insert(id.clone(), fb);
+        inner.loaded_icon_ids.insert(id.clone());
         inner.search_only_icon_ids.insert(id.clone());
         inner.loading_search_icon_ids.insert(id);
     }
     inner.state = VisibilityState::Hidden;
     inner.evict_search_only_icons();
-    assert_eq!(inner.icon_cache.len(), 0);
+    assert_eq!(inner.loaded_icon_ids.len(), 0);
 
     // Late worker results arrive while Hidden (from the evicted previous session_gen!)
     let stale_gen = inner.icon_session_gen.saturating_sub(1);
@@ -426,9 +426,9 @@ fn qa18_closed_launchpad_rejects_late_search_only_icon_callbacks() {
     }
     inner.consume_async_search_icons();
     assert_eq!(
-        inner.icon_cache.len(),
+        inner.loaded_icon_ids.len(),
         0,
-        "QA-18: late search-only icon callbacks after close MUST NOT re-populate icon_cache"
+        "QA-18: late search-only icon callbacks after close MUST NOT re-populate loaded_icon_ids"
     );
     assert!(
         inner.renderer.get_icon("so_00").is_none(),
@@ -468,7 +468,88 @@ fn qa19_display_change_preserves_selected_page_loads_icons_and_clears_offscreen_
     let page_start = inner.current_page * layout_small.per_page;
     let sample_id = &inner.items[inner.filtered_indices[page_start]].id;
     assert!(
-        inner.icon_cache.contains_key(sample_id),
+        inner.loaded_icon_ids.contains(sample_id)
+            || inner.loading_search_icon_ids.contains(sample_id),
         "QA-19: newly visible page after display change must trigger icon loading"
+    );
+    assert!(
+        inner.tile_bitmap_for(sample_id).is_some(),
+        "QA-19: newly visible page after display change must stay renderable via placeholder"
+    );
+}
+
+#[test]
+fn fs1_launchpad_finish_close_releases_idle_resources_and_rebuilds_cleanly() {
+    let app = create_headless_launchpad();
+    let mut inner = app.inner.borrow_mut();
+    let _ = inner.renderer.resize(640, 400, 96.0);
+    let wp = wallpaper::synthesize_gradient_wallpaper(160, 100, 0x0024_1812);
+    inner
+        .renderer
+        .set_blurred_wallpaper_from_bgra(wp.width, wp.height, &wp.bgra)
+        .expect("wallpaper upload");
+    assert!(inner.renderer.has_wallpaper_surface());
+    assert!(inner.renderer.has_swapchain());
+    assert!(inner
+        .renderer
+        .get_or_create_label_layout("lbl_1", "DeskPad App", 100.0, 34.0)
+        .is_some());
+    assert_eq!(inner.renderer.label_layout_count(), 1);
+
+    inner.state = VisibilityState::Open;
+    inner.items = vec![
+        mk_lp_item("main_0", "MainZero", true),
+        mk_lp_item("so_0", "SearchOnlyZero", false),
+    ];
+    inner.main_grid_count = 1;
+    let fb = icon_loader::make_fallback_icon(32);
+    let _ = inner.renderer.ensure_icon("main_0", &fb);
+    let _ = inner.renderer.ensure_icon("so_0", &fb);
+    inner.loaded_icon_ids.insert("main_0".to_string());
+    inner.loaded_icon_ids.insert("so_0".to_string());
+    inner.search_only_icon_ids.insert("so_0".to_string());
+
+    inner.finish_close();
+
+    assert_eq!(inner.state, VisibilityState::Hidden);
+    assert!(
+        !inner.renderer.has_swapchain(),
+        "finish_close must release idle fullscreen swapchain"
+    );
+    assert_eq!(
+        inner.renderer.label_layout_count(),
+        0,
+        "finish_close must clear cached DirectWrite label_layouts"
+    );
+    assert!(
+        inner.renderer.has_wallpaper_surface(),
+        "finish_close must keep the ~1 MiB 1/4-res wallpaper_surface warm for instant reopen"
+    );
+    assert!(
+        !inner.loaded_icon_ids.contains("so_0") && inner.renderer.get_icon("so_0").is_none(),
+        "finish_close must evict search-only icons"
+    );
+    assert!(
+        inner.loaded_icon_ids.contains("main_0") && inner.renderer.get_icon("main_0").is_some(),
+        "finish_close keeps main-grid GPU bitmaps warm without duplicating CPU BGRA buffers"
+    );
+
+    // Reopening / resizing recreates the fullscreen swapchain and renders cleanly.
+    inner.renderer.resize(640, 400, 96.0).expect("swapchain rebuild");
+    assert!(inner.renderer.has_swapchain());
+    assert!(inner.renderer.has_wallpaper_surface());
+    inner.state = VisibilityState::Open;
+    inner.render_frame();
+
+    // Simulating TDR device reset clears GPU bitmaps; on-demand recovery reloads placeholder + main grid.
+    inner.renderer.retain_icons(|_| false);
+    inner.restore_icons_after_device_reset();
+    assert!(
+        inner.renderer.get_icon(SHARED_PLACEHOLDER_KEY).is_some(),
+        "TDR recovery must restore shared placeholder icon"
+    );
+    assert!(
+        inner.loaded_icon_ids.contains("main_0") && inner.renderer.get_icon("main_0").is_some(),
+        "TDR recovery must reload main-grid icons on demand from target/icon_source"
     );
 }

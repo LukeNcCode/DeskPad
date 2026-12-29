@@ -91,11 +91,7 @@ impl LaunchpadAppInner {
                     }
 
                     if self.renderer.end_frame_dirty(&dirty_px) {
-                        let shared_ph = icon_loader::make_fallback_icon(64);
-                        let _ = self.renderer.ensure_icon(SHARED_PLACEHOLDER_KEY, &shared_ph);
-                        for (id, px) in &self.icon_cache {
-                            let _ = self.renderer.ensure_icon(id, px);
-                        }
+                        self.restore_icons_after_device_reset();
                         self.wallpaper_key = None;
                         self.spawn_wallpaper_refresh(true);
                         if self.state == VisibilityState::Open {
@@ -205,11 +201,7 @@ impl LaunchpadAppInner {
 
         // Auto-recover from GPU device reset / D2DERR_RECREATE_TARGET (e.g. sleep/wake, 3D game exit, GPU switch)
         if self.renderer.end_frame() {
-            let shared_ph = icon_loader::make_fallback_icon(64);
-            let _ = self.renderer.ensure_icon(SHARED_PLACEHOLDER_KEY, &shared_ph);
-            for (id, px) in &self.icon_cache {
-                let _ = self.renderer.ensure_icon(id, px);
-            }
+            self.restore_icons_after_device_reset();
             self.wallpaper_key = None;
             self.spawn_wallpaper_refresh(true);
             if self.state == VisibilityState::Open {
