@@ -366,7 +366,10 @@ struct LiquidGlassDockInner {
 
     apps: Vec<DockAppEntry>,
     unpinned_order: Vec<String>,
-    icon_cache: HashMap<String, IconPixels>,
+    /// Tracks icon keys currently uploaded to `self.renderer` (no duplicate CPU BGRA buffers!).
+    loaded_icon_keys: HashSet<String>,
+    /// Lightweight embedded Launchpad icon kept for instant TDR recovery.
+    launchpad_icon_pixels: Option<IconPixels>,
     placeholder_icon_keys: HashSet<String>,
     pending_async_icons: Arc<Mutex<Vec<(String, Option<IconPixels>)>>>,
     loading_icon_keys: HashSet<String>,
@@ -609,7 +612,8 @@ impl LiquidGlassDock {
             )?;
 
             // Load embedded DeskPad sapphire 3x3 icon for leftmost Launchpad slot (and free HICON cleanly!)
-            let mut icon_cache = HashMap::new();
+            let mut loaded_icon_keys = HashSet::new();
+            let mut launchpad_icon_pixels = None;
             if let Ok(h) = LoadImageW(
                 hinst,
                 PCWSTR(1 as *const u16),
@@ -621,7 +625,10 @@ impl LiquidGlassDock {
                 let hicon = HICON(h.0);
                 if let Some(px) = icon_loader::pixels_from_hicon(hicon) {
                     renderer.ensure_icon("sys:launchpad", &px);
-                    icon_cache.insert("sys:launchpad".to_string(), px);
+                    if renderer.get_icon("sys:launchpad").is_some() {
+                        loaded_icon_keys.insert("sys:launchpad".to_string());
+                    }
+                    launchpad_icon_pixels = Some(px);
                 }
                 let _ = DestroyIcon(hicon);
             }
@@ -703,7 +710,8 @@ impl LiquidGlassDock {
                     panel_light_theme: false,
                     apps: Vec::new(),
                     unpinned_order: Vec::new(),
-                    icon_cache,
+                    loaded_icon_keys,
+                    launchpad_icon_pixels,
                     placeholder_icon_keys: HashSet::new(),
                     pending_async_icons: Arc::new(Mutex::new(Vec::new())),
                     loading_icon_keys: HashSet::new(),
