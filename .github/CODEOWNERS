@@ -1,0 +1,29 @@
+# DeskPad 代码审查负责人配置 (CODEOWNERS)
+#
+# 协作约定：
+# - 仓库采用灵活共享分工：协作者（如 @Han12342）可跨任意模块拉取特性分支并提交 PR。
+# - 合入 main 前统一由主维护者 @LukeNcCode 作为 Code Owner 完成 Review，并确保 Windows CI 通过。
+# - 若后续团队扩张并确定固定模块负责人，只需将对应路径后的负责人替换为具体成员即可。
+
+# 默认全局兜底
+*                                         @LukeNcCode
+
+# 公共基础层 / 图形引擎 / 平台服务
+/crates/deskpad/src/main.rs               @LukeNcCode
+/crates/deskpad/src/core/                 @LukeNcCode
+/crates/deskpad/src/graphics/             @LukeNcCode
+/crates/deskpad/src/platform/             @LukeNcCode
+
+# 业务功能域
+/crates/deskpad/src/features/dock/        @LukeNcCode
+/crates/deskpad/src/features/launchpad/   @LukeNcCode
+/crates/deskpad/src/features/top_bar/     @LukeNcCode
+/crates/deskpad/src/features/flyout/      @LukeNcCode
+/crates/deskpad/src/features/spotlight/   @LukeNcCode
+/crates/deskpad/src/features/capture/     @LukeNcCode
+/crates/deskpad/src/features/updater/     @LukeNcCode
+
+# Windows Shell 扩展、打包脚本与仓库治理配置
+/crates/deskpad_shell/                    @LukeNcCode
+/packaging/                               @LukeNcCode
+/.github/                                 @LukeNcCode

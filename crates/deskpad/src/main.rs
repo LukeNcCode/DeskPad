@@ -1,47 +1,9 @@
 #![windows_subsystem = "windows"]
 
-mod anim;
-mod app_catalog;
-mod app_vault;
-mod autostart;
-mod brightness;
-mod clipboard_history;
-mod config;
-mod connectivity;
-mod context_menu;
-mod desktop_icons;
-mod dock;
-mod dock_config;
-mod hotkey_hook;
-mod icon_loader;
-mod image_codec;
-mod ipc;
-mod launchpad;
-mod layout_store;
-mod liquid_glass;
-mod logger;
-mod long_screenshot;
-mod lyrics;
-mod media_control;
-mod ntfs_index;
-mod perf_monitor;
-mod persistence;
-mod renderer;
-mod screenshot;
-mod search;
-mod shortcuts;
-mod spotlight;
-mod spotlight_eval;
-mod status_flyout;
-mod system_status;
-mod taskbar_guard;
-mod theme;
-mod top_bar;
-mod tray_proxy;
-mod updater;
-mod wallpaper;
-mod win32_util;
-mod window_tracker;
+mod core;
+mod features;
+mod graphics;
+mod platform;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -54,10 +16,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, MSG, TranslateMessage,
 };
 
-use ipc::{
+use crate::core::ipc::{
     SingleInstanceGuard, WM_DESKPAD_COLLECT, WM_DESKPAD_QUIT, WM_DESKPAD_RESTORE, WM_DESKPAD_SHOW,
     WM_DESKPAD_TOGGLE,
 };
+use crate::core::{anim, ipc, logger, win32_util};
+use crate::features::launchpad;
+use crate::features::spotlight::ntfs_index;
+use crate::platform::{app_vault, desktop_icons, shortcuts, taskbar_guard};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LaunchMode {
@@ -334,6 +300,11 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::{config, layout_store};
+    use crate::features::dock::config as dock_config;
+    use crate::features::spotlight;
+    use crate::graphics::{icon_loader, liquid_glass};
+    use crate::platform::{system_status, window_tracker};
 
     #[test]
     fn verifies_win11_route1_layout_and_gpu_pipeline() {

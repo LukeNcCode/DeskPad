@@ -1,0 +1,13 @@
+pub mod app_catalog;
+pub mod app_vault;
+pub mod brightness;
+pub mod connectivity;
+pub mod desktop_icons;
+pub mod hotkey_hook;
+pub mod lyrics;
+pub mod media_control;
+pub mod shortcuts;
+pub mod system_status;
+pub mod taskbar_guard;
+pub mod tray_proxy;
+pub mod window_tracker;

@@ -71,3 +71,9 @@ dist\DeskPad-Setup-4.9.9.exe
 - `deskpad.exe --restore`：恢复显示桌面应用快捷方式（按原坐标还原）
 - `deskpad.exe --restore-taskbar`：一键紧急恢复 Windows 11 原生任务栏
 - `deskpad.exe --quit`：安全恢复原生任务栏并彻底退出后台常驻进程
+
+## 架构与协作开发
+
+- 项目模块分层与目录说明：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- 多人分支协作流程、本地单测与 PR 规范：[CONTRIBUTING.md](CONTRIBUTING.md)
+- 自动化检查：所有合入 `main` 的 PR 均需通过 `.github/workflows/ci.yml`（Windows 编译零警告检查与单元测试）及 `CODEOWNERS` 审查。

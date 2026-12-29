@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  build-and-test:
+    name: Build & Test (Windows)
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify Inno Setup script UTF-8 BOM
+        shell: pwsh
+        run: |
+          $issPath = (Resolve-Path "packaging/DeskPad.iss").Path
+          $bytes = [System.IO.File]::ReadAllBytes($issPath)
+          if ($bytes.Length -lt 3 -or $bytes[0] -ne 0xEF -or $bytes[1] -ne 0xBB -or $bytes[2] -ne 0xBF) {
+            Write-Error "packaging/DeskPad.iss MUST retain a UTF-8 BOM (EF BB BF) so Chinese strings render cleanly in Inno Setup."
+            exit 1
+          }
+          Write-Host "packaging/DeskPad.iss UTF-8 BOM verified."
+
+      - name: Check workspace and tests (warnings denied)
+        shell: pwsh
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo check --workspace --tests
+
+      - name: Test deskpad_shell crate
+        shell: pwsh
+        run: cargo test -p deskpad_shell -- --test-threads=1
+
+      - name: Run headless-compatible unit tests
+        shell: pwsh
+        run: |
+          cargo test -p deskpad -- --test-threads=1 `
+            --skip verifies_win11_route1_layout_and_gpu_pipeline `
+            --skip hardware_dwm_vsync_pacer_delivers_native_ticks_without_false_stalls `
+            --skip live_monitor_wallpaper_loads_and_caches_cleanly `
+            --skip live_dcomp_visual3_and_present1_dirty_rects_succeed `
+            --skip itaskbarlist3_hrinit_and_progress_succeed_with_tray_proxy_at_zrank_1 `
+            --skip enumerates_live_apps_folder_quickly_and_filters_noise `
+            --skip resolves_explorer_shell_dispatch_for_unelevated_app_launch

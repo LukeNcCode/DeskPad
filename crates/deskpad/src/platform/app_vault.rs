@@ -1,0 +1,1495 @@
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED};
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM, MOVEFILE_COPY_ALLOWED, MOVEFILE_REPLACE_EXISTING,
+    MOVEFILE_WRITE_THROUGH, MOVE_FILE_FLAGS, MoveFileExW,
+};
+use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
+use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
+use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+use crate::platform::desktop_icons;
+use crate::core::layout_store::{self, DesktopLayout};
+use crate::core::persistence::{self, LoadOutcome};
+use crate::platform::shortcuts;
+use crate::core::win32_util;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultState {
+    #[serde(default)]
+    pub collected: bool,
+    /// When `collected == true`, automatically tuck newly installed User Desktop app shortcuts
+    /// into DeskPad's Launchpad vault so Desktop stays clean like macOS.
+    #[serde(default = "default_true")]
+    pub auto_collect_new: bool,
+    #[serde(skip)]
+    pub load_failed_io: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for VaultState {
+    fn default() -> Self {
+        Self {
+            collected: false,
+            auto_collect_new: true,
+            load_failed_io: false,
+        }
+    }
+}
+
+pub fn vault_root() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("DeskPad").join("Vault")
+}
+
+pub fn state_path() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("DeskPad").join("vault_state.json")
+}
+
+pub fn vault_user_dir() -> PathBuf {
+    vault_root().join("user")
+}
+
+pub fn vault_public_dir() -> PathBuf {
+    vault_root().join("public")
+}
+
+/// Snapshot #1: Original Desktop layout (all app shortcuts + real folders/documents + system icons).
+pub fn original_layout_path() -> PathBuf {
+    vault_root().join("original_layout.json")
+}
+
+/// Snapshot #2: Clean/Organized Desktop layout (independent positions of real folders/documents + system icons).
+pub fn clean_layout_path() -> PathBuf {
+    vault_root().join("clean_layout.json")
+}
+
+/// Legacy single-layout path from v2.1–v3.2 (migrated seamlessly into `original_layout.json` on first load).
+fn legacy_layout_path() -> PathBuf {
+    vault_root().join("layout.json")
+}
+
+fn load_original_layout() -> DesktopLayout {
+    let p = original_layout_path();
+    if p.exists() {
+        DesktopLayout::load(&p)
+    } else {
+        DesktopLayout::load(&legacy_layout_path())
+    }
+}
+
+pub fn ensure_vault_dirs() {
+    let _ = win32_util::safe_create_dir_all(&vault_user_dir());
+    let _ = win32_util::safe_create_dir_all(&vault_public_dir());
+}
+
+impl VaultState {
+    pub fn load() -> Self {
+        ensure_vault_dirs();
+        match persistence::load_json_with_backup::<VaultState>(&state_path()) {
+            LoadOutcome::Loaded(s) => s,
+            LoadOutcome::NotFound | LoadOutcome::Corrupt { .. } => Self::default(),
+            LoadOutcome::IoError => Self {
+                load_failed_io: true,
+                ..Self::default()
+            },
+        }
+    }
+
+    pub fn save(&self) {
+        if self.load_failed_io {
+            return;
+        }
+        ensure_vault_dirs();
+        let _ = persistence::atomic_write_json(&state_path(), self, true);
+    }
+}
+
+/// Strictly identifies ONLY application shortcuts/launchers (`.lnk` excluding folder shortcuts,
+/// `.url`, `.appref-ms`, `.exe`). Real user documents, folders, and reparse points ALWAYS return
+/// `false` and remain 100% untouched on the native Windows Desktop!
+pub fn is_collectable_app_shortcut(path: &Path) -> bool {
+    if win32_util::is_reparse_point(path) {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.is_dir() {
+        return false;
+    }
+    let attrs = meta.file_attributes();
+    if (attrs & FILE_ATTRIBUTE_HIDDEN.0) != 0 || (attrs & FILE_ATTRIBUTE_SYSTEM.0) != 0 {
+        return false;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "lnk" => !shortcuts::is_folder_lnk(path),
+        "url" | "appref-ms" | "exe" => true,
+        _ => false,
+    }
+}
+
+/// Strict allowlist for files permitted to be restored into Admin-protected `Public\Desktop`:
+/// ONLY non-reparse-point shortcut files (`.lnk`, `.url`, `.appref-ms`), NEVER arbitrary executables
+/// or scripts dropped into user-writable `%LOCALAPPDATA%\DeskPad\Vault\public`.
+fn is_safe_public_restore_entry(path: &Path) -> bool {
+    if win32_util::is_reparse_point(path) {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.is_dir() {
+        return false;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(ext.as_str(), "lnk" | "url" | "appref-ms")
+}
+
+fn is_managed_vault_or_desktop_dir(dir: &Path) -> bool {
+    if win32_util::has_reparse_point_in_ancestors(dir) {
+        return false;
+    }
+    let target = norm_dir_key(dir);
+    let mut allowed = vec![norm_dir_key(&vault_user_dir()), norm_dir_key(&vault_public_dir())];
+    if let Some(u) = desktop_icons::get_user_desktop_path() {
+        allowed.push(norm_dir_key(&u));
+    }
+    if let Some(p) = shortcuts::get_public_desktop_path() {
+        allowed.push(norm_dir_key(&p));
+    }
+    allowed.iter().any(|a| a == &target)
+}
+
+fn is_vault_dir(dir: &Path) -> bool {
+    let target = norm_dir_key(dir);
+    target == norm_dir_key(&vault_user_dir()) || target == norm_dir_key(&vault_public_dir())
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn SetNamedSecurityInfoW(
+        p_object_name: *mut u16,
+        object_type: u32,
+        security_info: u32,
+        psid_owner: *mut std::ffi::c_void,
+        psid_group: *mut std::ffi::c_void,
+        p_dacl: *mut std::ffi::c_void,
+        p_sacl: *mut std::ffi::c_void,
+    ) -> u32;
+}
+
+/// Resets NTFS DACL inheritance on files moved into `C:\Users\Public\Desktop` so they inherit
+/// Admin-protected Public Desktop ACLs instead of preserving a Medium-IL user-writable ACL.
+fn reset_inherited_dacl(path: &Path) {
+    const SE_FILE_OBJECT: u32 = 1;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const UNPROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x2000_0000;
+    let mut wide = win32_util::path_to_wide(path);
+    unsafe {
+        let _ = SetNamedSecurityInfoW(
+            wide.as_mut_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+    }
+}
+
+fn is_public_desktop_dir(dir: &Path) -> bool {
+    shortcuts::get_public_desktop_path()
+        .map(|p| norm_dir_key(&p) == norm_dir_key(dir))
+        .unwrap_or(false)
+}
+
+/// Switches to Clean/Organized Desktop:
+/// 1. Saves current Original Desktop full coordinates into Snapshot #1 (`original_layout.json`).
+/// 2. Collects ONLY app shortcuts into Vault (leaving all real documents/folders untouched in place!).
+/// 3. Restores Snapshot #2 (`clean_layout.json`) so folders/documents/system icons glide into their
+///    independent Clean Desktop arrangement!
+pub fn collect_desktop_apps() -> VaultState {
+    ensure_vault_dirs();
+    desktop_icons::set_desktop_icons_visible(true);
+
+    let prev_state = VaultState::load();
+
+    // 1. If currently on Original Desktop, snapshot EVERY icon's position into original_layout.json
+    if !prev_state.collected {
+        if let Some(live_layout) = layout_store::capture_desktop_layout() {
+            let mut orig = load_original_layout();
+            orig.merge_from(&live_layout);
+            orig.save(&original_layout_path());
+        }
+    }
+
+    // 2. Move ONLY app shortcuts from User Desktop -> Vault\user\
+    if let Some(user_desktop) = desktop_icons::get_user_desktop_path() {
+        let _ = move_matching_entries(&user_desktop, &vault_user_dir(), true, false);
+    }
+
+    // 3. Move ONLY app shortcuts from Public Desktop -> Vault\public\ (elevated helper if needed)
+    if let Some(public_desktop) = shortcuts::get_public_desktop_path() {
+        move_public_shortcuts_with_elevation(&public_desktop, &vault_public_dir());
+    }
+
+    let mut state = VaultState::load();
+    state.collected = true;
+    state.save();
+
+    // 4. Switch desktop icons to Snapshot #2 (`clean_layout.json`), or initialize it on first switch!
+    let clean_path = clean_layout_path();
+    let clean_layout = DesktopLayout::load(&clean_path);
+    if !clean_layout.items.is_empty() {
+        layout_store::restore_full_layout(&clean_layout, &[]);
+    } else {
+        layout_store::refresh_desktop_view();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if let Some(initial_clean) = layout_store::capture_desktop_layout() {
+            initial_clean.save(&clean_path);
+        }
+    }
+
+    state
+}
+
+/// Silently collects any newly created app shortcuts on Desktop when `collected && auto_collect_new`.
+/// Collects User Desktop into `Vault\user\` and, when DeskPad has permission (e.g. elevated via
+/// `DeskPadAutoStart`), ALSO silently collects new `Public\Desktop` shortcuts into `Vault\public\`
+/// with ZERO UAC prompts so upgrading installers never leave duplicate icons behind!
+pub fn auto_collect_new_user_shortcuts() -> bool {
+    let state = VaultState::load();
+    if !state.collected || !state.auto_collect_new {
+        return false;
+    }
+    let user_desktop = desktop_icons::get_user_desktop_path();
+    let public_desktop = shortcuts::get_public_desktop_path();
+
+    let has_user = user_desktop
+        .as_deref()
+        .map(has_collectable_shortcuts)
+        .unwrap_or(false);
+    let has_public = public_desktop
+        .as_deref()
+        .map(has_collectable_shortcuts)
+        .unwrap_or(false);
+    if !has_user && !has_public {
+        return false;
+    }
+
+    let live_before = layout_store::capture_desktop_layout();
+    let mut moved = Vec::new();
+    if has_user {
+        if let Some(ref ud) = user_desktop {
+            moved.extend(move_matching_entries(ud, &vault_user_dir(), true, false));
+        }
+    }
+    if has_public {
+        if let Some(ref pd) = public_desktop {
+            // `stop_on_access_denied = true`: silently skips Public Desktop if running unelevated (never pops UAC!)
+            moved.extend(move_matching_entries(pd, &vault_public_dir(), true, true));
+        }
+    }
+    if !moved.is_empty() {
+        if let Some(live) = live_before {
+            let mut orig = load_original_layout();
+            orig.merge_only_keys(&live, &moved);
+            orig.save(&original_layout_path());
+        }
+        layout_store::refresh_desktop_view();
+        return true;
+    }
+    false
+}
+
+/// Switches back to Original Desktop:
+/// 1. Saves current Clean Desktop arrangement (folders/documents/system icons) into Snapshot #2 (`clean_layout.json`).
+/// 2. Restores all collected app shortcuts from Vault back onto User + Public Desktop.
+/// 3. Restores FULL Snapshot #1 (`original_layout.json`) — repositioning BOTH restored app shortcuts
+///    AND all real folders/documents/system icons back to their exact Original Desktop coordinates!
+pub fn restore_desktop_apps() -> VaultState {
+    ensure_vault_dirs();
+    desktop_icons::set_desktop_icons_visible(true);
+
+    let prev_state = VaultState::load();
+
+    // 1. Save Clean Desktop snapshot BEFORE switching back to Original Desktop!
+    if prev_state.collected {
+        if let Some(live_clean) = layout_store::capture_desktop_layout() {
+            live_clean.save(&clean_layout_path());
+        }
+    }
+
+    let mut restored_keys = Vec::new();
+    if let Some(user_desktop) = desktop_icons::get_user_desktop_path() {
+        restored_keys.extend(move_matching_entries(
+            &vault_user_dir(),
+            &user_desktop,
+            false,
+            false,
+        ));
+    }
+
+    if let Some(public_desktop) = shortcuts::get_public_desktop_path() {
+        restored_keys.extend(restore_public_with_elevation(
+            &vault_public_dir(),
+            &public_desktop,
+        ));
+        // Safety fallback: if UAC was cancelled and shortcuts remain in Vault\public\, restore to User Desktop
+        if has_any_entries(&vault_public_dir()) {
+            if let Some(user_desktop) = desktop_icons::get_user_desktop_path() {
+                restored_keys.extend(move_matching_entries(
+                    &vault_public_dir(),
+                    &user_desktop,
+                    false,
+                    false,
+                ));
+            }
+        }
+    }
+
+    let remaining_user = has_any_entries_or_unreadable(&vault_user_dir());
+    let remaining_pub = has_any_entries_or_unreadable(&vault_public_dir());
+    let mut state = VaultState::load();
+    if !remaining_user && !remaining_pub {
+        state.collected = false;
+    } else {
+        state.collected = true;
+        crate::core::logger::log_warn(
+            "vault",
+            &format!(
+                "partial restore: remaining items still in vault (user={}, public={}); keeping collected=true for retry",
+                remaining_user, remaining_pub
+            ),
+        );
+    }
+    state.save();
+
+    // 3. Apply FULL Original Desktop snapshot (restored shortcuts + folders + documents + system icons!)
+    let original_layout = load_original_layout();
+    layout_store::restore_full_layout(&original_layout, &restored_keys);
+    state
+}
+
+#[cfg(test)]
+fn restore_vault_dirs_for_test(
+    vault_user: &Path,
+    vault_public: &Path,
+    user_desktop: &Path,
+    public_desktop: &Path,
+    state_file: &Path,
+) -> VaultState {
+    let _ = move_matching_entries(vault_user, user_desktop, false, false);
+    let _ = move_matching_entries(vault_public, public_desktop, false, false);
+    let mut state: VaultState = match persistence::load_json_with_backup(state_file) {
+        LoadOutcome::Loaded(s) => s,
+        _ => VaultState::default(),
+    };
+    let still_has_items =
+        has_any_entries_or_unreadable(vault_user) || has_any_entries_or_unreadable(vault_public);
+    state.collected = still_has_items;
+    let _ = persistence::atomic_write_json(state_file, &state, true);
+    state
+}
+
+pub fn set_auto_collect_new(enabled: bool) -> VaultState {
+    let mut state = VaultState::load();
+    state.auto_collect_new = enabled;
+    state.save();
+    state
+}
+
+/// Transparently resolves any app/executable/shortcut path across live Desktop (`User` / `Public`)
+/// and DeskPad's Vault (`Vault\user` / `Vault\public`):
+/// - If `path` already exists where it points, returns it immediately.
+/// - If a Desktop `.exe` / shortcut was moved into Vault by "整理桌面" (or restored from Vault back
+///   to Desktop), automatically locates its live copy so Dock icons, launching, and running-window
+///   grouping NEVER break regardless of Desktop mode!
+pub fn resolve_live_path(path: &Path) -> PathBuf {
+    let mut dirs = Vec::with_capacity(4);
+    if let Some(u) = desktop_icons::get_user_desktop_path() {
+        dirs.push(u);
+    }
+    dirs.push(vault_user_dir());
+    if let Some(p) = shortcuts::get_public_desktop_path() {
+        dirs.push(p);
+    }
+    dirs.push(vault_public_dir());
+    resolve_live_path_in_dirs(path, &dirs)
+}
+
+fn norm_dir_key(p: &Path) -> String {
+    p.to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_lowercase()
+}
+
+fn resolve_live_path_in_dirs(path: &Path, sibling_dirs: &[PathBuf]) -> PathBuf {
+    if path.exists() {
+        return path.to_path_buf();
+    }
+    let Some(fname) = path.file_name() else {
+        return path.to_path_buf();
+    };
+    let Some(parent) = path.parent() else {
+        return path.to_path_buf();
+    };
+    let parent_norm = norm_dir_key(parent);
+    let managed = sibling_dirs.iter().any(|d| norm_dir_key(d) == parent_norm);
+    if !managed {
+        return path.to_path_buf();
+    }
+    for dir in sibling_dirs {
+        let cand = dir.join(fname);
+        if cand.exists() {
+            return cand;
+        }
+    }
+    // If a previously pinned `Name (2).lnk` was canonically deduplicated back to `Name.lnk`,
+    // resolve transparently to the clean canonical shortcut so Dock pins never break.
+    if let Some(clean_name) = strip_copy_suffix(fname) {
+        for dir in sibling_dirs {
+            let cand = dir.join(&clean_name);
+            if cand.exists() {
+                return cand;
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Called by the uninstaller: restores all vaulted app shortcuts to their exact original positions
+/// and makes sure native desktop icons are visible.
+pub fn prepare_uninstall_restore() {
+    let _ = restore_desktop_apps();
+    desktop_icons::set_desktop_icons_visible(true);
+}
+
+pub fn run_move_shortcuts_command(src: &Path, dst: &Path) {
+    // `--move-shortcuts` is strictly Desktop -> Vault (never into Public Desktop!)
+    if !is_managed_vault_or_desktop_dir(src)
+        || !is_managed_vault_or_desktop_dir(dst)
+        || is_public_desktop_dir(dst)
+        || !is_vault_dir(dst)
+    {
+        return;
+    }
+    if win32_util::safe_create_dir_all(dst).is_err() {
+        return;
+    }
+    let _ = move_matching_entries(src, dst, true, false);
+}
+
+pub fn run_move_dir_command(src: &Path, dst: &Path) {
+    // `--move-dir` is strictly Vault -> Desktop restoration
+    if !is_managed_vault_or_desktop_dir(src)
+        || !is_managed_vault_or_desktop_dir(dst)
+        || !is_vault_dir(src)
+    {
+        return;
+    }
+    if win32_util::safe_create_dir_all(dst).is_err() {
+        return;
+    }
+    let _ = move_matching_entries(src, dst, false, false);
+}
+
+pub fn run_move_file_command(src_file: &Path, dst_dir: &Path) {
+    let Some(src_parent) = src_file.parent() else {
+        return;
+    };
+    if !is_managed_vault_or_desktop_dir(src_parent)
+        || !is_managed_vault_or_desktop_dir(dst_dir)
+        || win32_util::has_reparse_point_in_ancestors(src_file)
+    {
+        return;
+    }
+    if is_public_desktop_dir(dst_dir) && !is_safe_public_restore_entry(src_file) {
+        return;
+    }
+    if win32_util::safe_create_dir_all(dst_dir).is_err() {
+        return;
+    }
+    let _ = move_single_file(src_file, dst_dir);
+}
+
+fn has_collectable_shortcuts(dir: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    rd.flatten().any(|e| is_collectable_app_shortcut(&e.path()))
+}
+
+fn has_any_entries(dir: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    rd.flatten().any(|e| {
+        let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+        name != "desktop.ini" && name != "thumbs.db"
+    })
+}
+
+/// Fail-closed check used before marking `collected = false`: returns `true` if `dir` still holds
+/// any restorable item OR if reading `dir` failed (so pending restore entries are never lost).
+fn has_any_entries_or_unreadable(dir: &Path) -> bool {
+    if !dir.exists() {
+        return false;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return true;
+    };
+    for ent in rd {
+        let Ok(e) = ent else {
+            return true;
+        };
+        let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+        if name != "desktop.ini" && name != "thumbs.db" && !e.path().is_dir() {
+            return true;
+        }
+    }
+    false
+}
+
+fn should_move_entry(
+    path: &Path,
+    file_name_lower: &str,
+    only_app_shortcuts: bool,
+    dst_is_public: bool,
+) -> bool {
+    // Unconditionally enforce Public Desktop restore allowlist (never bypassed by `only_app_shortcuts`!)
+    if dst_is_public && !is_safe_public_restore_entry(path) {
+        return false;
+    }
+    if only_app_shortcuts {
+        is_collectable_app_shortcut(path)
+    } else if !dst_is_public {
+        !(file_name_lower == "desktop.ini" || file_name_lower == "thumbs.db" || path.is_dir())
+    } else {
+        true
+    }
+}
+
+fn move_matching_entries(
+    src_dir: &Path,
+    dst_dir: &Path,
+    only_app_shortcuts: bool,
+    stop_on_access_denied: bool,
+) -> Vec<String> {
+    let mut moved = Vec::new();
+    if win32_util::has_reparse_point_in_ancestors(src_dir)
+        || win32_util::has_reparse_point_in_ancestors(dst_dir)
+    {
+        return moved;
+    }
+    if win32_util::safe_create_dir_all(dst_dir).is_err() {
+        return moved;
+    }
+    let dst_is_public = is_public_desktop_dir(dst_dir);
+    let Ok(rd) = fs::read_dir(src_dir) else {
+        return moved;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if win32_util::has_reparse_point_under(src_dir, &path) {
+            continue;
+        }
+        let name_lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if !should_move_entry(&path, &name_lower, only_app_shortcuts, dst_is_public) {
+            continue;
+        }
+        match move_single_file(&path, dst_dir) {
+            Ok(name) => moved.push(name),
+            Err(code) if stop_on_access_denied && code == ERROR_ACCESS_DENIED.0 => break,
+            Err(code) => {
+                crate::core::logger::log_warn(
+                    "vault",
+                    &format!(
+                        "move_single_file failed (err={}) for {} -> {}",
+                        code,
+                        path.display(),
+                        dst_dir.display()
+                    ),
+                );
+            }
+        }
+    }
+    moved
+}
+
+fn move_public_shortcuts_with_elevation(src_dir: &Path, dst_dir: &Path) {
+    if !has_collectable_shortcuts(src_dir) {
+        return;
+    }
+    let _ = move_matching_entries(src_dir, dst_dir, true, true);
+    if !has_collectable_shortcuts(src_dir) {
+        return;
+    }
+    let _ = run_elevated_self_args(&format!(
+        "--move-shortcuts {} {}",
+        shortcuts::quote_windows_arg(&src_dir.to_string_lossy()),
+        shortcuts::quote_windows_arg(&dst_dir.to_string_lossy()),
+    ));
+}
+
+fn restore_public_with_elevation(src_dir: &Path, dst_dir: &Path) -> Vec<String> {
+    if !has_any_entries(src_dir) {
+        return Vec::new();
+    }
+    let expected: Vec<String> = fs::read_dir(src_dir)
+        .ok()
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| !e.path().is_dir())
+                .filter_map(|e| e.file_name().into_string().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut moved = move_matching_entries(src_dir, dst_dir, false, true);
+    if !has_any_entries(src_dir) {
+        return moved;
+    }
+    if run_elevated_self_args(&format!(
+        "--move-dir {} {}",
+        shortcuts::quote_windows_arg(&src_dir.to_string_lossy()),
+        shortcuts::quote_windows_arg(&dst_dir.to_string_lossy()),
+    )) {
+        return expected;
+    }
+    moved.retain(|n| dst_dir.join(n).exists());
+    moved
+}
+
+fn run_elevated_self_args(params: &str) -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let exe_w: Vec<u16> = exe.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let params_w: Vec<u16> = params.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let mut sei = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS,
+            lpVerb: w!("runas"),
+            lpFile: PCWSTR(exe_w.as_ptr()),
+            lpParameters: PCWSTR(params_w.as_ptr()),
+            nShow: SW_HIDE.0,
+            ..Default::default()
+        };
+        if ShellExecuteExW(&mut sei).is_err() {
+            return false;
+        }
+        let mut ok = true;
+        if !sei.hProcess.is_invalid() {
+            let _ = WaitForSingleObject(sei.hProcess, INFINITE);
+            let mut exit_code: u32 = 1;
+            if GetExitCodeProcess(sei.hProcess, &mut exit_code).is_ok() {
+                ok = exit_code == 0;
+            }
+            let _ = CloseHandle(sei.hProcess);
+        }
+        ok
+    }
+}
+
+/// Strips Windows / DeskPad collision copy suffixes from a filename, e.g.:
+/// - `Mizar (2).lnk` -> `Some("Mizar.lnk")`
+/// - `Mizar - 副本.lnk` / `Mizar - 副本 (2).lnk` -> `Some("Mizar.lnk")`
+/// - `Mizar - Copy.lnk` / `Mizar - Copy (2).lnk` -> `Some("Mizar.lnk")`
+/// Returns `None` if the filename does not end with a recognized copy suffix.
+pub fn strip_copy_suffix(file_name: &OsStr) -> Option<OsString> {
+    let p = Path::new(file_name);
+    let stem = p.file_stem()?.to_str()?;
+    let ext = p.extension().and_then(|e| e.to_str());
+
+    let mut cur = stem.trim_end();
+    let mut stripped = false;
+    loop {
+        let before = cur;
+        // Strip trailing ` (N)` where N >= 2 is all ASCII digits
+        if let Some(open) = cur.rfind(" (") {
+            if cur.ends_with(')') {
+                let digits = &cur[open + 2..cur.len() - 1];
+                if !digits.is_empty()
+                    && digits.bytes().all(|b| b.is_ascii_digit())
+                    && digits.parse::<u32>().map(|n| n >= 2).unwrap_or(false)
+                {
+                    let head = cur[..open].trim_end();
+                    if !head.is_empty() {
+                        cur = head;
+                        stripped = true;
+                        continue;
+                    }
+                }
+            }
+        }
+        // Strip trailing ` - 副本` or ` - Copy` (case-insensitive)
+        if let Some(head) = cur.strip_suffix(" - 副本") {
+            let head = head.trim_end();
+            if !head.is_empty() {
+                cur = head;
+                stripped = true;
+                continue;
+            }
+        }
+        if cur.len() > 7 && cur.as_bytes()[cur.len() - 7..].eq_ignore_ascii_case(b" - copy") {
+            let head = cur[..cur.len() - 7].trim_end();
+            if !head.is_empty() {
+                cur = head;
+                stripped = true;
+                continue;
+            }
+        }
+        if cur == before {
+            break;
+        }
+    }
+
+    if !stripped || cur.is_empty() {
+        return None;
+    }
+    let clean = match ext {
+        Some(e) if !e.is_empty() => format!("{cur}.{e}"),
+        _ => cur.to_string(),
+    };
+    Some(OsString::from(clean))
+}
+
+/// Returns `true` if `path`'s filename carries a collision copy suffix such as ` (2)` or ` - 副本`.
+pub fn has_copy_suffix(path: &Path) -> bool {
+    path.file_name()
+        .and_then(strip_copy_suffix)
+        .is_some()
+}
+
+fn is_deduplicatable_shortcut(path: &Path) -> bool {
+    if win32_util::is_reparse_point(path) {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.is_dir() {
+        return false;
+    }
+    let attrs = meta.file_attributes();
+    if (attrs & FILE_ATTRIBUTE_HIDDEN.0) != 0 || (attrs & FILE_ATTRIBUTE_SYSTEM.0) != 0 {
+        return false;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "lnk" => !shortcuts::is_folder_lnk(path),
+        "url" | "appref-ms" => true,
+        _ => false,
+    }
+}
+
+fn identities_are_same_app(
+    id_a: &shortcuts::ShortcutIdentity,
+    id_b: &shortcuts::ShortcutIdentity,
+) -> bool {
+    match (id_a, id_b) {
+        (
+            shortcuts::ShortcutIdentity::Lnk {
+                target_lower: ta,
+                target_exists: ea,
+                args_lower: aa,
+                custom_workdir_lower: wa,
+                aumid_lower: ua,
+            },
+            shortcuts::ShortcutIdentity::Lnk {
+                target_lower: tb,
+                target_exists: eb,
+                args_lower: ab,
+                custom_workdir_lower: wb,
+                aumid_lower: ub,
+            },
+        ) => {
+            if wa != wb {
+                return false;
+            }
+            // 1. Exact same target path + args + custom workdir (+ matching AUMID when both specify one)
+            if !ta.is_empty() && ta == tb && aa == ab {
+                if ua.is_empty() || ub.is_empty() || ua == ub {
+                    return true;
+                }
+            }
+            // 2. Store/UWP shortcut with matching non-empty AUMID and no distinct file targets
+            if ta.is_empty() && tb.is_empty() && !ua.is_empty() && ua == ub && aa == ab {
+                return true;
+            }
+            // 3. Versioned-folder upgrade (e.g. `app-1.0\Mizar.exe` -> `app-1.1\Mizar.exe`):
+            //    one target is gone after upgrade while the other exists, same non-generic exe basename & args.
+            if !ta.is_empty() && !tb.is_empty() && aa == ab && (ea != eb) {
+                if let (Some(base_a), Some(base_b)) = (
+                    crate::features::dock::config::non_generic_exe_basename(Path::new(ta)),
+                    crate::features::dock::config::non_generic_exe_basename(Path::new(tb)),
+                ) {
+                    if base_a == base_b {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        (shortcuts::ShortcutIdentity::Url(ua), shortcuts::ShortcutIdentity::Url(ub)) => {
+            !ua.is_empty() && ua == ub
+        }
+        (shortcuts::ShortcutIdentity::AppRef(ha), shortcuts::ShortcutIdentity::AppRef(hb)) => {
+            !ha.is_empty() && ha == hb
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` when two files represent the same application shortcut (e.g. a software updater
+/// recreated `App.lnk` or renamed `App Old.lnk` -> `App.lnk` while another copy existed locally),
+/// so we replace/deduplicate cleanly instead of leaving duplicate shortcuts on Desktop or in Vault!
+fn shortcuts_are_same_app(a: &Path, b: &Path) -> bool {
+    let ext_a = a
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let ext_b = b
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext_a != ext_b {
+        return false;
+    }
+
+    // Fast path: identical small files (including identical .lnk / .url / .appref-ms)
+    if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) {
+        if ma.len() == mb.len() && ma.len() > 0 && ma.len() <= 256 * 1024 {
+            if let (Ok(ba), Ok(bb)) = (fs::read(a), fs::read(b)) {
+                if ba == bb {
+                    return true;
+                }
+            }
+        }
+        if ext_a == "exe" {
+            // For raw `.exe` binaries, ONLY treat as duplicate if exact size + SHA-256 match!
+            if ma.len() != mb.len() || ma.len() > 64 * 1024 * 1024 {
+                return false;
+            }
+            return match (fs::read(a), fs::read(b)) {
+                (Ok(ba), Ok(bb)) => {
+                    crate::features::updater::sha256_hex(&ba) == crate::features::updater::sha256_hex(&bb)
+                }
+                _ => false,
+            };
+        }
+    }
+
+    let (Some(id_a), Some(id_b)) = (
+        shortcuts::read_shortcut_identity(a),
+        shortcuts::read_shortcut_identity(b),
+    ) else {
+        return false;
+    };
+
+    identities_are_same_app(&id_a, &id_b)
+}
+
+fn identity_is_dangling(id: &shortcuts::ShortcutIdentity) -> bool {
+    matches!(
+        id,
+        shortcuts::ShortcutIdentity::Lnk {
+            target_lower,
+            target_exists: false,
+            ..
+        } if !target_lower.is_empty()
+    )
+}
+
+fn is_dangling_shortcut(path: &Path) -> bool {
+    shortcuts::read_shortcut_identity(path)
+        .as_ref()
+        .map(identity_is_dangling)
+        .unwrap_or(false)
+}
+
+fn file_mtime(path: &Path) -> Option<std::time::SystemTime> {
+    fs::metadata(path).ok().and_then(|m| m.modified().ok())
+}
+
+/// Removes any other same-app shortcut (including historical `Name (2).lnk` or renamed old shortcuts)
+/// inside `dir` that points to the exact same application as `keeper`.
+fn remove_same_app_duplicates_in_dir(keeper: &Path, dir: &Path) {
+    if win32_util::has_reparse_point_in_ancestors(dir) {
+        return;
+    }
+    let keeper_norm = norm_dir_key(keeper);
+    let Some(keeper_id) = shortcuts::read_shortcut_identity(keeper) else {
+        return;
+    };
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if norm_dir_key(&p) == keeper_norm {
+            continue;
+        }
+        if !is_deduplicatable_shortcut(&p) {
+            continue;
+        }
+        if let Some(other_id) = shortcuts::read_shortcut_identity(&p) {
+            if identities_are_same_app(&keeper_id, &other_id) {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+}
+
+/// Removes obsolete same-app duplicates in `dst_dir` AND the sibling vault folder
+/// (`Vault\public` <-> `Vault\user`) when an app upgraded, renamed its shortcut, or switched
+/// between per-machine and per-user shortcut locations.
+fn remove_vault_same_app_duplicates(moved_dst: &Path, dst_dir: &Path) {
+    remove_same_app_duplicates_in_dir(moved_dst, dst_dir);
+    let sibling_dir = if norm_dir_key(dst_dir) == norm_dir_key(&vault_user_dir()) {
+        vault_public_dir()
+    } else if norm_dir_key(dst_dir) == norm_dir_key(&vault_public_dir()) {
+        vault_user_dir()
+    } else {
+        return;
+    };
+    remove_same_app_duplicates_in_dir(moved_dst, &sibling_dir);
+}
+
+/// Finds an existing same-app shortcut inside `dir` (matching either exact filename or a different
+/// filename such as `App (2).lnk` / old renamed `App (旧名).lnk`).
+fn find_same_app_shortcut_in_dir(src: &Path, dir: &Path) -> Option<PathBuf> {
+    if win32_util::has_reparse_point_in_ancestors(dir) {
+        return None;
+    }
+    let src_id = shortcuts::read_shortcut_identity(src)?;
+    let Ok(rd) = fs::read_dir(dir) else {
+        return None;
+    };
+    let mut best: Option<(bool, Option<std::time::SystemTime>, PathBuf)> = None;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !is_deduplicatable_shortcut(&p) {
+            continue;
+        }
+        let Some(other_id) = shortcuts::read_shortcut_identity(&p) else {
+            continue;
+        };
+        if !identities_are_same_app(&src_id, &other_id) {
+            continue;
+        }
+        let live = !identity_is_dangling(&other_id);
+        let mt = file_mtime(&p);
+        let replace = match &best {
+            None => true,
+            Some((b_live, b_mt, _)) => (live, mt) > (*b_live, *b_mt),
+        };
+        if replace {
+            best = Some((live, mt, p));
+        }
+    }
+    best.map(|(_, _, p)| p)
+}
+
+fn sibling_desktop_dir(dst_dir: &Path) -> Option<PathBuf> {
+    let target = norm_dir_key(dst_dir);
+    let user = desktop_icons::get_user_desktop_path();
+    let public = shortcuts::get_public_desktop_path();
+    if user
+        .as_ref()
+        .map(|u| norm_dir_key(u) == target)
+        .unwrap_or(false)
+    {
+        return public;
+    }
+    if public
+        .as_ref()
+        .map(|p| norm_dir_key(p) == target)
+        .unwrap_or(false)
+    {
+        return user;
+    }
+    None
+}
+
+fn move_single_file(src: &Path, dst_dir: &Path) -> Result<String, u32> {
+    move_single_file_with_mode(src, dst_dir, is_vault_dir(dst_dir))
+}
+
+fn move_single_file_with_mode(
+    src: &Path,
+    dst_dir: &Path,
+    prefer_src_on_duplicate: bool,
+) -> Result<String, u32> {
+    if win32_util::has_reparse_point_in_ancestors(src)
+        || win32_util::has_reparse_point_in_ancestors(dst_dir)
+    {
+        return Err(ERROR_ACCESS_DENIED.0);
+    }
+    let raw_fname = src.file_name().ok_or(1u32)?;
+    // If `src` itself is a copy-suffixed shortcut (e.g. historical `Mizar (2).lnk`), prefer its
+    // canonical base name `Mizar.lnk` when `dst_dir\Mizar.lnk` doesn't exist or is the same app!
+    let preferred_fname: OsString = match strip_copy_suffix(raw_fname) {
+        Some(clean) => {
+            let clean_dst = dst_dir.join(&clean);
+            if !clean_dst.exists()
+                || (!win32_util::is_reparse_point(&clean_dst)
+                    && shortcuts_are_same_app(src, &clean_dst))
+            {
+                clean
+            } else {
+                raw_fname.to_os_string()
+            }
+        }
+        None => raw_fname.to_os_string(),
+    };
+    let direct = dst_dir.join(&preferred_fname);
+    let mut replace_existing = false;
+    let dst = if direct.exists() {
+        if !win32_util::is_reparse_point(&direct) && shortcuts_are_same_app(src, &direct) {
+            if prefer_src_on_duplicate {
+                // Desktop -> Vault: the newly installed/upgraded shortcut replaces the older vaulted copy!
+                replace_existing = true;
+                direct
+            } else {
+                // Vault -> Desktop: if Desktop already holds an equal-or-newer live copy (e.g. app
+                // upgraded while vaulted), keep Desktop's copy untouched and delete the stale Vault copy!
+                let dst_dangling = is_dangling_shortcut(&direct);
+                let src_newer = match (file_mtime(src), file_mtime(&direct)) {
+                    (Some(ts), Some(td)) => ts > td,
+                    _ => false,
+                };
+                if !dst_dangling && !src_newer {
+                    let _ = fs::remove_file(src);
+                    let kept_name = direct
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    return Ok(kept_name);
+                }
+                replace_existing = true;
+                direct
+            }
+        } else {
+            // Genuinely distinct files/apps sharing a name -> preserve both safely via `Name (2).ext`
+            unique_dest_path(dst_dir, &preferred_fname)
+        }
+    } else {
+        // Check for a different-named same-app shortcut on Desktop (e.g. `Mizar (开阳星).lnk` vs
+        // `Mizar.lnk`, or cross-scope `User\Desktop` vs `Public\Desktop`) when restoring Vault -> Desktop!
+        if !prefer_src_on_duplicate {
+            let existing_on_desktop = find_same_app_shortcut_in_dir(src, dst_dir).or_else(|| {
+                sibling_desktop_dir(dst_dir)
+                    .and_then(|sib| find_same_app_shortcut_in_dir(src, &sib))
+            });
+            if let Some(existing) = existing_on_desktop {
+                let existing_dangling = is_dangling_shortcut(&existing);
+                let src_newer = match (file_mtime(src), file_mtime(&existing)) {
+                    (Some(ts), Some(td)) => ts > td,
+                    _ => false,
+                };
+                if !existing_dangling && !src_newer && !has_copy_suffix(&existing) {
+                    let _ = fs::remove_file(src);
+                    let kept_name = existing
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    return Ok(kept_name);
+                }
+            }
+        }
+        direct
+    };
+
+    if win32_util::is_reparse_point(&dst) {
+        return Err(ERROR_ACCESS_DENIED.0);
+    }
+    let final_name = dst
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_string();
+
+    let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let dst_is_public = is_public_desktop_dir(dst_dir);
+    let primary_flags = if replace_existing {
+        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+    } else {
+        MOVE_FILE_FLAGS(0)
+    };
+    let fallback_flags = if replace_existing {
+        MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH
+    } else {
+        MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH
+    };
+
+    unsafe {
+        if MoveFileExW(PCWSTR(src_w.as_ptr()), PCWSTR(dst_w.as_ptr()), primary_flags).is_ok() {
+            if dst_is_public {
+                reset_inherited_dacl(&dst);
+            }
+            if prefer_src_on_duplicate {
+                remove_vault_same_app_duplicates(&dst, dst_dir);
+            } else {
+                remove_same_app_duplicates_in_dir(&dst, dst_dir);
+            }
+            return Ok(final_name);
+        }
+        let err = windows::Win32::Foundation::GetLastError().0;
+        if err != ERROR_ACCESS_DENIED.0
+            && MoveFileExW(PCWSTR(src_w.as_ptr()), PCWSTR(dst_w.as_ptr()), fallback_flags).is_ok()
+        {
+            if dst_is_public {
+                reset_inherited_dacl(&dst);
+            }
+            if prefer_src_on_duplicate {
+                remove_vault_same_app_duplicates(&dst, dst_dir);
+            } else {
+                remove_same_app_duplicates_in_dir(&dst, dst_dir);
+            }
+            return Ok(final_name);
+        }
+        Err(err)
+    }
+}
+
+fn unique_dest_path(dst_dir: &Path, file_name: &OsStr) -> PathBuf {
+    let direct = dst_dir.join(file_name);
+    if !direct.exists() {
+        return direct;
+    }
+    let p = Path::new(file_name);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("item");
+    let ext = p.extension().and_then(|e| e.to_str());
+    for n in 2..1000 {
+        let cand = match ext {
+            Some(e) if !e.is_empty() => dst_dir.join(format!("{stem} ({n}).{e}")),
+            _ => dst_dir.join(format!("{stem} ({n})")),
+        };
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    direct
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collects_only_app_shortcuts_never_documents_or_folders() {
+        let base = std::env::temp_dir().join("deskpad_route1_filter_test");
+        let _ = fs::remove_dir_all(&base);
+        let src = base.join("desktop");
+        let dst = base.join("vault");
+        fs::create_dir_all(src.join("电力电子")).unwrap();
+        fs::write(src.join("notes.txt"), "hi").unwrap();
+        fs::write(src.join("report.pdf"), "pdf").unwrap();
+        fs::write(src.join("archive.zip"), "zip").unwrap();
+        fs::write(src.join("Game.url"), "[InternetShortcut]\nURL=steam://rungameid/1").unwrap();
+        fs::write(src.join("Tool.exe"), "mz").unwrap();
+
+        let moved = move_matching_entries(&src, &dst, true, false);
+        assert_eq!(moved.len(), 2);
+        assert!(src.join("电力电子").exists(), "Folders MUST stay on native Desktop");
+        assert!(src.join("notes.txt").exists(), "Documents MUST stay on native Desktop");
+        assert!(src.join("report.pdf").exists(), "PDFs MUST stay on native Desktop");
+        assert!(src.join("archive.zip").exists(), "Archives MUST stay on native Desktop");
+        assert!(dst.join("Game.url").exists(), ".url shortcut should move to vault");
+        assert!(dst.join("Tool.exe").exists(), ".exe app should move to vault");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolves_desktop_and_vault_exe_paths_bidirectionally() {
+        let base = std::env::temp_dir().join("deskpad_vault_live_resolve_test");
+        let _ = fs::remove_dir_all(&base);
+        let desktop = base.join("Desktop");
+        let vault = base.join("Vault").join("user");
+        fs::create_dir_all(&desktop).unwrap();
+        fs::create_dir_all(&vault).unwrap();
+        let dirs = vec![desktop.clone(), vault.clone()];
+
+        // 1. Pinned Desktop .exe moved into Vault -> resolves seamlessly to Vault\user\geek.exe
+        let desk_exe = desktop.join("geek.exe");
+        let vault_exe = vault.join("geek.exe");
+        fs::write(&vault_exe, "mz").unwrap();
+        assert_eq!(resolve_live_path_in_dirs(&desk_exe, &dirs), vault_exe);
+
+        // 2. Restored back from Vault to Desktop -> pinned Vault path resolves seamlessly back to Desktop\geek.exe
+        fs::remove_file(&vault_exe).unwrap();
+        fs::write(&desk_exe, "mz").unwrap();
+        assert_eq!(resolve_live_path_in_dirs(&vault_exe, &dirs), desk_exe);
+
+        // 3. Unrelated non-desktop path stays untouched
+        let other = base.join("ProgramFiles").join("geek.exe");
+        assert_eq!(resolve_live_path_in_dirs(&other, &dirs), other);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn public_desktop_restore_rejects_exe_even_when_only_app_shortcuts_is_true() {
+        let base = std::env::temp_dir().join(format!(
+            "deskpad_vault_public_whitelist_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let evil_exe = base.join("Evil.exe");
+        let app_url = base.join("App.url");
+        let notes = base.join("notes.txt");
+        fs::write(&evil_exe, "mz").unwrap();
+        fs::write(&app_url, "[InternetShortcut]\nURL=https://example.com").unwrap();
+        fs::write(&notes, "doc").unwrap();
+
+        // Regression H-09: dst_is_public=true MUST reject .exe even when only_app_shortcuts=true!
+        assert!(!should_move_entry(&evil_exe, "evil.exe", true, true));
+        assert!(!should_move_entry(&evil_exe, "evil.exe", false, true));
+        assert!(should_move_entry(&app_url, "app.url", true, true));
+        assert!(should_move_entry(&app_url, "app.url", false, true));
+        assert!(!should_move_entry(&notes, "notes.txt", true, true));
+        assert!(!should_move_entry(&notes, "notes.txt", false, true));
+        // Collecting from user Desktop into Vault (dst_is_public=false) still allows .exe
+        assert!(should_move_entry(&evil_exe, "evil.exe", true, false));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn deduplicates_upgraded_same_app_shortcuts_without_creating_copy_2_while_preserving_distinct_apps() {
+        use windows::core::Interface;
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
+        use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+
+        let _com = win32_util::ComGuard::init_sta();
+        let make_lnk = |lnk_path: &Path, target: &Path, args: &str, desc: &str| {
+            unsafe {
+                let link: IShellLinkW =
+                    CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+                let t_w = win32_util::path_to_wide(target);
+                link.SetPath(PCWSTR(t_w.as_ptr())).unwrap();
+                if !args.is_empty() {
+                    let a_w: Vec<u16> = args.encode_utf16().chain(std::iter::once(0)).collect();
+                    link.SetArguments(PCWSTR(a_w.as_ptr())).unwrap();
+                }
+                let d_w: Vec<u16> = desc.encode_utf16().chain(std::iter::once(0)).collect();
+                link.SetDescription(PCWSTR(d_w.as_ptr())).unwrap();
+                let persist: IPersistFile = link.cast().unwrap();
+                let p_w = win32_util::path_to_wide(lnk_path);
+                persist.Save(PCWSTR(p_w.as_ptr()), true).unwrap();
+            }
+        };
+
+        let base = std::env::temp_dir().join(format!(
+            "deskpad_vault_upgrade_dedup_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let desktop = base.join("desktop");
+        let vault = base.join("vault");
+        let apps = base.join("apps");
+        fs::create_dir_all(&desktop).unwrap();
+        fs::create_dir_all(&vault).unwrap();
+        fs::create_dir_all(&apps).unwrap();
+
+        let mizar_exe = apps.join("mizar-gui.exe");
+        let other_exe = apps.join("other-tool.exe");
+        fs::write(&mizar_exe, "mz").unwrap();
+        fs::write(&other_exe, "mz").unwrap();
+
+        // 1. Collect (Desktop -> Vault): upgraded `Mizar.lnk` pointing to the same exe replaces
+        //    older `Vault\Mizar.lnk` in-place -> ZERO `Mizar (2).lnk`!
+        let old_vault_lnk = vault.join("Mizar.lnk");
+        let new_desk_lnk = desktop.join("Mizar.lnk");
+        make_lnk(&old_vault_lnk, &mizar_exe, "", "Old Mizar");
+        make_lnk(&new_desk_lnk, &mizar_exe, "", "Upgraded Mizar v2");
+        let moved_name = move_single_file_with_mode(&new_desk_lnk, &vault, true).unwrap();
+        assert_eq!(moved_name, "Mizar.lnk");
+        assert!(!new_desk_lnk.exists());
+        assert!(vault.join("Mizar.lnk").exists());
+        assert!(
+            !vault.join("Mizar (2).lnk").exists(),
+            "upgraded same-target shortcut MUST NOT spawn Mizar (2).lnk"
+        );
+
+        // 2. Restore (Vault -> Desktop): Desktop already has a newer upgraded `Mizar.lnk` ->
+        //    keep Desktop's copy and delete Vault's older duplicate, ZERO `Mizar (2).lnk`!
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        make_lnk(&new_desk_lnk, &mizar_exe, "", "Newest Desktop Mizar v3");
+        let restored_name = move_single_file_with_mode(&old_vault_lnk, &desktop, false).unwrap();
+        assert_eq!(restored_name, "Mizar.lnk");
+        assert!(!old_vault_lnk.exists(), "stale vaulted duplicate must be cleaned up");
+        assert!(desktop.join("Mizar.lnk").exists());
+        assert!(!desktop.join("Mizar (2).lnk").exists());
+
+        // 3. Genuinely DIFFERENT targets with same filename MUST NOT clobber each other!
+        let desk_other = desktop.join("Tool.lnk");
+        let vault_other = vault.join("Tool.lnk");
+        make_lnk(&vault_other, &mizar_exe, "", "App A");
+        make_lnk(&desk_other, &other_exe, "", "App B");
+        let distinct_name = move_single_file_with_mode(&desk_other, &vault, true).unwrap();
+        assert_eq!(distinct_name, "Tool (2).lnk");
+        assert!(vault.join("Tool.lnk").exists());
+        assert!(vault.join("Tool (2).lnk").exists());
+
+        // 4. Same-URL `.url` replaces cleanly; distinct `.url` preserves both!
+        let url_v = vault.join("Site.url");
+        let url_d = desktop.join("Site.url");
+        fs::write(&url_v, "[InternetShortcut]\r\nURL=https://example.com/\r\n").unwrap();
+        fs::write(&url_d, "[InternetShortcut]\r\nURL=https://example.com/\r\nIconIndex=0\r\n").unwrap();
+        assert_eq!(
+            move_single_file_with_mode(&url_d, &vault, true).unwrap(),
+            "Site.url"
+        );
+        assert!(!vault.join("Site (2).url").exists());
+
+        // 5. Renamed upgrade on collect (Vault holds old `Mizar (开阳星).lnk`, Desktop gets new
+        //    `Mizar.lnk`) replaces cleanly without leaving two copies, while distinct args
+        //    (`夸克` vs `夸克网盘`) stay untouched; and COM inspection NEVER holds any file lock!
+        let user_desk = base.join("user_desk");
+        let v_user = base.join("v_user");
+        fs::create_dir_all(&user_desk).unwrap();
+        fs::create_dir_all(&v_user).unwrap();
+
+        let quark_exe = apps.join("quark.exe");
+        fs::write(&quark_exe, "mz").unwrap();
+
+        make_lnk(&v_user.join("Mizar (开阳星).lnk"), &mizar_exe, "", "Old Name");
+        let new_mizar = user_desk.join("Mizar.lnk");
+        make_lnk(&new_mizar, &mizar_exe, "", "New Name");
+
+        // Verify DeskPad's COM shortcut readers (`STGM_READ | STGM_SHARE_DENY_NONE`) leave ZERO lock:
+        assert!(shortcuts::read_shortcut_identity(&new_mizar).is_some());
+        assert!(crate::features::dock::config::resolve_lnk_target(&new_mizar).is_some());
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let exclusive = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&new_mizar);
+            assert!(
+                exclusive.is_ok(),
+                "DeskPad MUST NOT hold any open file handle on Desktop .lnk after inspection"
+            );
+        }
+
+        // Collect into Vault: `Mizar.lnk` moves in and replaces old renamed `Mizar (开阳星).lnk`
+        assert_eq!(
+            move_single_file_with_mode(&new_mizar, &v_user, true).unwrap(),
+            "Mizar.lnk"
+        );
+        assert!(v_user.join("Mizar.lnk").exists());
+        assert!(!v_user.join("Mizar (开阳星).lnk").exists());
+        assert!(!v_user.join("Mizar (2).lnk").exists());
+
+        // Distinct args (`夸克` vs `夸克网盘`) MUST remain separate when both are collected
+        let q1 = user_desk.join("夸克.lnk");
+        let q2 = user_desk.join("夸克网盘.lnk");
+        make_lnk(&q1, &quark_exe, "--brand-quark", "Quark Browser");
+        make_lnk(&q2, &quark_exe, "--to-clouddrive", "Quark Drive");
+        assert_eq!(move_single_file_with_mode(&q1, &v_user, true).unwrap(), "夸克.lnk");
+        assert_eq!(move_single_file_with_mode(&q2, &v_user, true).unwrap(), "夸克网盘.lnk");
+        assert!(v_user.join("夸克.lnk").exists());
+        assert!(v_user.join("夸克网盘.lnk").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn issue1_2_partial_restore_keeps_collected_true_until_all_files_restored() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "deskpad_vault_issue1_2_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let v_user = base.join("vault_user");
+        let v_pub = base.join("vault_pub");
+        let d_user = base.join("desk_user");
+        let d_pub = base.join("desk_pub");
+        let state_file = base.join("vault_state.json");
+        fs::create_dir_all(&v_user).unwrap();
+        fs::create_dir_all(&v_pub).unwrap();
+        fs::create_dir_all(&d_user).unwrap();
+        fs::create_dir_all(&d_pub).unwrap();
+
+        let initial = VaultState {
+            collected: true,
+            auto_collect_new: false,
+            load_failed_io: false,
+        };
+        persistence::atomic_write_json(&state_file, &initial, true).unwrap();
+
+        let url_a = v_user.join("site_a.url");
+        let url_b = v_user.join("site_b.url");
+        fs::write(&url_a, "[InternetShortcut]\r\nURL=https://a.example/\r\n").unwrap();
+        fs::write(&url_b, "[InternetShortcut]\r\nURL=https://b.example/\r\n").unwrap();
+
+        // Hold `site_b.url` exclusively locked (FileShare::None) during restore
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&url_b)
+            .unwrap();
+
+        let after_partial = restore_vault_dirs_for_test(&v_user, &v_pub, &d_user, &d_pub, &state_file);
+        assert!(d_user.join("site_a.url").exists(), "unlocked file should be restored");
+        assert!(url_b.exists(), "locked file stays in vault");
+        assert!(
+            after_partial.collected,
+            "collected MUST stay true when files remain in vault after partial restore!"
+        );
+
+        drop(lock);
+        let after_retry = restore_vault_dirs_for_test(&v_user, &v_pub, &d_user, &d_pub, &state_file);
+        assert!(d_user.join("site_b.url").exists(), "remaining file restored on retry");
+        assert!(!url_b.exists());
+        assert!(!after_retry.collected, "collected becomes false once vault is completely empty");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}
