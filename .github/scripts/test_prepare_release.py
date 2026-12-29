@@ -359,9 +359,11 @@ class TestPrepareRelease(unittest.TestCase):
             interactive_buttons=True,
         )
         raw_trusted = _json.dumps(card_trusted, ensure_ascii=False)
+        self.assertIn("quick_approve_pr", raw_trusted)
         self.assertIn("quick_merge_pr", raw_trusted)
-        self.assertIn("一键通过并合并", raw_trusted)
-        self.assertIn("直接合并并发版", raw_trusted)
+        self.assertIn("免审一键 Approve", raw_trusted)
+        self.assertIn("一键合并", raw_trusted)
+        self.assertIn("合并并发版", raw_trusted)
 
         ext_risk = RiskReport(
             level="medium", flags=(), trusted_author=False, author_association="NONE", requires_human_release=True
@@ -380,7 +382,9 @@ class TestPrepareRelease(unittest.TestCase):
             changed_files=[],
             interactive_buttons=True,
         )
-        self.assertNotIn("quick_merge_pr", _json.dumps(card_ext, ensure_ascii=False))
+        raw_ext = _json.dumps(card_ext, ensure_ascii=False)
+        self.assertNotIn("quick_approve_pr", raw_ext)
+        self.assertNotIn("quick_merge_pr", raw_ext)
 
 
 if __name__ == "__main__":

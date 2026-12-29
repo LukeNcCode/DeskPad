@@ -134,12 +134,25 @@ def build_feishu_pr_incoming_card(
                 },
             }
         )
-        # Only expose 1-click skip-AI merge for trusted authors (owner/collaborator/member) with non-high risk.
+        # Only expose 1-click skip-AI buttons for trusted authors (owner/collaborator/member) with non-high risk.
         if risk.trusted_author and risk.level != "high":
             row1.append(
                 {
                     "tag": "button",
-                    "text": {"tag": "plain_text", "content": "⚡ 一键通过并合并"},
+                    "text": {"tag": "plain_text", "content": "✅ 免审一键 Approve"},
+                    "type": "default",
+                    "value": {
+                        "action": "quick_approve_pr",
+                        "pr_number": pr_number,
+                        "repo": repo,
+                        "head_sha": head_sha,
+                    },
+                }
+            )
+            row1.append(
+                {
+                    "tag": "button",
+                    "text": {"tag": "plain_text", "content": "⚡ 一键合并"},
                     "type": "default",
                     "value": {
                         "action": "quick_merge_pr",
@@ -153,7 +166,7 @@ def build_feishu_pr_incoming_card(
             row1.append(
                 {
                     "tag": "button",
-                    "text": {"tag": "plain_text", "content": "📦 直接合并并发版"},
+                    "text": {"tag": "plain_text", "content": "📦 合并并发版"},
                     "type": "default",
                     "value": {
                         "action": "quick_merge_pr",
