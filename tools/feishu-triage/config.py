@@ -92,11 +92,11 @@ class BridgeConfig:
                 if p.is_file():
                     load_dotenv(dotenv_path=p, override=False)
 
-        poll_raw = os.environ.get("GITHUB_POLL_INTERVAL_SEC", "60").strip()
+        poll_raw = os.environ.get("GITHUB_POLL_INTERVAL_SEC", "0").strip()
         try:
             poll_sec = max(0, int(poll_raw))
         except ValueError:
-            poll_sec = 60
+            poll_sec = 0
 
         return cls(
             feishu_app_id=os.environ.get("FEISHU_APP_ID", "").strip(),

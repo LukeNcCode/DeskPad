@@ -40,6 +40,7 @@ from dispatcher import (
     post_github_dispatch_comment_and_labels,
     spawn_antigravity_dev,
     spawn_antigravity_triage,
+    spawn_antigravity_triage_delegated_fetch,
     spawn_antigravity_triage_for_feishu_task,
 )
 from feishu_queue import (
@@ -118,7 +119,37 @@ class TriageBridgeController:
                     return
 
                 issue_number = int(tid[3:])
-                issue = fetch_github_issue(self.cfg, issue_number)
+                try:
+                    issue = fetch_github_issue(self.cfg, issue_number)
+                except Exception as fetch_exc:
+                    LOG.warning(
+                        "Sidecar GitHub fetch failed for Issue #%d (%s); delegating authenticated fetch to Antigravity triage.",
+                        issue_number,
+                        fetch_exc,
+                    )
+                    rec = rec or IssueRecord(
+                        repo=self.cfg.github_repo,
+                        issue_number=issue_number,
+                        title=f"Issue #{issue_number}",
+                        html_url=f"https://github.com/{self.cfg.github_repo}/issues/{issue_number}",
+                        author="unknown",
+                        author_association="NONE",
+                        risk_level="medium",
+                        risk_flags=[],
+                        status="triaging",
+                        task_id=tid,
+                        source="github",
+                    )
+                    rec.status = "triaging"
+                    if card_message_id:
+                        rec.confirm_message_id = card_message_id
+                    self.store.upsert(rec)
+                    conv_id = spawn_antigravity_triage_delegated_fetch(
+                        self.cfg, issue_number, reason=str(fetch_exc)
+                    )
+                    LOG.info("Spawned delegated Antigravity triage for Issue #%d (conv=%s)", issue_number, conv_id)
+                    return
+
                 user = issue.get("user") or {}
                 clean_title, clean_body, risk = evaluate_issue_risk(
                     raw_title=issue.get("title"),
