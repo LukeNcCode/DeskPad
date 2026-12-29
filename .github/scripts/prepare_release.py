@@ -24,6 +24,22 @@ SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
 CONVENTIONAL_RE = re.compile(r"^([a-zA-Z]+)(?:\(([^)]+)\))?(!)?:\s*(.+)$")
 INTERNAL_SCOPES = frozenset({"workflow", "ci", "release", "ops"})
 UTF8_BOM = b"\xef\xbb\xbf"
+_HEX64_RE = re.compile(r"\b[0-9a-fA-F]{64}\b")
+_INSTALLER_REF_RE = re.compile(r"DeskPad-Setup-[^\s`\"']+\.exe", re.IGNORECASE)
+_FEISHU_AT_RE = re.compile(r"<\s*/?\s*at\b[^>]*>", re.IGNORECASE)
+_MASS_MENTION_RE = re.compile(r"(?i)(?:@all\b|@everyone\b|@here\b|@所有人)")
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069]")
+
+
+def sanitize_untrusted_text(raw: str, redact_hashes: bool = False) -> str:
+    """Strips control/BiDi chars, Feishu `<at>`/mass-mention tags, and optionally redacts SHA256/installer spoofs."""
+    s = _CTRL_CHARS_RE.sub("", str(raw or ""))
+    s = _FEISHU_AT_RE.sub("", s)
+    s = _MASS_MENTION_RE.sub("[mention]", s)
+    if redact_hashes:
+        s = _HEX64_RE.sub("[redacted-hash]", s)
+        s = _INSTALLER_REF_RE.sub("[installer]", s)
+    return s.strip()
 
 
 def parse_semver(raw: str) -> tuple[int, int, int]:
@@ -57,6 +73,11 @@ def compute_next_version(
     ov = str(override_version or "").strip()
     if ov:
         maj, min_, pat = parse_semver(ov)
+        if (maj, min_, pat) <= (cur_maj, cur_min, cur_pat):
+            raise ValueError(
+                f"Manual override version {maj}.{min_}.{pat} must be greater than current version "
+                f"{cur_maj}.{cur_min}.{cur_pat}"
+            )
         return f"{maj}.{min_}.{pat}", "manual"
 
     if any(is_minor_bump_subject(s) for s in commit_subjects):
@@ -82,7 +103,7 @@ def bump_version_files(repo_root: Path, new_version: str) -> list[str]:
         )
         if n == 0:
             raise RuntimeError(f"Could not find package version in {cargo_toml}")
-        cargo_toml.write_text(updated, encoding="utf-8")
+        cargo_toml.write_text(updated, encoding="utf-8", newline="\n")
         changed.append("crates/deskpad/Cargo.toml")
 
     # 2. packaging/DeskPad.iss (MUST preserve UTF-8 BOM EF BB BF!)
@@ -107,18 +128,19 @@ def bump_version_files(repo_root: Path, new_version: str) -> list[str]:
             raise RuntimeError("UTF-8 BOM verification failed for packaging/DeskPad.iss")
         changed.append("packaging/DeskPad.iss")
 
-    # 3. packaging/AppxManifest.xml (Version="X.Y.Z.0")
+    # 3. packaging/AppxManifest.xml (strictly anchored to `<Identity ... Version="X.Y.Z.0">`)
     appx = repo_root / "packaging" / "AppxManifest.xml"
     if appx.is_file():
         text = appx.read_text(encoding="utf-8")
         updated, n = re.subn(
-            r'(Version=")\d+\.\d+\.\d+\.\d+(")',
+            r'(<Identity\b[^>]*\bVersion=")\d+\.\d+\.\d+\.\d+(")',
             rf'\g<1>{new_version}.0\g<2>',
             text,
             count=1,
+            flags=re.DOTALL,
         )
         if n > 0:
-            appx.write_text(updated, encoding="utf-8")
+            appx.write_text(updated, encoding="utf-8", newline="\n")
             changed.append("packaging/AppxManifest.xml")
 
     # 4. README.md (title `(vX.Y.Z)` and installer `dist\DeskPad-Setup-X.Y.Z.exe`)
@@ -132,7 +154,7 @@ def bump_version_files(repo_root: Path, new_version: str) -> list[str]:
             updated,
         )
         if updated != text:
-            readme.write_text(updated, encoding="utf-8")
+            readme.write_text(updated, encoding="utf-8", newline="\n")
             changed.append("README.md")
 
     return changed
@@ -173,12 +195,16 @@ def detect_latest_semver_tag(repo_root: Path) -> str:
 
 
 def collect_commits_since_tag(repo_root: Path, prev_tag: str) -> list[dict[str, str]]:
-    """Collects non-merge commits on HEAD since `prev_tag`."""
-    rev_range = f"{prev_tag}..HEAD" if prev_tag else "HEAD"
-    try:
-        raw = _git(repo_root, "log", "--no-merges", rev_range, "--format=%H%x1f%an%x1f%ae%x1f%s%x1e")
-    except Exception:
-        raw = _git(repo_root, "log", "--no-merges", "-n", "20", "--format=%H%x1f%an%x1f%ae%x1f%s%x1e")
+    """Collects non-merge commits on HEAD since `prev_tag` (fails loudly if git history is incomplete)."""
+    if prev_tag:
+        # Verify prev_tag exists before running range log (avoids silent shallow-clone fallback!)
+        existing = set(_git(repo_root, "tag", "--list", prev_tag).splitlines())
+        if prev_tag not in existing:
+            raise RuntimeError(f"Previous release tag {prev_tag!r} not found in git tags (ensure fetch-depth: 0).")
+        rev_range = f"{prev_tag}..HEAD"
+    else:
+        rev_range = "HEAD"
+    raw = _git(repo_root, "log", "--no-merges", rev_range, "--format=%H%x1f%an%x1f%ae%x1f%s%x1e")
 
     commits: list[dict[str, str]] = []
     for chunk in raw.split("\x1e"):
@@ -230,8 +256,10 @@ def enrich_github_logins(repo: str, commits: list[dict[str, str]], github_token:
 
 def _format_commit_bullet(commit: dict[str, str]) -> tuple[str, str] | None:
     """Returns `(category, markdown_bullet)` or None to omit internal CI/workflow commits from user notes."""
-    subj = str(commit.get("subject") or "").strip()
-    login = str(commit.get("github_login") or "").strip()
+    subj = sanitize_untrusted_text(str(commit.get("subject") or ""), redact_hashes=True)
+    if not subj:
+        return None
+    login = sanitize_untrusted_text(str(commit.get("github_login") or ""))
     by_suffix = f" — by @{login}" if login else ""
 
     m = CONVENTIONAL_RE.match(subj)
@@ -299,6 +327,20 @@ def build_release_notes(
 
     lines: list[str] = [f"## DeskPad v{version}", ""]
 
+    # Security invariant: place the authoritative installer SHA-256 block at the VERY TOP
+    # before any commit-derived text so DeskPad's Atom-fallback `extract_sha256_from_body`
+    # always binds to the genuine CI-computed hash and can never be preempted by commit titles.
+    if installer_name and installer_sha256:
+        size_mb = installer_size_bytes / (1024 * 1024) if installer_size_bytes > 0 else 0.0
+        size_part = f"（{size_mb:.2f} MB）" if size_mb > 0 else ""
+        lines.extend(
+            [
+                "### 📦 安装包校验",
+                f"- `{installer_name}` SHA256: `{installer_sha256}`{size_part}",
+                "",
+            ]
+        )
+
     non_owner = [u for u in contributors if u.lower() != owner_login]
     if non_owner:
         mentions = "、".join(f"@{u}" for u in non_owner)
@@ -323,17 +365,6 @@ def build_release_notes(
     if not any_entry:
         lines.append("例行维护与稳定性更新。")
         lines.append("")
-
-    if installer_name and installer_sha256:
-        size_mb = installer_size_bytes / (1024 * 1024) if installer_size_bytes > 0 else 0.0
-        size_part = f"（{size_mb:.2f} MB）" if size_mb > 0 else ""
-        lines.extend(
-            [
-                "### 📦 安装包校验",
-                f"- `{installer_name}` SHA256: `{installer_sha256}`{size_part}",
-                "",
-            ]
-        )
 
     if prev_tag:
         lines.append(f"**完整变更对比**：https://github.com/{repo}/compare/{prev_tag}...v{version}")
@@ -399,8 +430,10 @@ def send_release_feishu_card(
 
     bump_labels = {"minor": "次版本升级 (feat)", "patch": "修订版本升级 (fix/perf)", "manual": "手动指定版本"}
     bump_label = bump_labels.get(bump_kind, bump_kind)
+    safe_trigger = sanitize_untrusted_text(triggered_by or "GitHub Actions")[:120]
 
     if is_error:
+        safe_err = sanitize_untrusted_text(error_detail)[:800]
         card = {
             "config": {"wide_screen_mode": True},
             "header": {
@@ -410,7 +443,7 @@ def send_release_feishu_card(
             "elements": [
                 {
                     "tag": "markdown",
-                    "content": f"**触发人**：{triggered_by or 'GitHub Actions'}\n**错误详情**：\n{error_detail[:800]}",
+                    "content": f"**触发人**：{safe_trigger}\n**错误详情**：\n{safe_err}",
                 },
                 {
                     "tag": "action",
@@ -426,7 +459,7 @@ def send_release_feishu_card(
             ],
         }
     else:
-        preview_clean = re.sub(r"`", "", notes_preview).strip()
+        preview_clean = re.sub(r"`", "", sanitize_untrusted_text(notes_preview)).strip()
         if len(preview_clean) > 900:
             preview_clean = preview_clean[:897] + "..."
         actions = [
@@ -459,7 +492,7 @@ def send_release_feishu_card(
                         f"**版本号**：v{version}（{bump_label}）\n"
                         f"**安装包**：{installer_name}\n"
                         f"**SHA256**：{installer_sha256[:24]}...\n"
-                        f"**触发来源**：{triggered_by or 'GitHub Actions'}\n\n"
+                        f"**触发来源**：{safe_trigger}\n\n"
                         f"**更新公告预览**：\n{preview_clean}"
                     ),
                 },

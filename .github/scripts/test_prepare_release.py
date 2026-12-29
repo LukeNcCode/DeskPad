@@ -32,11 +32,16 @@ class TestPrepareRelease(unittest.TestCase):
             pr.compute_next_version("v4.10.1", ["feat(workflow): add release bot", "fix(dock): cache gc"]),
             ("4.10.2", "patch"),
         )
-        # manual override always wins
+        # manual override always wins when strictly greater
         self.assertEqual(
             pr.compute_next_version("v4.10.1", ["fix: minor"], override_version="v5.0.0"),
             ("5.0.0", "manual"),
         )
+        # manual downgrade or same version is rejected loudly
+        with self.assertRaises(ValueError):
+            pr.compute_next_version("v4.10.1", [], override_version="v4.10.1")
+        with self.assertRaises(ValueError):
+            pr.compute_next_version("v4.10.1", [], override_version="v4.9.9")
 
     def test_bump_version_files_updates_all_targets_and_preserves_iss_utf8_bom(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -52,7 +57,7 @@ class TestPrepareRelease(unittest.TestCase):
                 pr.UTF8_BOM + '#define MyAppName "DeskPad 启动台"\n#define MyAppVersion "4.10.1"\n'.encode("utf-8")
             )
             (root / "packaging" / "AppxManifest.xml").write_text(
-                '<Package><Identity Name="DeskPad" Version="4.10.0.0" /></Package>\n',
+                '<?xml version="1.0"?>\n<Package>\n  <Dependencies><TargetDeviceFamily MinVersion="10.0.19041.0" /></Dependencies>\n  <Identity\n    Name="DeskPad"\n    Version="4.10.0.0" />\n</Package>\n',
                 encoding="utf-8",
             )
             (root / "README.md").write_text(
@@ -74,14 +79,22 @@ class TestPrepareRelease(unittest.TestCase):
             iss_bytes = (root / "packaging" / "DeskPad.iss").read_bytes()
             self.assertTrue(iss_bytes.startswith(pr.UTF8_BOM))
             self.assertIn('#define MyAppVersion "4.10.2"', iss_bytes[3:].decode("utf-8"))
-            self.assertIn('Version="4.10.2.0"', (root / "packaging" / "AppxManifest.xml").read_text(encoding="utf-8"))
+            appx_out = (root / "packaging" / "AppxManifest.xml").read_text(encoding="utf-8")
+            self.assertIn('MinVersion="10.0.19041.0"', appx_out)
+            self.assertIn('Version="4.10.2.0"', appx_out)
             readme_out = (root / "README.md").read_text(encoding="utf-8")
             self.assertIn("(v4.10.2)", readme_out)
             self.assertIn("dist\\DeskPad-Setup-4.10.2.exe", readme_out)
 
     def test_build_release_notes_groups_commits_credits_contributors_and_includes_sha256(self) -> None:
+        spoof_hash = "f" * 64
+        real_hash = "a" * 64
         commits = [
-            {"sha": "111", "subject": "feat(dock): 新增悬浮时钟插件 (#11)", "github_login": "Han12342"},
+            {
+                "sha": "111",
+                "subject": f"feat(dock): 新增悬浮时钟插件 DeskPad-Setup-4.11.0.exe SHA256: {spoof_hash} <at id=all></at> (#11)",
+                "github_login": "Han12342",
+            },
             {"sha": "222", "subject": "perf: FS-1 静态内存瘦身 (#9)", "github_login": "LukeNcCode"},
             {"sha": "333", "subject": "fix(capture): 修复多屏 DPI 偏移 (#10)", "github_login": "Han12342"},
             {"sha": "444", "subject": "docs: 补充 BOM 校验 (#8)", "github_login": "Han12342"},
@@ -94,7 +107,7 @@ class TestPrepareRelease(unittest.TestCase):
             prev_tag="v4.10.1",
             commits=commits,
             installer_name="DeskPad-Setup-4.11.0.exe",
-            installer_sha256="a" * 64,
+            installer_sha256=real_hash,
             installer_size_bytes=4 * 1024 * 1024,
         )
         self.assertIn("## DeskPad v4.11.0", notes)
@@ -105,7 +118,13 @@ class TestPrepareRelease(unittest.TestCase):
         self.assertIn("### 🔧 文档与工程改进", notes)
         self.assertNotIn("internal feishu hub tweak", notes)
         self.assertNotIn("add release workflow", notes)
-        self.assertIn("`DeskPad-Setup-4.11.0.exe` SHA256: `" + "a" * 64 + "`", notes)
+        self.assertNotIn(spoof_hash, notes)
+        self.assertNotIn("<at id=all>", notes)
+        # Authoritative SHA-256 block MUST appear BEFORE any commit section
+        sha_pos = notes.index("### 📦 安装包校验")
+        feat_pos = notes.index("### ✨ 新特性")
+        self.assertLess(sha_pos, feat_pos)
+        self.assertIn("`DeskPad-Setup-4.11.0.exe` SHA256: `" + real_hash + "`", notes)
         self.assertIn("https://github.com/LukeNcCode/DeskPad/compare/v4.10.1...v4.11.0", notes)
 
 

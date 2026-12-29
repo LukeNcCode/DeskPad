@@ -13,7 +13,7 @@ on:
 
 permissions:
   contents: write
-  pull-requests: read
+  pull-requests: write
 
 concurrency:
   group: deskpad-release
@@ -49,13 +49,15 @@ jobs:
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPO_NAME: ${{ github.repository }}
           INPUT_VERSION: ${{ inputs.version || github.event.client_payload.version || '' }}
         run: |
           python .github/scripts/prepare_release.py `
             --mode plan `
-            --repo "${{ github.repository }}" `
+            --repo "$env:GITHUB_REPO_NAME" `
             --version "$env:INPUT_VERSION" `
             --meta-file release_meta.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify packaging/DeskPad.iss UTF-8 BOM
         shell: pwsh
@@ -70,7 +72,9 @@ jobs:
 
       - name: Build DeskPad Release workspace (with new version baked in)
         shell: pwsh
-        run: cargo build --release --workspace
+        run: |
+          cargo build --release --workspace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Ensure Inno Setup 6 (ISCC.exe) and build installer
         id: pack
@@ -87,6 +91,7 @@ jobs:
           if (-not $iscc) {
             Write-Host "Installing Inno Setup 6 via Chocolatey..."
             choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $iscc = $isccCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
           }
           if (-not $iscc) {
@@ -114,63 +119,109 @@ jobs:
             --meta-file release_meta.json `
             --notes-file release_notes.md `
             --installer "$env:INSTALLER_PATH"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Tag release commit and publish GitHub Release
+      - name: Tag release commit, publish GitHub Release & open version-sync PR
         id: publish
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPO_NAME: ${{ github.repository }}
           REL_TAG: ${{ steps.plan.outputs.tag }}
           REL_VERSION: ${{ steps.plan.outputs.version }}
           INSTALLER_PATH: ${{ steps.pack.outputs.installer_path }}
         run: |
-          git config user.name "deskpad-release[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add crates/deskpad/Cargo.toml Cargo.lock packaging/DeskPad.iss packaging/AppxManifest.xml README.md
-          git commit -m "chore(release): DeskPad $env:REL_TAG"
-          git tag -a "$env:REL_TAG" -m "DeskPad $env:REL_TAG"
-          git push origin "$env:REL_TAG"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          function Invoke-Strict {
+            param([string]$File, [string[]]$Arguments)
+            & $File @Arguments
+            if ($LASTEXITCODE -ne 0) {
+              throw "Command failed ($LASTEXITCODE): $File $($Arguments -join ' ')"
+            }
+          }
 
-          $relUrl = (gh release create "$env:REL_TAG" "$env:INSTALLER_PATH" `
-            --repo "${{ github.repository }}" `
-            --title "DeskPad $env:REL_TAG" `
-            --notes-file release_notes.md) | Select-Object -Last 1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $dlUrl = "https://github.com/${{ github.repository }}/releases/download/$env:REL_TAG/DeskPad-Setup-$env:REL_VERSION.exe"
+          Invoke-Strict "git" @("config", "user.name", "deskpad-release[bot]")
+          Invoke-Strict "git" @("config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com")
+          Invoke-Strict "git" @("add", "crates/deskpad/Cargo.toml", "Cargo.lock", "packaging/DeskPad.iss", "packaging/AppxManifest.xml", "README.md")
+          Invoke-Strict "git" @("commit", "-m", "chore(release): DeskPad $env:REL_TAG")
+
+          $remoteTag = (& git ls-remote --tags origin "refs/tags/$env:REL_TAG")
+          if (-not $remoteTag) {
+            Invoke-Strict "git" @("tag", "-a", "$env:REL_TAG", "-m", "DeskPad $env:REL_TAG")
+            Invoke-Strict "git" @("push", "origin", "$env:REL_TAG")
+          }
+
+          # Idempotent Release creation (handles safe retry if tag was pushed earlier)
+          & gh release view "$env:REL_TAG" --repo "$env:GITHUB_REPO_NAME" | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            Invoke-Strict "gh" @("release", "upload", "$env:REL_TAG", "$env:INSTALLER_PATH", "--repo", "$env:GITHUB_REPO_NAME", "--clobber")
+            Invoke-Strict "gh" @("release", "edit", "$env:REL_TAG", "--repo", "$env:GITHUB_REPO_NAME", "--title", "DeskPad $env:REL_TAG", "--notes-file", "release_notes.md")
+            $relUrl = "https://github.com/$env:GITHUB_REPO_NAME/releases/tag/$env:REL_TAG"
+          } else {
+            $relOut = (& gh release create "$env:REL_TAG" "$env:INSTALLER_PATH" `
+              --repo "$env:GITHUB_REPO_NAME" `
+              --title "DeskPad $env:REL_TAG" `
+              --notes-file release_notes.md)
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed ($LASTEXITCODE)" }
+            $relUrl = ($relOut | Select-Object -Last 1).Trim()
+          }
+
+          # Best-effort: open a version-sync branch & PR back to protected `main` so Cargo.toml / DeskPad.iss / README.md stay current
+          $syncBranch = "chore/release-version-$env:REL_TAG"
+          try {
+            Invoke-Strict "git" @("push", "origin", "HEAD:refs/heads/$syncBranch", "--force")
+            & gh pr create `
+              --repo "$env:GITHUB_REPO_NAME" `
+              --base main `
+              --head "$syncBranch" `
+              --title "chore(release): sync version files to $env:REL_TAG" `
+              --body "Automatically generated after publishing GitHub Release $env:REL_TAG to sync version metadata (`Cargo.toml`, `DeskPad.iss`, `AppxManifest.xml`, `README.md`) back to `main`." | Out-Null
+          } catch {
+            Write-Warning "Optional version-sync PR skipped: $_"
+          }
+
+          $dlUrl = "https://github.com/$env:GITHUB_REPO_NAME/releases/download/$env:REL_TAG/DeskPad-Setup-$env:REL_VERSION.exe"
           "release_url=$relUrl" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "download_url=$dlUrl" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Notify Feishu group on Release success
         if: success()
+        continue-on-error: true
         shell: pwsh
         env:
           FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
           FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
           FEISHU_CHAT_ID: ${{ secrets.FEISHU_CHAT_ID }}
+          GITHUB_REPO_NAME: ${{ github.repository }}
+          RELEASE_URL: ${{ steps.publish.outputs.release_url }}
+          DOWNLOAD_URL: ${{ steps.publish.outputs.download_url }}
           TRIGGERED_BY: ${{ github.event.client_payload.triggered_by || github.actor }}
         run: |
           python .github/scripts/prepare_release.py `
             --mode notify `
+            --repo "$env:GITHUB_REPO_NAME" `
             --meta-file release_meta.json `
             --notes-file release_notes.md `
-            --release-url "${{ steps.publish.outputs.release_url }}" `
-            --download-url "${{ steps.publish.outputs.download_url }}" `
+            --release-url "$env:RELEASE_URL" `
+            --download-url "$env:DOWNLOAD_URL" `
             --triggered-by "$env:TRIGGERED_BY"
 
       - name: Notify Feishu group on Release failure
         if: failure()
+        continue-on-error: true
         shell: pwsh
         env:
           FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
           FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
           FEISHU_CHAT_ID: ${{ secrets.FEISHU_CHAT_ID }}
+          GITHUB_REPO_NAME: ${{ github.repository }}
+          RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
           TRIGGERED_BY: ${{ github.event.client_payload.triggered_by || github.actor }}
         run: |
           python .github/scripts/prepare_release.py `
             --mode notify `
+            --repo "$env:GITHUB_REPO_NAME" `
             --meta-file release_meta.json `
-            --release-url "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}" `
+            --release-url "$env:RUN_URL" `
             --triggered-by "$env:TRIGGERED_BY" `
             --failed `
             --error-detail "GitHub Actions 打包或发布阶段失败，请点击下方按钮查看完整日志。"
