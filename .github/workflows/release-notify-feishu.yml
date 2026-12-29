@@ -1,0 +1,31 @@
+name: Release Published to Feishu
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  notify-feishu-release:
+    name: Notify Feishu on Published Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout release helper script only
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            .github/scripts
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Send Feishu Release Card
+        env:
+          FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
+          FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
+          FEISHU_CHAT_ID: ${{ secrets.FEISHU_CHAT_ID }}
+        run: python3 .github/scripts/prepare_release.py --mode notify-event

@@ -309,6 +309,32 @@ class TestPrepareRelease(unittest.TestCase):
         self.assertIn("resume_existing_tag:", wf_text)
         self.assertIn("--resume-existing-tag", wf_text)
         self.assertIn("^v?(\\d+)\\.(\\d+)\\.(\\d+)$", wf_text)
+        # Optional version-sync PR catch block MUST reset $global:LASTEXITCODE so release step never fails on skipped PR
+        catch_idx = wf_text.index("Optional version-sync PR skipped")
+        self.assertIn("$global:LASTEXITCODE = 0", wf_text[catch_idx - 120 : catch_idx])
+
+    def test_parse_release_event_payload_extracts_installer_and_sha256(self) -> None:
+        ev = {
+            "repository": {"full_name": "LukeNcCode/DeskPad"},
+            "release": {
+                "tag_name": "v4.10.2",
+                "html_url": "https://github.com/LukeNcCode/DeskPad/releases/tag/v4.10.2",
+                "body": "## DeskPad v4.10.2\n- `DeskPad-Setup-4.10.2.exe` SHA256: `" + ("b" * 64) + "`",
+                "author": {"login": "LukeNcCode"},
+                "assets": [
+                    {
+                        "name": "DeskPad-Setup-4.10.2.exe",
+                        "browser_download_url": "https://github.com/LukeNcCode/DeskPad/releases/download/v4.10.2/DeskPad-Setup-4.10.2.exe",
+                        "digest": "sha256:" + ("c" * 64),
+                    }
+                ],
+            },
+        }
+        parsed = pr.parse_release_event_payload(ev)
+        self.assertEqual(parsed["version"], "4.10.2")
+        self.assertEqual(parsed["installer_name"], "DeskPad-Setup-4.10.2.exe")
+        self.assertEqual(parsed["installer_sha256"], "c" * 64)
+        self.assertEqual(parsed["triggered_by"], "LukeNcCode")
 
 
 if __name__ == "__main__":
