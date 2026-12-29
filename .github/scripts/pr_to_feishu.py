@@ -118,35 +118,66 @@ def build_feishu_pr_incoming_card(
         },
     ]
 
-    actions: list[dict[str, Any]] = []
+    row1: list[dict[str, Any]] = []
+    row2: list[dict[str, Any]] = []
     if interactive_buttons:
-        actions.extend(
-            [
+        row1.append(
+            {
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": "🔍 用我的 AI 审核 PR"},
+                "type": "primary",
+                "value": {
+                    "action": "start_pr_review",
+                    "pr_number": pr_number,
+                    "repo": repo,
+                    "head_sha": head_sha,
+                },
+            }
+        )
+        # Only expose 1-click skip-AI merge for trusted authors (owner/collaborator/member) with non-high risk.
+        if risk.trusted_author and risk.level != "high":
+            row1.append(
                 {
                     "tag": "button",
-                    "text": {"tag": "plain_text", "content": "🔍 用我的 AI 审核 PR"},
-                    "type": "primary",
+                    "text": {"tag": "plain_text", "content": "⚡ 一键通过并合并"},
+                    "type": "default",
                     "value": {
-                        "action": "start_pr_review",
+                        "action": "quick_merge_pr",
                         "pr_number": pr_number,
                         "repo": repo,
                         "head_sha": head_sha,
+                        "release": False,
                     },
-                },
+                }
+            )
+            row1.append(
                 {
                     "tag": "button",
-                    "text": {"tag": "plain_text", "content": "🚫 暂不审核"},
+                    "text": {"tag": "plain_text", "content": "📦 直接合并并发版"},
                     "type": "default",
                     "value": {
-                        "action": "ignore_pr_review",
+                        "action": "quick_merge_pr",
                         "pr_number": pr_number,
                         "repo": repo,
+                        "head_sha": head_sha,
+                        "release": True,
                     },
+                }
+            )
+        row2.append(
+            {
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": "🚫 暂不审核"},
+                "type": "default",
+                "value": {
+                    "action": "ignore_pr_review",
+                    "pr_number": pr_number,
+                    "repo": repo,
                 },
-            ]
+            }
         )
     if html_url:
-        actions.append(
+        row2.append(
             {
                 "tag": "button",
                 "text": {"tag": "plain_text", "content": "🌐 查看 GitHub PR"},
@@ -154,8 +185,10 @@ def build_feishu_pr_incoming_card(
                 "url": html_url,
             }
         )
-    if actions:
-        elements.append({"tag": "action", "actions": actions})
+    if row1:
+        elements.append({"tag": "action", "actions": row1})
+    if row2:
+        elements.append({"tag": "action", "actions": row2})
 
     elements.append(
         {
@@ -163,7 +196,7 @@ def build_feishu_pr_incoming_card(
             "elements": [
                 {
                     "tag": "plain_text",
-                    "content": "点击「用我的 AI 审核 PR」后，系统将自动路由给点击者本机的 AI（Antigravity 或 Codex）执行严格只读审查，完成后在本群弹出审查报告与 Approve / 合并确认按钮。",
+                    "content": "点「用我的 AI 审核 PR」由点击者 AI 只读审查；可信成员的简单 PR 也可直接点「一键通过并合并 / 直接合并并发版」免审直通（仍需 GitHub CI 全绿才会合并）。",
                 }
             ],
         }

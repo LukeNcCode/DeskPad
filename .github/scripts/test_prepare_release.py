@@ -336,6 +336,52 @@ class TestPrepareRelease(unittest.TestCase):
         self.assertEqual(parsed["installer_sha256"], "c" * 64)
         self.assertEqual(parsed["triggered_by"], "LukeNcCode")
 
+    def test_pr_incoming_card_shows_quick_merge_only_for_trusted_non_high_risk_prs(self) -> None:
+        import json as _json
+        import pr_to_feishu
+        from issue_sanitizer import RiskReport
+
+        low_trusted = RiskReport(
+            level="low", flags=(), trusted_author=True, author_association="OWNER", requires_human_release=False
+        )
+        card_trusted = pr_to_feishu.build_feishu_pr_incoming_card(
+            repo="LukeNcCode/DeskPad",
+            pr_number=11,
+            author="LukeNcCode",
+            html_url="https://github.com/LukeNcCode/DeskPad/pull/11",
+            head_ref="fix/release",
+            base_ref="main",
+            head_sha="abc1234",
+            clean_title="fix(release): tweak",
+            clean_body="body",
+            risk=low_trusted,
+            changed_files=[],
+            interactive_buttons=True,
+        )
+        raw_trusted = _json.dumps(card_trusted, ensure_ascii=False)
+        self.assertIn("quick_merge_pr", raw_trusted)
+        self.assertIn("一键通过并合并", raw_trusted)
+        self.assertIn("直接合并并发版", raw_trusted)
+
+        ext_risk = RiskReport(
+            level="medium", flags=(), trusted_author=False, author_association="NONE", requires_human_release=True
+        )
+        card_ext = pr_to_feishu.build_feishu_pr_incoming_card(
+            repo="LukeNcCode/DeskPad",
+            pr_number=12,
+            author="stranger",
+            html_url="https://github.com/LukeNcCode/DeskPad/pull/12",
+            head_ref="feat/ext",
+            base_ref="main",
+            head_sha="def5678",
+            clean_title="feat: ext",
+            clean_body="body",
+            risk=ext_risk,
+            changed_files=[],
+            interactive_buttons=True,
+        )
+        self.assertNotIn("quick_merge_pr", _json.dumps(card_ext, ensure_ascii=False))
+
 
 if __name__ == "__main__":
     unittest.main()
