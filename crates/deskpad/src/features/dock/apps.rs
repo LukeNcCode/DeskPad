@@ -258,7 +258,10 @@ impl LiquidGlassDockInner {
                 live_target.as_ref().unwrap_or(&effective_launch)
             };
             let path_shifted = self.resolved_icon_paths.get(&p.match_key) != Some(live_icon_file);
-            if !self.icon_cache.contains_key(&p.match_key) || path_shifted {
+            if !self.loaded_icon_keys.contains(&p.match_key)
+                || self.renderer.get_icon(&p.match_key).is_none()
+                || path_shifted
+            {
                 let src = crate::platform::shortcuts::resolve_pinned_icon_source(
                     &effective_launch,
                     live_target.as_deref(),
@@ -281,7 +284,9 @@ impl LiquidGlassDockInner {
                     }
                 }
                 self.renderer.set_icon(&p.match_key, &px);
-                self.icon_cache.insert(p.match_key.clone(), px);
+                if self.renderer.get_icon(&p.match_key).is_some() {
+                    self.loaded_icon_keys.insert(p.match_key.clone());
+                }
                 self.resolved_icon_paths
                     .insert(p.match_key.clone(), live_icon_file.clone());
             } else if self.unresolved_proxy_icon_keys.contains(&p.match_key) {
@@ -290,7 +295,9 @@ impl LiquidGlassDockInner {
                     .and_then(|w| window_tracker::extract_hwnd_icon(w.hwnd))
                 {
                     self.renderer.set_icon(&p.match_key, &win_px);
-                    self.icon_cache.insert(p.match_key.clone(), win_px);
+                    if self.renderer.get_icon(&p.match_key).is_some() {
+                        self.loaded_icon_keys.insert(p.match_key.clone());
+                    }
                     self.unresolved_proxy_icon_keys.remove(&p.match_key);
                 }
             }
@@ -329,13 +336,17 @@ impl LiquidGlassDockInner {
         });
         let mut unpinned_entries = Vec::with_capacity(unpinned.len());
         for g in unpinned {
-            if !self.icon_cache.contains_key(&g.match_key) {
+            if !self.loaded_icon_keys.contains(&g.match_key)
+                || self.renderer.get_icon(&g.match_key).is_none()
+            {
                 // Seed a lightweight placeholder immediately and decode the real `.exe`/window icon
                 // on a background STA thread so AV-locked `.exe` disk I/O or hung startup windows
                 // NEVER block Dock summoning on the UI thread!
                 let placeholder = icon_loader::make_fallback_icon(64);
                 self.renderer.ensure_icon(&g.match_key, &placeholder);
-                self.icon_cache.insert(g.match_key.clone(), placeholder);
+                if self.renderer.get_icon(&g.match_key).is_some() {
+                    self.loaded_icon_keys.insert(g.match_key.clone());
+                }
                 self.placeholder_icon_keys.insert(g.match_key.clone());
                 if self.loading_icon_keys.insert(g.match_key.clone()) {
                     let key_owned = g.match_key.clone();
@@ -442,27 +453,75 @@ impl LiquidGlassDockInner {
             .collect();
         self.resolved_icon_paths
             .retain(|k, _| pinned_keys.contains(k.as_str()));
+        self.resolved_icon_paths.shrink_to_fit();
         self.resolved_aumids
             .retain(|k, _| pinned_keys.contains(k.as_str()));
-        // Periodically GC icon cache & GPU textures for closed unpinned apps so long sessions stay tiny
-        if self.icon_cache.len() > self.apps.len() + 26 {
-            let live_keys: std::collections::HashSet<String> = self
-                .apps
-                .iter()
-                .map(|a| a.key.clone())
-                .chain([
-                    "sys:launchpad".to_string(),
-                    "sys:finder".to_string(),
-                    "sys:trash_empty".to_string(),
-                    "sys:trash_full".to_string(),
-                ])
-                .chain(self.pinned_tray_icons.iter().map(|t| t.bitmap_key()))
-                .collect();
-            self.icon_cache.retain(|k, _| live_keys.contains(k));
-            self.placeholder_icon_keys.retain(|k| live_keys.contains(k));
-            self.renderer.retain_icons(|k| live_keys.contains(k));
-        }
+        self.resolved_aumids.shrink_to_fit();
+        self.unresolved_proxy_icon_keys
+            .retain(|k| pinned_keys.contains(k.as_str()));
+        self.gc_stale_app_icons();
         self.update_dock_window_geometry();
+    }
+
+    /// Immediately reclaims icon tracking keys, placeholder markers, and GPU textures for any
+    /// closed unpinned app instead of waiting for +26 stale entries to accumulate.
+    pub(super) fn gc_stale_app_icons(&mut self) {
+        let mut live_keys: HashSet<String> = self
+            .apps
+            .iter()
+            .filter(|a| !a.is_separator)
+            .map(|a| a.key.clone())
+            .collect();
+        live_keys.insert("sys:launchpad".to_string());
+        if self.config.show_dock_finder {
+            live_keys.insert("sys:finder".to_string());
+        }
+        if self.config.show_dock_trash {
+            live_keys.insert("sys:trash_empty".to_string());
+            live_keys.insert("sys:trash_full".to_string());
+        }
+        let has_stale = self.loaded_icon_keys.iter().any(|k| !live_keys.contains(k))
+            || self
+                .placeholder_icon_keys
+                .iter()
+                .any(|k| !live_keys.contains(k))
+            || self.loading_icon_keys.iter().any(|k| !live_keys.contains(k));
+        if has_stale {
+            let live_tray_keys: HashSet<String> =
+                self.pinned_tray_icons.iter().map(|t| t.bitmap_key()).collect();
+            self.loaded_icon_keys.retain(|k| live_keys.contains(k));
+            self.loaded_icon_keys.shrink_to_fit();
+            self.placeholder_icon_keys.retain(|k| live_keys.contains(k));
+            self.placeholder_icon_keys.shrink_to_fit();
+            self.loading_icon_keys.retain(|k| live_keys.contains(k));
+            self.loading_icon_keys.shrink_to_fit();
+            self.renderer
+                .retain_icons(|k| live_keys.contains(k) || live_tray_keys.contains(k));
+        }
+    }
+
+    /// Restores Dock GPU bitmaps on demand after a TDR / device reset without keeping duplicate
+    /// CPU `IconPixels` resident for every app.
+    pub(super) fn restore_icons_after_device_reset(&mut self) {
+        self.loaded_icon_keys.clear();
+        self.placeholder_icon_keys.clear();
+        self.loading_icon_keys.clear();
+        self.resolved_icon_paths.clear();
+        self.finder_icon_loaded = false;
+        self.trash_icons_loaded = false;
+        if let Some(ref px) = self.launchpad_icon_pixels {
+            self.renderer.ensure_icon("sys:launchpad", px);
+            if self.renderer.get_icon("sys:launchpad").is_some() {
+                self.loaded_icon_keys.insert("sys:launchpad".to_string());
+            }
+        }
+        if self.config.show_dock_finder {
+            self.ensure_finder_icon_loaded();
+        }
+        if self.config.show_dock_trash {
+            self.ensure_trash_icons_loaded();
+        }
+        self.refresh_running_apps();
     }
 
     pub(super) fn consume_async_icons(&mut self) {
@@ -475,21 +534,31 @@ impl LiquidGlassDockInner {
             return;
         }
         let mut updated = false;
+        let mut evicted = Vec::new();
         for (key, px_opt) in ready {
             self.loading_icon_keys.remove(&key);
             let was_placeholder = self.placeholder_icon_keys.remove(&key);
             if let Some(px) = px_opt {
                 if self.apps.iter().any(|a| a.key == key) {
                     self.renderer.set_icon(&key, &px);
-                    self.icon_cache.insert(key, px);
+                    if self.renderer.get_icon(&key).is_some() {
+                        self.loaded_icon_keys.insert(key);
+                    }
                     updated = true;
                 } else if was_placeholder {
                     // App exited while its icon decoded: evict placeholder so next launch reloads fresh
-                    self.icon_cache.remove(&key);
+                    self.loaded_icon_keys.remove(&key);
+                    evicted.push(key);
                 }
             } else if was_placeholder {
-                self.icon_cache.remove(&key);
+                self.loaded_icon_keys.remove(&key);
+                evicted.push(key);
             }
+        }
+        if !evicted.is_empty() {
+            let evicted_set: HashSet<&str> = evicted.iter().map(String::as_str).collect();
+            self.renderer
+                .retain_icons(|k| !evicted_set.contains(k));
         }
         if updated && self.vis == DockVisibility::Shown {
             self.request_render();
@@ -615,14 +684,14 @@ impl LiquidGlassDockInner {
         if self.finder_icon_loaded && self.renderer.get_icon("sys:finder").is_some() {
             return false;
         }
-        if let Some(cached) = self.icon_cache.get("sys:finder") {
-            self.renderer.ensure_icon("sys:finder", cached);
-        } else {
+        if self.renderer.get_icon("sys:finder").is_none() {
             let px = icon_loader::load_finder_icon();
             self.renderer.ensure_icon("sys:finder", &px);
-            self.icon_cache.insert("sys:finder".to_string(), px);
         }
         let ok = self.renderer.get_icon("sys:finder").is_some();
+        if ok {
+            self.loaded_icon_keys.insert("sys:finder".to_string());
+        }
         self.finder_icon_loaded = ok;
         ok
     }
@@ -654,14 +723,10 @@ impl LiquidGlassDockInner {
         let mut uploaded = false;
         for (key, full) in [("sys:trash_empty", false), ("sys:trash_full", true)] {
             if self.renderer.get_icon(key).is_none() {
-                if let Some(cached) = self.icon_cache.get(key) {
-                    self.renderer.ensure_icon(key, cached);
-                } else {
-                    let px = icon_loader::load_recycle_bin_icon(full);
-                    self.renderer.ensure_icon(key, &px);
-                    self.icon_cache.insert(key.to_string(), px);
-                }
+                let px = icon_loader::load_recycle_bin_icon(full);
+                self.renderer.ensure_icon(key, &px);
                 if self.renderer.get_icon(key).is_some() {
+                    self.loaded_icon_keys.insert(key.to_string());
                     uploaded = true;
                 }
             }

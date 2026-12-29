@@ -231,7 +231,8 @@ struct LaunchpadAppInner {
     apps_folder_pending: Arc<Mutex<Option<Vec<AppsFolderEntry>>>>,
     apps_folder_in_flight: Arc<AtomicBool>,
     last_catalog_scan: Instant,
-    icon_cache: HashMap<String, IconPixels>,
+    /// Tracks icon IDs currently uploaded to `self.renderer` (no duplicate CPU BGRA buffers!).
+    loaded_icon_ids: HashSet<String>,
     search_only_icon_ids: HashSet<String>,
     loading_search_icon_ids: HashSet<String>,
     icon_session_gen: u64,
@@ -518,7 +519,7 @@ impl LaunchpadApp {
                 apps_folder_pending: Arc::new(Mutex::new(None)),
                 apps_folder_in_flight: Arc::new(AtomicBool::new(false)),
                 last_catalog_scan: Instant::now() - Duration::from_secs(600),
-                icon_cache: HashMap::new(),
+                loaded_icon_ids: HashSet::new(),
                 search_only_icon_ids: HashSet::new(),
                 loading_search_icon_ids: HashSet::new(),
                 icon_session_gen: 1,
@@ -696,28 +697,26 @@ impl LaunchpadAppInner {
         main_items.extend(search_only);
         let items = main_items;
 
-        // Retain already-decoded icons; eagerly decode ONLY main-grid icons (keep search-only
-        // AppsFolder icons lazy so startup stays instant and idle RAM stays minimal!)
-        let mut new_cache = HashMap::with_capacity(self.main_grid_count.max(16));
+        // Retain already-uploaded GPU textures for still-valid items; eagerly decode ONLY
+        // main-grid icons and drop CPU BGRA buffers immediately after GPU upload!
+        let mut new_loaded = HashSet::with_capacity(self.main_grid_count.max(16));
         for item in &items {
-            if let Some(existing) = self.icon_cache.remove(&item.id) {
-                new_cache.insert(item.id.clone(), existing);
+            if self.loaded_icon_ids.contains(&item.id) && self.renderer.get_icon(&item.id).is_some()
+            {
+                new_loaded.insert(item.id.clone());
             } else if item.in_main_grid {
                 let px = icon_loader::load_app_icon(&item.target, &item.icon_source);
-                new_cache.insert(item.id.clone(), px);
+                if self.renderer.ensure_icon(&item.id, &px).is_some() {
+                    new_loaded.insert(item.id.clone());
+                }
             }
         }
-        self.icon_cache = new_cache;
+        new_loaded.shrink_to_fit();
+        self.loaded_icon_ids = new_loaded;
         self.items = items;
 
-        // Retain already-uploaded GPU textures for still-cached items
-        let valid_ids: std::collections::HashSet<&str> =
-            self.icon_cache.keys().map(String::as_str).collect();
         self.renderer
-            .retain_icons(|id| id == SHARED_PLACEHOLDER_KEY || valid_ids.contains(id));
-        for (id, px) in &self.icon_cache {
-            let _ = self.renderer.ensure_icon(id, px);
-        }
+            .retain_icons(|id| id == SHARED_PLACEHOLDER_KEY || self.loaded_icon_ids.contains(id));
 
         // Remove stale visual slots
         self.visuals
@@ -726,6 +725,32 @@ impl LaunchpadAppInner {
         self.rebuild_filter_preserving_selection();
         self.dirty_shortcuts = false;
         self.mark_full_redraw();
+    }
+
+    /// Re-uploads shared placeholder + main-grid icons on demand from disk/Shell after a GPU
+    /// device reset (TDR) without keeping duplicate CPU BGRA buffers resident during normal use.
+    pub(super) fn restore_icons_after_device_reset(&mut self) {
+        let shared_ph = icon_loader::make_fallback_icon(64);
+        let _ = self.renderer.ensure_icon(SHARED_PLACEHOLDER_KEY, &shared_ph);
+        self.loaded_icon_ids.clear();
+        self.loading_search_icon_ids.clear();
+        self.search_only_icon_ids.clear();
+        let main_count = self.main_grid_count.min(self.items.len());
+        for i in 0..main_count {
+            let (id, target, icon_source) = (
+                self.items[i].id.clone(),
+                self.items[i].target.clone(),
+                self.items[i].icon_source.clone(),
+            );
+            let px = icon_loader::load_app_icon(&target, &icon_source);
+            if self.renderer.ensure_icon(&id, &px).is_some() {
+                self.loaded_icon_ids.insert(id);
+            }
+        }
+        self.loaded_icon_ids.shrink_to_fit();
+        if self.is_searching() && self.state != VisibilityState::Hidden {
+            self.ensure_visible_icons_loaded();
+        }
     }
 
     /// Forces full-frame synchronization across both `FLIP_SEQUENTIAL` swapchain backbuffers
@@ -756,12 +781,12 @@ impl LaunchpadAppInner {
             let Some(item) = self.items.get(item_idx) else {
                 continue;
             };
-            if !self.icon_cache.contains_key(&item.id)
+            if !self.loaded_icon_ids.contains(&item.id)
                 && self.loading_search_icon_ids.insert(item.id.clone())
             {
-                let fallback = icon_loader::make_fallback_icon(64);
-                let _ = self.renderer.ensure_icon(&item.id, &fallback);
-                self.icon_cache.insert(item.id.clone(), fallback);
+                // Rely on `SHARED_PLACEHOLDER_KEY` via `tile_bitmap_for` while decoding off-thread
+                // to avoid per-item fallback CPU/GPU bitmap duplication.
+                self.loaded_icon_ids.insert(item.id.clone());
                 if !item.in_main_grid {
                     self.search_only_icon_ids.insert(item.id.clone());
                 }
@@ -853,17 +878,18 @@ impl LaunchpadAppInner {
             if let Some(px) = px_opt {
                 if self.state == VisibilityState::Hidden && is_search_only {
                     self.search_only_icon_ids.remove(&id);
-                    self.icon_cache.remove(&id);
+                    self.loaded_icon_ids.remove(&id);
                     continue;
                 }
-                let _ = self.renderer.set_icon(&id, &px);
-                self.icon_cache.insert(id.clone(), px);
+                if self.renderer.set_icon(&id, &px).is_some() {
+                    self.loaded_icon_ids.insert(id.clone());
+                }
                 if is_search_only {
                     self.search_only_icon_ids.insert(id);
                 }
                 updated = true;
             } else if self.search_only_icon_ids.remove(&id) {
-                self.icon_cache.remove(&id);
+                self.loaded_icon_ids.remove(&id);
             }
         }
         if updated && self.state != VisibilityState::Hidden {
@@ -888,12 +914,15 @@ impl LaunchpadAppInner {
             .collect();
         for id in self.search_only_icon_ids.drain() {
             if !main_ids.contains(&id) {
-                self.icon_cache.remove(&id);
+                self.loaded_icon_ids.remove(&id);
             }
         }
-        self.icon_cache.retain(|id, _| main_ids.contains(id));
+        self.loaded_icon_ids.retain(|id| main_ids.contains(id));
+        self.loaded_icon_ids.shrink_to_fit();
+        self.search_only_icon_ids.shrink_to_fit();
+        self.loading_search_icon_ids.shrink_to_fit();
         self.renderer
-            .retain_icons(|id| id == SHARED_PLACEHOLDER_KEY || self.icon_cache.contains_key(id));
+            .retain_icons(|id| id == SHARED_PLACEHOLDER_KEY || self.loaded_icon_ids.contains(id));
     }
 
     fn rebuild_filter_preserving_selection(&mut self) {
@@ -1195,8 +1224,11 @@ impl LaunchpadAppInner {
         let w_px = (work_rect.right - work_rect.left).max(320) as u32;
         let h_px = (work_rect.bottom - work_rect.top).max(240) as u32;
 
-        // Resize swapchain only if display geometry changed (0ms no-op on normal opens!).
+        // Resize/rebuild swapchain on open (0ms no-op if geometry unchanged & warm).
         let _ = self.renderer.resize(w_px, h_px, dpi);
+        if self.renderer.get_icon(SHARED_PLACEHOLDER_KEY).is_none() {
+            self.restore_icons_after_device_reset();
+        }
 
         // Authentic macOS Launchpad backdrop: pre-baked blurred desktop wallpaper (ZERO screenshot,
         // ZERO freeze-frame!). If startup warmup hasn't finished yet, immediately seed a sleek dark
@@ -1431,18 +1463,16 @@ impl LaunchpadAppInner {
             // Instantly reveals the ALREADY-VISIBLE, DWM-composited TopMenuBar underneath with 0ms lag!
             let _ = ShowWindow(self.overlay_hwnd, SW_HIDE);
         }
-        // Resume TopBar/Dock immediately; keep the tiny ~1 MB pre-baked blurred wallpaper surface
-        // warm in VRAM so every subsequent Launchpad open fades in instantaneously at 0ms cost!
+        // Resume TopBar/Dock immediately; release idle fullscreen SwapChain & DirectWrite
+        // label_layouts while keeping the tiny ~1 MB pre-baked blurred wallpaper surface warm!
         self.evict_search_only_icons();
+        self.renderer.release_idle_resources();
+        self.visuals.shrink_to_fit();
+        self.filtered_indices.shrink_to_fit();
         if let Some(ref mut dock) = self.dock {
             dock.on_launchpad_closed();
         }
-        // Refresh AppsFolder catalog silently in the background AFTER closing if stale (>3 min)
-        if self.apps_folder_cache.is_empty()
-            || self.last_catalog_scan.elapsed() >= Duration::from_secs(180)
-        {
-            self.trigger_apps_folder_refresh();
-        }
+        self.trim_idle_memory();
 
         if let Some((target, as_admin)) = self.pending_launch.take() {
             shortcuts::launch_item(&target, as_admin);

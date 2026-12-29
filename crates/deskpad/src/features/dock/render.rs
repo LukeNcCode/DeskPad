@@ -433,9 +433,7 @@ impl LiquidGlassDockInner {
                 let _ = SetWindowDisplayAffinity(self.dock_hwnd, WDA_NONE);
                 let _ = SetWindowDisplayAffinity(self.dock_hwnd, WDA_EXCLUDEFROMCAPTURE);
             }
-            for (k, px) in &self.icon_cache {
-                self.renderer.ensure_icon(k, px);
-            }
+            self.restore_icons_after_device_reset();
             for it in &self.pinned_tray_icons {
                 if let Some(ref px) = it.pixels {
                     self.renderer.set_icon(&it.bitmap_key(), px);

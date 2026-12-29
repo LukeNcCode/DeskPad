@@ -481,6 +481,31 @@ impl SpotlightBarInner {
         self.query_selected_all = false;
         self.pending_high_surrogate = None;
         self.pending_confirm_cmd = None;
+        // Release duplicated app catalog, search results, and transient query buffers on close;
+        // `open_with_catalog` always refreshes `self.catalog` from Launchpad on next summon.
+        self.query.clear();
+        self.query.shrink_to_fit();
+        self.cursor_char = 0;
+        self.ime_comp.clear();
+        self.ime_comp.shrink_to_fit();
+        self.catalog.clear();
+        self.catalog.shrink_to_fit();
+        self.file_hits.clear();
+        self.file_hits.shrink_to_fit();
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+        self.selected = 0;
+        self.scroll_offset = 0;
+        self.hovered_row = None;
+        self.pending_icon_loads.clear();
+        self.pending_icon_loads.shrink_to_fit();
+        if let Ok(mut g) = self.pending_files.lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.pending_app_icons.lock() {
+            g.clear();
+            g.shrink_to_fit();
+        }
         unsafe {
             let _ = KillTimer(self.hwnd, SPOTLIGHT_CARET_TIMER);
             let _ = KillTimer(self.hwnd, SPOTLIGHT_FILE_DEBOUNCE_TIMER);
@@ -490,9 +515,10 @@ impl SpotlightBarInner {
             // Release 100% of read-only mmap working set 3s after Spotlight closes (re-maps in 0.1ms!)
             let _ = SetTimer(self.hwnd, SPOTLIGHT_UNLOAD_TIMER, 3_000, None);
         }
-        // Keep icon cache bounded and trim GPU staging memory when hidden!
-        if self.loaded_icons.len() > 64 {
+        // Release cached icons & trim GPU staging memory whenever Spotlight closes.
+        if !self.loaded_icons.is_empty() {
             self.loaded_icons.clear();
+            self.loaded_icons.shrink_to_fit();
             self.renderer.retain_icons(|_| false);
         }
         self.renderer.trim_gpu();
@@ -951,14 +977,16 @@ impl SpotlightBarInner {
         if ready.is_empty() {
             return;
         }
+        if !self.open {
+            self.pending_icon_loads.clear();
+            return;
+        }
         for (k, px) in ready {
             self.pending_icon_loads.remove(&k);
             self.renderer.ensure_icon(&k, &px);
             self.loaded_icons.insert(k);
         }
-        if self.open {
-            self.render();
-        }
+        self.render();
     }
 
     fn rebuild_entries(&mut self) {
@@ -2253,5 +2281,78 @@ mod tests {
                 inner.mon_rect.bottom
             );
         }
+    }
+
+    #[test]
+    fn fs1_spotlight_close_releases_catalog_results_query_and_icons() {
+        let gpu = SharedGpuContext::new().expect("SharedGpuContext");
+        let sp = SpotlightBar::create(&gpu, HWND::default(), false).expect("SpotlightBar");
+        let mut inner = sp.inner.borrow_mut();
+        let fb = icon_loader::make_fallback_icon(32);
+        inner.open = true;
+        inner.catalog = (0..40)
+            .map(|i| make_test_shortcut(&format!("SpotApp{i:02}")))
+            .collect();
+        inner.file_hits = (0..5)
+            .map(|i| FileHit {
+                name: format!("doc_{i}.md"),
+                path: std::path::PathBuf::from(format!(r"D:\Docs\doc_{i}.md")),
+                parent: r"D:\Docs".to_string(),
+                is_folder: false,
+            })
+            .collect();
+        inner.query = "doc".to_string();
+        inner.cursor_char = 3;
+        inner.ime_comp = "wendang".to_string();
+        inner.rebuild_entries();
+        inner.renderer.ensure_icon("sp_app:0", &fb);
+        inner.loaded_icons.insert("sp_app:0".to_string());
+        inner.pending_icon_loads.insert("sp_app:1".to_string());
+        *inner.pending_files.lock().unwrap() = Some(PendingFileBatch {
+            gen_id: 99,
+            hits: Vec::new(),
+            icons: Vec::new(),
+        });
+        inner
+            .pending_app_icons
+            .lock()
+            .unwrap()
+            .push(("sp_app:late".to_string(), fb.clone()));
+
+        inner.close();
+
+        assert!(!inner.open);
+        assert!(inner.catalog.is_empty(), "close() must clear duplicated catalog");
+        assert!(inner.file_hits.is_empty(), "close() must clear file_hits");
+        assert!(inner.entries.is_empty(), "close() must clear entries");
+        assert!(inner.query.is_empty(), "close() must clear query");
+        assert!(inner.ime_comp.is_empty(), "close() must clear ime_comp");
+        assert!(inner.loaded_icons.is_empty(), "close() must clear loaded_icons");
+        assert!(
+            inner.pending_icon_loads.is_empty(),
+            "close() must clear pending_icon_loads"
+        );
+        assert!(
+            inner.pending_files.lock().unwrap().is_none(),
+            "close() must drop queued pending_files batch"
+        );
+        assert!(
+            inner.pending_app_icons.lock().unwrap().is_empty(),
+            "close() must clear queued pending_app_icons"
+        );
+        assert!(
+            inner.renderer.get_icon("sp_app:0").is_none(),
+            "close() must release cached renderer icons"
+        );
+
+        // Late worker icon callback while closed must NOT repopulate icon caches
+        inner
+            .pending_app_icons
+            .lock()
+            .unwrap()
+            .push(("sp_app:late2".to_string(), fb));
+        inner.handle_app_icons_ready();
+        assert!(inner.loaded_icons.is_empty());
+        assert!(inner.renderer.get_icon("sp_app:late2").is_none());
     }
 }

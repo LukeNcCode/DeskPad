@@ -1016,3 +1016,84 @@ fn qa11_crowded_dock_never_overlaps_icons_or_overflows_canvas() {
         layout.pill.right
     );
 }
+
+#[test]
+fn fs1_dock_evicts_closed_unpinned_icons_immediately_and_dedups_cpu_cache() {
+    let gpu = SharedGpuContext::new().expect("SharedGpuContext");
+    let cfg = DockConfig {
+        enabled: false,
+        top_bar_enabled: false,
+        hide_native_taskbar: false,
+        win_key_launchpad: false,
+        spotlight_hotkey_enabled: false,
+        clipboard_enabled: false,
+        auto_update_enabled: false,
+        load_failed_io: true,
+        ..DockConfig::default()
+    };
+    let dock = LiquidGlassDock::create_with_config(HWND::default(), &gpu, cfg, false)
+        .expect("isolated dock create");
+    let mut inner = dock.inner.borrow_mut();
+
+    // Only keep one live unpinned app; simulate 12 previously opened apps now closed.
+    let fb = icon_loader::make_fallback_icon(32);
+    inner.apps = vec![DockAppEntry {
+        key: "live_app.exe".to_string(),
+        name: "LiveApp".to_string(),
+        pinned: false,
+        is_folder: false,
+        is_separator: false,
+        launch_path: None,
+        target_exe: None,
+        aumid: None,
+        windows: Vec::new(),
+        is_foreground: false,
+        hover: Spring1D::new(0.0),
+        bounce_t: 0.0,
+        bounce_launch: false,
+    }];
+    inner.renderer.ensure_icon("live_app.exe", &fb);
+    inner.loaded_icon_keys.insert("live_app.exe".to_string());
+    for i in 0..12usize {
+        let k = format!("closed_{i}.exe");
+        inner.renderer.ensure_icon(&k, &fb);
+        inner.loaded_icon_keys.insert(k.clone());
+        inner.placeholder_icon_keys.insert(k.clone());
+        inner.loading_icon_keys.insert(k);
+    }
+
+    // Immediate GC MUST evict all 12 closed unpinned icons without waiting for +26 threshold!
+    inner.gc_stale_app_icons();
+    assert!(inner.loaded_icon_keys.contains("live_app.exe"));
+    assert!(inner.renderer.get_icon("live_app.exe").is_some());
+    for i in 0..12usize {
+        let k = format!("closed_{i}.exe");
+        assert!(
+            !inner.loaded_icon_keys.contains(&k),
+            "closed unpinned icon {k} must be evicted immediately"
+        );
+        assert!(
+            !inner.placeholder_icon_keys.contains(&k),
+            "closed placeholder {k} must be evicted immediately"
+        );
+        assert!(
+            !inner.loading_icon_keys.contains(&k),
+            "closed loading key {k} must be evicted immediately"
+        );
+        assert!(
+            inner.renderer.get_icon(&k).is_none(),
+            "closed GPU bitmap {k} must be evicted immediately"
+        );
+    }
+
+    // TDR recovery reloads sys:launchpad from lightweight fallback pixels.
+    let lp_fb = icon_loader::make_fallback_icon(32);
+    inner.launchpad_icon_pixels = Some(lp_fb);
+    inner.renderer.retain_icons(|_| false);
+    assert!(inner.renderer.get_icon("sys:launchpad").is_none());
+    inner.restore_icons_after_device_reset();
+    assert!(
+        inner.renderer.get_icon("sys:launchpad").is_some(),
+        "TDR recovery must restore sys:launchpad from lightweight fallback pixels"
+    );
+}
