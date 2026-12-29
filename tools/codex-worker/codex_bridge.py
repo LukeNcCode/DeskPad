@@ -56,6 +56,7 @@ LOG = logging.getLogger("deskpad.codex_bridge")
 _DISPATCH_MARKER = "deskpad.triage.dispatch.v1"
 _MENTION_TAG_RE = re.compile(r"<at\b[^>]*>.*?</at>", re.IGNORECASE)
 _AT_WORD_RE = re.compile(r"@\S+")
+_PR_URL_RE = re.compile(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/\d+")
 
 
 def _strip_mentions(text: str) -> str:
@@ -188,14 +189,50 @@ class CodexBridgeConfig:
             )
 
 
+def _extract_pr_url(text: str) -> str:
+    matches = _PR_URL_RE.findall(text or "")
+    return matches[-1] if matches else ""
+
+
+def _detect_git_head_info(repo_path: Path) -> tuple[str, str]:
+    """Best-effort read of current branch and short HEAD SHA after `codex exec` finishes."""
+    try:
+        br = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            cwd=str(repo_path),
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        sha = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(repo_path),
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        return br.stdout.strip(), sha.stdout.strip()
+    except Exception:
+        return "", ""
+
+
 def execute_codex_dispatch(
     cfg: CodexBridgeConfig,
     dispatch: dict[str, Any],
     prompt_text: str,
     prompt_file: Path,
     notify_fn: Callable[[str], None] | None = None,
+    store: AgentInboxStore | None = None,
 ) -> int:
-    """Runs `codex exec` cleanly via stdin (no Windows 8K cmdline truncation)."""
+    """Runs `codex exec` cleanly via stdin (no Windows 8K cmdline truncation).
+
+    Includes bridge-level completion fallback: if `codex exec` exits 0 without
+    running `claim_tasks.py --mark-done --post-done` (e.g. sandbox blocked outbound
+    HTTP or Codex skipped the final command), the bridge itself extracts any PR URL
+    or pushed branch and posts a completion notice to Feishu so the group is never silent.
+    """
     if not cfg.auto_exec:
         claim_tasks._copy_to_windows_clipboard(prompt_text)
         LOG.info(
@@ -246,19 +283,48 @@ def execute_codex_dispatch(
     )
     log_file.write_text(combined_log, encoding="utf-8")
 
+    did = str(dispatch.get("dispatch_id", ""))
+    tid = str(dispatch.get("task_id", did))
     if res.returncode == 0:
-        LOG.info("[%s] Codex exec finished cleanly (log: %s)", dispatch.get("task_id"), log_file)
+        LOG.info("[%s] Codex exec finished cleanly (log: %s)", tid, log_file)
+        already_done = bool(store and did and store.status_of(did) == "done")
+        if not already_done:
+            pr_url = _extract_pr_url(f"{res.stdout}\n{res.stderr}")
+            if store and did:
+                store.mark_done(did, pr_url=pr_url)
+            if notify_fn is not None:
+                try:
+                    if pr_url:
+                        notify_fn(f"🎉 **Codex 已完成开发并提交 PR** [{tid}]，PR：{pr_url}")
+                    else:
+                        head_branch, head_sha = _detect_git_head_info(cfg.repo_local_path)
+                        tasks = dispatch.get("codex_tasks") or []
+                        branch = head_branch or (str(tasks[0].get("branch", "")) if tasks else "")
+                        repo = str(dispatch.get("repo") or claim_tasks.DEFAULT_REPO)
+                        compare_part = (
+                            f"，一键创建 PR：https://github.com/{repo}/compare/main...{branch}?expand=1"
+                            if branch and branch not in ("main", "master", "HEAD")
+                            else ""
+                        )
+                        sha_part = f"（提交 `{head_sha}`）" if head_sha else ""
+                        branch_part = f"分支 `{branch}`" if branch else "本地任务"
+                        notify_fn(
+                            f"🎉 **Codex 已完成开发** [{tid}]：{branch_part}{sha_part}"
+                            f"{compare_part}（详细日志见本机 `{log_file.name}`）。"
+                        )
+                except Exception:
+                    LOG.exception("Failed posting Codex completion fallback notice to Feishu")
     else:
         LOG.error(
             "[%s] Codex exec exited with code %d (see %s)",
-            dispatch.get("task_id"),
+            tid,
             res.returncode,
             log_file,
         )
         if notify_fn is not None:
             try:
                 notify_fn(
-                    f"⚠️ **Codex 自动执行异常退出** [{dispatch.get('task_id')}]（exit={res.returncode}），"
+                    f"⚠️ **Codex 自动执行异常退出** [{tid}]（exit={res.returncode}），"
                     f"请协作者在本机查看 `{log_file.name}` 或在 Codex GUI 中打开 `{prompt_file.name}` 继续处理。"
                 )
             except Exception:
@@ -310,7 +376,10 @@ class CodexBridgeController:
                     return
                 dispatch, prompt_text, prompt_file = item
                 notify = self._notify_group if self.cfg.post_ack else None
-                self._exec_fn(self.cfg, dispatch, prompt_text, prompt_file, notify)
+                if self._exec_fn is execute_codex_dispatch:
+                    execute_codex_dispatch(self.cfg, dispatch, prompt_text, prompt_file, notify, store=self.store)
+                else:
+                    self._exec_fn(self.cfg, dispatch, prompt_text, prompt_file, notify)
             except Exception:
                 LOG.exception("Codex worker failed executing dispatch")
             finally:

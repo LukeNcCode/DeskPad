@@ -241,7 +241,12 @@ class TriageBridgeController:
         )
         if async_spawn:
             try:
-                conv_id = spawn_antigravity_dev(self.cfg, rec, ag_tasks)
+                conv_id = spawn_antigravity_dev(
+                    self.cfg,
+                    rec,
+                    ag_tasks,
+                    dispatch_id=str(dispatch.get("dispatch_id", "")),
+                )
                 LOG.info("Antigravity claimed Feishu dispatch %s -> spawned Dev conv=%s", dispatch["dispatch_id"], conv_id)
             except Exception:
                 LOG.exception("Failed to spawn Antigravity dev conversation for %s", tid)

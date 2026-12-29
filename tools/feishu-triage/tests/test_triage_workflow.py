@@ -403,6 +403,69 @@ class TestStateMachineAndBridgeSecurity(unittest.TestCase):
             self.assertEqual(store.get(2).status, "quarantined")
             self.assertEqual(store.get(3).status, "quarantined")
 
+    def test_antigravity_report_done_updates_inbox_and_sends_pr_card(self) -> None:
+        import report_done
+        from dispatcher import spawn_antigravity_dev
+        from feishu_queue import AgentInboxStore
+        from state import IssueRecord
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_cfg(Path(td))
+            inbox = AgentInboxStore(cfg.state_dir / "antigravity_inbox_state.json")
+            inbox.mark_claimed(
+                {
+                    "dispatch_id": "feishu:om_ag_done_1",
+                    "task_id": "GH-3",
+                    "issue_number": 3,
+                    "channel": "feishu",
+                    "tasks": [{"branch": "docs/issue-3-arch-ci"}],
+                }
+            )
+            fake_feishu = mock.MagicMock()
+            fake_feishu.send_card.return_value = "om_done_card_1"
+
+            msg_id = report_done.report_antigravity_done(
+                cfg,
+                task_id="GH-3",
+                dispatch_id="feishu:om_ag_done_1",
+                branch="docs/issue-3-arch-ci",
+                pr_url="https://github.com/LukeNcCode/DeskPad/pull/4",
+                summary="补充 ARCHITECTURE.md 并通过 141 项测试",
+                feishu_client=fake_feishu,
+            )
+            self.assertEqual(msg_id, "om_done_card_1")
+            self.assertEqual(inbox.status_of("feishu:om_ag_done_1"), "done")
+            sent_chat, sent_card = fake_feishu.send_card.call_args[0]
+            self.assertEqual(sent_chat, cfg.feishu_chat_id)
+            self.assertEqual(sent_card["header"]["template"], "green")
+            self.assertIn("pull/4", json.dumps(sent_card, ensure_ascii=False))
+
+            # Verify spawn_antigravity_dev instructs Dev agent to invoke report_done.py with dispatch_id
+            rec = IssueRecord(
+                repo=cfg.github_repo,
+                issue_number=3,
+                title="Test",
+                html_url="https://github.com/LukeNcCode/DeskPad/issues/3",
+                author="LukeNcCode",
+                author_association="OWNER",
+                risk_level="low",
+                risk_flags=[],
+                status="dispatched",
+                task_id="GH-3",
+                source="github",
+            )
+            with mock.patch("dispatcher._spawn_antigravity_conversation", return_value="conv_dev") as mocked_spawn:
+                spawn_antigravity_dev(
+                    cfg,
+                    rec,
+                    [{"title": "Doc", "files": ["docs/ARCHITECTURE.md"], "branch": "docs/issue-3-arch-ci", "acceptance": "ok"}],
+                    dispatch_id="feishu:om_ag_done_1",
+                )
+            prompt_sent = mocked_spawn.call_args.kwargs["prompt"]
+            self.assertIn("report_done.py", prompt_sent)
+            self.assertIn("feishu:om_ag_done_1", prompt_sent)
+            self.assertIn("git checkout main", prompt_sent)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -498,7 +498,12 @@ def spawn_antigravity_triage_for_feishu_task(
     return _launch_read_only_triage(cfg, record.task_id, record.display_label, wrapped)
 
 
-def spawn_antigravity_dev(cfg: BridgeConfig, record: IssueRecord, ag_tasks: list[dict[str, Any]]) -> str:
+def spawn_antigravity_dev(
+    cfg: BridgeConfig,
+    record: IssueRecord,
+    ag_tasks: list[dict[str, Any]],
+    dispatch_id: str = "",
+) -> str:
     """Starts an Antigravity development conversation AFTER human confirmation."""
     if not ag_tasks or not cfg.enable_local_antigravity_dev:
         return ""
@@ -514,6 +519,9 @@ def spawn_antigravity_dev(cfg: BridgeConfig, record: IssueRecord, ag_tasks: list
         if record.source == "github" and record.issue_number > 0
         else f"标注 `Feishu Task {record.task_id}`"
     )
+    report_script = (cfg.repo_local_path / "tools" / "feishu-triage" / "report_done.py").resolve()
+    primary_branch = str(ag_tasks[0].get("branch", "")) if ag_tasks else ""
+    dispatch_arg = f' --dispatch-id "{dispatch_id}"' if dispatch_id else ""
     prompt = (
         f"人类维护者已在飞书群点击确认，正式派发 `{cfg.github_repo}` {record.display_label} 中分配给 Antigravity 的开发子任务。\n"
         f"{ref_line}\n"
@@ -526,6 +534,10 @@ def spawn_antigravity_dev(cfg: BridgeConfig, record: IssueRecord, ag_tasks: list
         f"2. 严格 TDD：先补失败回归单元测试 -> 实现最小干净修复 -> 运行 `cargo check --workspace --tests`（零警告）与 `cargo test --workspace -- --test-threads=1` 全绿。\n"
         f"3. 绝不触碰真实用户桌面/配置或正在运行的 `deskpad.exe`，若涉及 `packaging/DeskPad.iss` 必须保留 UTF-8 BOM。\n"
         f"4. 完成后推送特性分支并创建 Pull Request（标题与正文{pr_ref_hint}），等待 CI 与维护者 Review。\n"
+        f"5. **【必须执行飞书完成回执】** 创建 PR 后（或若中途受阻无法完成），立即运行以下命令将结果卡片发送回飞书研发群：\n"
+        f'   `python "{report_script}" --task {record.task_id}{dispatch_arg} --branch "{primary_branch}" --pr-url "<PR链接>" --summary "<一句话变更与测试验证摘要>"`\n'
+        f"   （如受阻请加 `--status failed` 并把阻塞原因写入 `--summary`）。\n"
+        f"6. 汇报完成后将本地仓库切回 `main` 分支（`git checkout main`），保持主工作区干净。\n"
     )
     return _spawn_antigravity_conversation(
         cfg,

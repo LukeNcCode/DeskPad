@@ -362,3 +362,69 @@ def build_dispatch_group_text(record: IssueRecord, cfg: BridgeConfig) -> str:
     lines.append(json.dumps(machine, ensure_ascii=False))
     lines.append("```")
     return "\n".join(lines)
+
+
+def build_dev_completed_card(
+    task_id: str,
+    agent_name: str,
+    *,
+    status: str = "done",
+    branch: str = "",
+    pr_url: str = "",
+    summary: str = "",
+    issue_url: str = "",
+) -> dict[str, Any]:
+    """Builds a Feishu card reporting Antigravity/Codex dev completion (or block) with PR link."""
+    is_failed = status.strip().lower() in ("failed", "error", "blocked")
+    template = "orange" if is_failed else "green"
+    header_title = (
+        f"⚠️ [{task_id}] {agent_name} 开发受阻 · 需要介入"
+        if is_failed
+        else f"🎉 [{task_id}] {agent_name} 已完成开发并提交 PR"
+        if pr_url
+        else f"🎉 [{task_id}] {agent_name} 已完成开发"
+    )
+
+    lines: list[str] = [f"**任务编号**：`{task_id}` · **执行智能体**：{agent_name}"]
+    if branch:
+        lines.append(f"**特性分支**：`{branch}`")
+    if pr_url:
+        lines.append(f"**Pull Request**：[查看并 Review PR]({pr_url})")
+    if issue_url:
+        lines.append(f"**关联 Issue**：[打开原 Issue]({issue_url})")
+    if summary:
+        lines.append(f"\n**结果摘要**：\n{summary.strip()[:1200]}")
+
+    elements: list[dict[str, Any]] = [
+        {"tag": "markdown", "content": "\n".join(lines)},
+    ]
+    actions: list[dict[str, Any]] = []
+    if pr_url:
+        actions.append(
+            {
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": "🌐 查看 Pull Request"},
+                "type": "primary",
+                "url": pr_url,
+            }
+        )
+    if issue_url:
+        actions.append(
+            {
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": "📄 查看原 Issue"},
+                "type": "default",
+                "url": issue_url,
+            }
+        )
+    if actions:
+        elements.append({"tag": "action", "actions": actions})
+
+    return {
+        "config": {"wide_screen_mode": True, "enable_forward": True},
+        "header": {
+            "template": template,
+            "title": {"tag": "plain_text", "content": header_title},
+        },
+        "elements": elements,
+    }

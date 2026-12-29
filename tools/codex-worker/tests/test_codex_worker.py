@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 sys.path.insert(0, str(REPO_ROOT / "tools" / "codex-worker"))
@@ -286,6 +288,66 @@ class TestCodexRealTimeBridge(unittest.TestCase):
             self.assertEqual(len(acked), 2)
             self.assertIn("上线补检", acked[0])
             self.assertIn("实时推送", acked[1])
+
+    def test_execute_codex_dispatch_fallback_reports_pr_or_compare_and_avoids_duplicate(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = self._make_cfg(td)
+            cfg.inbox_dir.mkdir(parents=True, exist_ok=True)
+            store = claim_tasks.AgentInboxStore(cfg.state_file)
+            dispatch = self._sample_dispatch("feishu:om_fb_1")
+            store.mark_claimed(dispatch)
+            prompt_file = cfg.inbox_dir / "GH-21_feishu_om_fb_1.md"
+            prompt_file.write_text("prompt", encoding="utf-8")
+
+            # Case 1: Codex exits 0 with PR URL in stdout without calling --mark-done -> bridge posts PR URL!
+            notices: list[str] = []
+            fake_proc = subprocess.CompletedProcess(
+                args=["codex"],
+                returncode=0,
+                stdout="Created PR: https://github.com/LukeNcCode/DeskPad/pull/5\n",
+                stderr="",
+            )
+            with (
+                mock.patch("shutil.which", return_value="codex.exe"),
+                mock.patch("subprocess.run", return_value=fake_proc),
+            ):
+                rc = codex_bridge.execute_codex_dispatch(
+                    cfg, dispatch, "prompt", prompt_file, notify_fn=notices.append, store=store
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(store.status_of("feishu:om_fb_1"), "done")
+            self.assertEqual(len(notices), 1)
+            self.assertIn("https://github.com/LukeNcCode/DeskPad/pull/5", notices[0])
+
+            # Case 2: Already marked done by Codex itself -> bridge MUST NOT double-post!
+            notices2: list[str] = []
+            with (
+                mock.patch("shutil.which", return_value="codex.exe"),
+                mock.patch("subprocess.run", return_value=fake_proc),
+            ):
+                rc2 = codex_bridge.execute_codex_dispatch(
+                    cfg, dispatch, "prompt", prompt_file, notify_fn=notices2.append, store=store
+                )
+            self.assertEqual(rc2, 0)
+            self.assertEqual(notices2, [])
+
+            # Case 3: Branch pushed without PR URL -> bridge posts one-click compare URL!
+            dispatch3 = self._sample_dispatch("feishu:om_fb_3")
+            store.mark_claimed(dispatch3)
+            notices3: list[str] = []
+            fake_proc_no_pr = subprocess.CompletedProcess(args=["codex"], returncode=0, stdout="Done locally", stderr="")
+            with (
+                mock.patch("shutil.which", return_value="codex.exe"),
+                mock.patch("subprocess.run", return_value=fake_proc_no_pr),
+                mock.patch("codex_bridge._detect_git_head_info", return_value=("test/issue-3-sanitize-branch", "e04a738")),
+            ):
+                rc3 = codex_bridge.execute_codex_dispatch(
+                    cfg, dispatch3, "prompt", prompt_file, notify_fn=notices3.append, store=store
+                )
+            self.assertEqual(rc3, 0)
+            self.assertEqual(len(notices3), 1)
+            self.assertIn("compare/main...test/issue-3-sanitize-branch?expand=1", notices3[0])
+            self.assertIn("e04a738", notices3[0])
 
 
 if __name__ == "__main__":
