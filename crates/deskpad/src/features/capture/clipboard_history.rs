@@ -69,7 +69,10 @@ const CLIP_TOAST_TIMER: usize = 602;
 const CLIP_OUTSIDE_TIMER: usize = 603;
 
 const MAX_UNPINNED_ITEMS: usize = 120;
+const MAX_PINNED_ITEMS: usize = 200;
 const MAX_TEXT_BYTES: usize = 256 * 1024;
+const INLINE_TEXT_THRESHOLD_BYTES: usize = 4 * 1024;
+const MAX_RESIDENT_TEXT_BYTES: usize = 2 * 1024 * 1024;
 const PANEL_W_DIP: f32 = 448.0;
 const PANEL_H_DIP: f32 = 556.0;
 const HEADER_H_DIP: f32 = 52.0;
@@ -79,6 +82,27 @@ const FOOTER_H_DIP: f32 = 28.0;
 static ENTRY_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const DPAPI_IMAGE_MAGIC: &[u8; 5] = b"DPCE1";
+const DPAPI_TEXT_MAGIC: &[u8; 5] = b"DPCT1";
+const MAX_CLIPBOARD_TEXT_FILE_BYTES: u64 = (MAX_TEXT_BYTES as u64) + 64 * 1024;
+
+/// Strictly validates an archived text payload filename to prevent path traversal (`..`, absolute
+/// paths, alternate data streams `:`, or subdirectories).
+pub fn is_safe_text_filename(name: &str) -> bool {
+    if name.is_empty() || name.len() > 128 || name.contains("..") {
+        return false;
+    }
+    if !name.to_ascii_lowercase().ends_with(".bin") {
+        return false;
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return false;
+    }
+    let mut comps = Path::new(name).components();
+    matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
+}
 
 /// Strictly validates an archival image filename to prevent path traversal (`..`, absolute paths,
 /// alternate data streams `:`, or subdirectories) when elevated `deskpad.exe` reads/deletes images.
@@ -163,6 +187,14 @@ pub struct ClipboardEntry {
     #[serde(default)]
     pub text: Option<String>,
     #[serde(default)]
+    pub text_file: Option<String>,
+    #[serde(default)]
+    pub text_preview: Option<String>,
+    #[serde(default)]
+    pub text_char_count: Option<usize>,
+    #[serde(default)]
+    pub text_byte_len: usize,
+    #[serde(default)]
     pub files: Vec<PathBuf>,
     #[serde(default)]
     pub image_file: Option<String>,
@@ -173,6 +205,11 @@ pub struct ClipboardEntry {
 }
 
 impl ClipboardEntry {
+    pub fn display_char_count(&self) -> usize {
+        self.text_char_count
+            .unwrap_or_else(|| self.text.as_deref().map(|t| t.chars().count()).unwrap_or(0))
+    }
+
     pub fn plain_text_representation(&self) -> Option<String> {
         match self.kind {
             ClipboardKind::Text => self.text.clone(),
@@ -196,7 +233,11 @@ impl ClipboardEntry {
     fn preview_lines(&self) -> (String, String) {
         match self.kind {
             ClipboardKind::Text => {
-                let raw = self.text.as_deref().unwrap_or("");
+                let raw = self
+                    .text_preview
+                    .as_deref()
+                    .or(self.text.as_deref())
+                    .unwrap_or("");
                 let mut lines: Vec<String> = Vec::new();
                 for l in raw.lines() {
                     let t = l.trim();
@@ -242,8 +283,9 @@ impl ClipboardEntry {
         match self.kind {
             ClipboardKind::Text => {
                 let snippet = self
-                    .text
+                    .text_preview
                     .as_deref()
+                    .or(self.text.as_deref())
                     .map(|s| truncate_chars(s, 320))
                     .unwrap_or_default();
                 format!("{} {}", snippet, self.source_app)
@@ -269,6 +311,16 @@ impl ClipboardEntry {
 struct ClipboardDiskFormat {
     #[serde(default)]
     entries: Vec<ClipboardEntry>,
+}
+
+#[derive(Serialize)]
+struct ClipboardDiskFormatRef<'a> {
+    entries: &'a [ClipboardEntry],
+}
+
+#[derive(Serialize)]
+struct EncryptedClipboardEnvelope {
+    dpapi_hex: String,
 }
 
 /// DPAPI-encrypted wrapper for `history.json` (also supports transparent one-way migration from
@@ -305,6 +357,7 @@ impl ClipboardStore {
 
     pub fn load_from(root_dir: PathBuf, retention_days: u32) -> Self {
         let _ = win32_util::safe_create_dir_all(&root_dir.join("images"));
+        let _ = win32_util::safe_create_dir_all(&root_dir.join("texts"));
         let path = root_dir.join("history.json");
         let mut migrated_from_legacy = false;
         let mut load_failed_io = false;
@@ -337,9 +390,10 @@ impl ClipboardStore {
                 }
             };
         let images_dir = root_dir.join("images");
-        // Drop any orphaned or unsafe/traversal image entries before ever touching the filesystem!
+        let texts_dir = root_dir.join("texts");
+        // Drop any orphaned or unsafe/traversal image or text archive entries before touching files!
         entries.retain(|e| {
-            if e.kind == ClipboardKind::Image {
+            let img_ok = if e.kind == ClipboardKind::Image {
                 e.image_file
                     .as_deref()
                     .filter(|f| is_safe_image_filename(f))
@@ -354,7 +408,30 @@ impl ClipboardStore {
                     .as_deref()
                     .map(is_safe_image_filename)
                     .unwrap_or(true)
-            }
+            };
+            let txt_ok = if e.kind == ClipboardKind::Text {
+                if e.text.is_some() {
+                    e.text_file
+                        .as_deref()
+                        .map(is_safe_text_filename)
+                        .unwrap_or(true)
+                } else {
+                    e.text_file
+                        .as_deref()
+                        .filter(|f| is_safe_text_filename(f))
+                        .map(|f| {
+                            let p = texts_dir.join(f);
+                            !win32_util::has_reparse_point_under(&texts_dir, &p) && p.is_file()
+                        })
+                        .unwrap_or(false)
+                }
+            } else {
+                e.text_file
+                    .as_deref()
+                    .map(is_safe_text_filename)
+                    .unwrap_or(true)
+            };
+            img_ok && txt_ok
         });
         entries.sort_by(|a, b| b.created_unix.cmp(&a.created_unix).then_with(|| b.id.cmp(&a.id)));
         let mut store = Self {
@@ -366,7 +443,10 @@ impl ClipboardStore {
         };
         if !store.load_failed_io {
             store.gc_orphan_images();
-            if store.prune() || migrated_from_legacy {
+            store.gc_orphan_texts();
+            let pruned = store.prune();
+            let offloaded = store.enforce_resident_text_budget();
+            if pruned || offloaded || migrated_from_legacy {
                 store.save();
             }
         }
@@ -396,6 +476,180 @@ impl ClipboardStore {
                 let _ = fs::remove_file(&p);
             }
         }
+    }
+
+    fn gc_orphan_texts(&self) {
+        let dir = self.texts_dir();
+        if win32_util::has_reparse_point_in_ancestors(&dir) {
+            return;
+        }
+        let referenced: HashSet<String> = self
+            .entries
+            .iter()
+            .filter_map(|e| e.text_file.as_deref().map(|s| s.to_ascii_lowercase()))
+            .collect();
+        let Ok(rd) = fs::read_dir(&dir) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if win32_util::has_reparse_point_under(&dir, &p) || p.is_dir() {
+                continue;
+            }
+            let fname = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if is_safe_text_filename(&fname) && !referenced.contains(&fname) {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+
+    pub fn texts_dir(&self) -> PathBuf {
+        self.root_dir.join("texts")
+    }
+
+    pub fn text_path(&self, entry: &ClipboardEntry) -> Option<PathBuf> {
+        let f = entry.text_file.as_deref()?;
+        if !is_safe_text_filename(f) {
+            return None;
+        }
+        let dir = self.texts_dir();
+        let full = dir.join(f);
+        if win32_util::has_reparse_point_under(&dir, &full) {
+            return None;
+        }
+        Some(full)
+    }
+
+    pub fn resident_text_bytes(&self) -> usize {
+        self.entries
+            .iter()
+            .map(|e| e.text.as_ref().map(String::len).unwrap_or(0))
+            .sum()
+    }
+
+    fn write_text_archive(&self, id: u64, text: &str) -> Option<String> {
+        let texts_dir = self.texts_dir();
+        if win32_util::safe_create_dir_all(&texts_dir).is_err() {
+            return None;
+        }
+        let fname = format!("{}.bin", id);
+        let dest = texts_dir.join(&fname);
+        let Some(enc) = win32_util::dpapi_protect(text.as_bytes()) else {
+            crate::core::logger::log_warn(
+                "clipboard",
+                "dpapi_protect failed; refusing plaintext text archive write",
+            );
+            return None;
+        };
+        let mut disk_bytes = Vec::with_capacity(DPAPI_TEXT_MAGIC.len() + enc.len());
+        disk_bytes.extend_from_slice(DPAPI_TEXT_MAGIC);
+        disk_bytes.extend_from_slice(&enc);
+        if persistence::atomic_write_bytes(&dest, &disk_bytes).is_err() {
+            return None;
+        }
+        Some(fname)
+    }
+
+    pub fn load_entry_text(&self, entry: &ClipboardEntry) -> Option<String> {
+        if let Some(ref inline) = entry.text {
+            return Some(inline.clone());
+        }
+        let path = self.text_path(entry)?;
+        let meta = fs::metadata(&path).ok()?;
+        if meta.len() > MAX_CLIPBOARD_TEXT_FILE_BYTES {
+            return None;
+        }
+        let raw = fs::read(&path).ok()?;
+        if !raw.starts_with(DPAPI_TEXT_MAGIC) {
+            return None;
+        }
+        let mut pt = win32_util::dpapi_unprotect(&raw[DPAPI_TEXT_MAGIC.len()..])?;
+        let out = String::from_utf8(std::mem::take(&mut pt)).ok();
+        win32_util::zeroize_bytes(&mut pt);
+        out
+    }
+
+    fn offload_entry_text(&mut self, idx: usize) -> bool {
+        if self.load_failed_io {
+            return false;
+        }
+        let (entry_id, text, existing_file) = {
+            let Some(entry) = self.entries.get(idx) else {
+                return false;
+            };
+            if entry.kind != ClipboardKind::Text {
+                return false;
+            }
+            let Some(text) = entry.text.clone() else {
+                return false;
+            };
+            (entry.id, text, entry.text_file.clone())
+        };
+        let preview = build_compact_text_preview(&text);
+        let char_count = text.chars().count();
+        let byte_len = text.len();
+        let dir = self.texts_dir();
+        let existing_ok = existing_file
+            .as_deref()
+            .filter(|f| is_safe_text_filename(f))
+            .map(|f| {
+                let p = dir.join(f);
+                !win32_util::has_reparse_point_under(&dir, &p) && p.is_file()
+            })
+            .unwrap_or(false);
+        let fname = if existing_ok {
+            existing_file
+        } else {
+            self.write_text_archive(entry_id, &text)
+        };
+        if let (Some(fname), Some(entry)) = (fname, self.entries.get_mut(idx)) {
+            entry.text_preview = Some(preview);
+            entry.text_char_count = Some(char_count);
+            entry.text_byte_len = byte_len;
+            entry.text_file = Some(fname);
+            entry.text = None;
+            return true;
+        }
+        false
+    }
+
+    /// Ensures resident full-text RAM stays bounded:
+    /// 1) Any entry larger than `INLINE_TEXT_THRESHOLD_BYTES` is offloaded to its DPAPI archive file.
+    /// 2) If total inline text still exceeds `MAX_RESIDENT_TEXT_BYTES`, oldest inline entries are
+    ///    offloaded until resident bytes drop within budget (without losing disk archive data!).
+    fn enforce_resident_text_budget(&mut self) -> bool {
+        if self.load_failed_io {
+            return false;
+        }
+        let mut changed = false;
+        for idx in 0..self.entries.len() {
+            let over_single = self.entries[idx]
+                .text
+                .as_ref()
+                .map(|s| s.len() > INLINE_TEXT_THRESHOLD_BYTES)
+                .unwrap_or(false);
+            if over_single && self.offload_entry_text(idx) {
+                changed = true;
+            }
+        }
+        let mut resident = self.resident_text_bytes();
+        if resident > MAX_RESIDENT_TEXT_BYTES {
+            for idx in (0..self.entries.len()).rev() {
+                if resident <= MAX_RESIDENT_TEXT_BYTES {
+                    break;
+                }
+                let len = self.entries[idx]
+                    .text
+                    .as_ref()
+                    .map(String::len)
+                    .unwrap_or(0);
+                if len > 0 && self.offload_entry_text(idx) {
+                    resident = resident.saturating_sub(len);
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     pub fn retention_days(&self) -> u32 {
@@ -455,15 +709,15 @@ impl ClipboardStore {
             return;
         }
         let path = self.root_dir.join("history.json");
-        let payload = ClipboardDiskFormat {
-            entries: self.entries.clone(),
+        let payload = ClipboardDiskFormatRef {
+            entries: &self.entries,
         };
         if let Ok(mut json_bytes) = serde_json::to_vec(&payload) {
             // Fail closed: NEVER silently downgrade clipboard secrets to plaintext on DPAPI failure!
             let encrypted = win32_util::dpapi_protect(&json_bytes);
             win32_util::zeroize_bytes(&mut json_bytes);
             if let Some(ct) = encrypted {
-                let env = ClipboardDiskEnvelope::Encrypted {
+                let env = EncryptedClipboardEnvelope {
                     dpapi_hex: win32_util::encode_hex(&ct),
                 };
                 let _ = persistence::atomic_write_json(&path, &env, false);
@@ -476,7 +730,7 @@ impl ClipboardStore {
         }
     }
 
-    /// Records a newly copied payload with content-hash deduplication & lossless PNG archival.
+    /// Records a newly copied payload with content-hash deduplication & lossless PNG/DPAPI archival.
     /// Returns `true` if history changed.
     pub fn record_payload(&mut self, payload: ClipboardPayload, source_app: String) -> bool {
         let now = now_unix();
@@ -492,29 +746,49 @@ impl ClipboardStore {
                     }
                     text.truncate(end);
                 }
+                let byte_len = text.len();
+                let char_count = text.chars().count();
+                let preview = build_compact_text_preview(&text);
                 let hash = image_codec::fnv1a_64(text.as_bytes());
                 if let Some(pos) = self.entries.iter().position(|e| {
                     e.kind == ClipboardKind::Text
                         && e.content_hash == hash
-                        && e.text.as_deref() == Some(text.as_str())
+                        && (e.text_byte_len == 0 || e.text_byte_len == byte_len)
+                        && self.load_entry_text(e).as_deref() == Some(text.as_str())
                 }) {
                     let mut item = self.entries.remove(pos);
                     item.created_unix = now;
                     if !source_app.is_empty() {
                         item.source_app = source_app;
                     }
+                    item.text_preview = Some(preview);
+                    item.text_char_count = Some(char_count);
+                    item.text_byte_len = byte_len;
                     self.entries.insert(0, item);
                 } else {
+                    let id = next_entry_id(now);
+                    let (inline_text, text_file) = if byte_len > INLINE_TEXT_THRESHOLD_BYTES {
+                        match self.write_text_archive(id, &text) {
+                            Some(fname) => (None, Some(fname)),
+                            None => (Some(text), None),
+                        }
+                    } else {
+                        (Some(text), None)
+                    };
                     self.entries.insert(
                         0,
                         ClipboardEntry {
-                            id: next_entry_id(now),
+                            id,
                             kind: ClipboardKind::Text,
                             created_unix: now,
                             pinned: false,
                             content_hash: hash,
                             source_app,
-                            text: Some(text),
+                            text: inline_text,
+                            text_file,
+                            text_preview: Some(preview),
+                            text_char_count: Some(char_count),
+                            text_byte_len: byte_len,
                             files: Vec::new(),
                             image_file: None,
                             img_w: 0,
@@ -555,6 +829,10 @@ impl ClipboardStore {
                             content_hash: hash,
                             source_app,
                             text: None,
+                            text_file: None,
+                            text_preview: None,
+                            text_char_count: None,
+                            text_byte_len: 0,
                             files,
                             image_file: None,
                             img_w: 0,
@@ -633,6 +911,10 @@ impl ClipboardStore {
                             content_hash: hash,
                             source_app,
                             text: None,
+                            text_file: None,
+                            text_preview: None,
+                            text_char_count: None,
+                            text_byte_len: 0,
                             files: Vec::new(),
                             image_file: Some(fname),
                             img_w: width,
@@ -643,12 +925,17 @@ impl ClipboardStore {
             }
         }
         self.prune();
+        self.enforce_resident_text_budget();
         self.save();
         true
     }
 
     pub fn toggle_pin(&mut self, id: u64) -> bool {
+        let pinned_count = self.entries.iter().filter(|e| e.pinned).count();
         if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
+            if !e.pinned && pinned_count >= MAX_PINNED_ITEMS {
+                return false;
+            }
             e.pinned = !e.pinned;
             let pinned = e.pinned;
             self.save();
@@ -660,7 +947,8 @@ impl ClipboardStore {
     pub fn delete_entry(&mut self, id: u64) -> bool {
         if let Some(pos) = self.entries.iter().position(|e| e.id == id) {
             let removed = self.entries.remove(pos);
-            self.remove_entry_image(&removed);
+            self.remove_entry_files(&removed);
+            self.entries.shrink_to_fit();
             self.save();
             return true;
         }
@@ -675,10 +963,11 @@ impl ClipboardStore {
             if e.pinned {
                 kept.push(e);
             } else {
-                self.remove_entry_image(&e);
+                self.remove_entry_files(&e);
                 removed += 1;
             }
         }
+        kept.shrink_to_fit();
         self.entries = kept;
         if removed > 0 {
             self.save();
@@ -708,8 +997,11 @@ impl ClipboardStore {
         image_codec::decode_png_to_bgra(&png_bytes)
     }
 
-    fn remove_entry_image(&self, entry: &ClipboardEntry) {
+    fn remove_entry_files(&self, entry: &ClipboardEntry) {
         if let Some(p) = self.image_path(entry) {
+            let _ = fs::remove_file(p);
+        }
+        if let Some(p) = self.text_path(entry) {
             let _ = fs::remove_file(p);
         }
     }
@@ -721,9 +1013,18 @@ impl ClipboardStore {
         } else {
             None
         };
+        let mut pinned_seen = 0usize;
         let mut unpinned_seen = 0usize;
+        let mut changed = false;
         let mut to_remove: Vec<usize> = Vec::new();
-        for (i, e) in self.entries.iter().enumerate() {
+        for (i, e) in self.entries.iter_mut().enumerate() {
+            if e.pinned {
+                pinned_seen += 1;
+                if pinned_seen > MAX_PINNED_ITEMS {
+                    e.pinned = false;
+                    changed = true;
+                }
+            }
             if !e.pinned {
                 let expired = cutoff.map(|c| e.created_unix < c).unwrap_or(false);
                 if expired {
@@ -736,10 +1037,13 @@ impl ClipboardStore {
                 }
             }
         }
-        let changed = !to_remove.is_empty();
-        for i in to_remove.into_iter().rev() {
-            let removed = self.entries.remove(i);
-            self.remove_entry_image(&removed);
+        if !to_remove.is_empty() {
+            changed = true;
+            for i in to_remove.into_iter().rev() {
+                let removed = self.entries.remove(i);
+                self.remove_entry_files(&removed);
+            }
+            self.entries.shrink_to_fit();
         }
         changed
     }
@@ -1305,15 +1609,26 @@ impl ClipboardPanelInner {
                 st.mark_self_write();
             }
             if plain_text_only {
-                if let Some(txt) = entry.plain_text_representation() {
+                let txt = if entry.kind == ClipboardKind::Text {
+                    self.store
+                        .lock()
+                        .ok()
+                        .and_then(|st| st.load_entry_text(&entry))
+                } else {
+                    entry.plain_text_representation()
+                };
+                if let Some(txt) = txt {
                     image_codec::write_text_to_clipboard(&txt)
                 } else {
                     false
                 }
             } else {
                 match entry.kind {
-                    ClipboardKind::Text => entry
-                        .text
+                    ClipboardKind::Text => self
+                        .store
+                        .lock()
+                        .ok()
+                        .and_then(|st| st.load_entry_text(&entry))
                         .as_deref()
                         .map(image_codec::write_text_to_clipboard)
                         .unwrap_or(false),
@@ -1813,8 +2128,9 @@ impl ClipboardPanelInner {
                     meta_parts.push(e.source_app.clone());
                 }
                 if e.kind == ClipboardKind::Text {
-                    if let Some(ref t) = e.text {
-                        meta_parts.push(format!("{} 字", t.chars().count()));
+                    let chars = e.display_char_count();
+                    if chars > 0 {
+                        meta_parts.push(format!("{} 字", chars));
                     }
                 }
                 meta_parts.push(format_saved_timestamp(now, e.created_unix));
@@ -2219,6 +2535,10 @@ fn char_to_byte(s: &str, char_idx: usize) -> usize {
         .unwrap_or(s.len())
 }
 
+fn build_compact_text_preview(raw: &str) -> String {
+    truncate_chars(raw.trim(), 320)
+}
+
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     let mut out = String::new();
     for (i, ch) in s.chars().enumerate() {
@@ -2383,6 +2703,157 @@ mod tests {
         fs::write(&orphan, b"stale").unwrap();
         let _reloaded_gc = ClipboardStore::load_from(root.clone(), 7);
         assert!(!orphan.exists(), "orphan image file must be garbage-collected on load");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fs1_clipboard_store_offloads_large_text_and_bounds_pinned_and_resident_bytes() {
+        let _com = crate::core::win32_util::ComGuard::init_sta();
+        let root = std::env::temp_dir().join(format!(
+            "deskpad_clip_fs1_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+
+        let mut store = ClipboardStore::load_from(root.clone(), 30);
+        let secret_marker = "DESKPAD_SECRET_LARGE_PAYLOAD";
+        let mut expected_texts = Vec::new();
+        for i in 0..10usize {
+            let body = format!("{secret_marker}_{i:02}_") + &"X".repeat(128 * 1024);
+            expected_texts.push(body.clone());
+            assert!(store.record_payload(ClipboardPayload::Text(body), "VS Code".into()));
+        }
+        assert_eq!(store.entries.len(), 10);
+        assert!(
+            store.resident_text_bytes() <= MAX_RESIDENT_TEXT_BYTES,
+            "resident text bytes {} must stay within budget {}",
+            store.resident_text_bytes(),
+            MAX_RESIDENT_TEXT_BYTES
+        );
+        for (i, expected) in expected_texts.iter().enumerate() {
+            let entry = &store.entries[9 - i];
+            assert!(
+                entry.text.is_none(),
+                "oversized entry {i} must offload full text out of resident RAM"
+            );
+            assert!(entry.text_file.is_some(), "oversized entry {i} must keep DPAPI archive file");
+            assert_eq!(entry.display_char_count(), expected.chars().count());
+            assert_eq!(
+                store.load_entry_text(entry).as_deref(),
+                Some(expected.as_str()),
+                "offloaded entry {i} must restore exact full text losslessly"
+            );
+        }
+
+        // Deduplicating an identical large text must not grow count and promotes it to index 0
+        assert!(store.record_payload(ClipboardPayload::Text(expected_texts[0].clone()), "Chrome".into()));
+        assert_eq!(store.entries.len(), 10);
+        let promoted_id = store.entries[0].id;
+        assert_eq!(
+            store.load_entry_text(&store.entries[0]).as_deref(),
+            Some(expected_texts[0].as_str())
+        );
+
+        // Neither history.json nor archived text files may leak plaintext secrets
+        let disk_raw = fs::read_to_string(root.join("history.json")).unwrap();
+        assert!(!disk_raw.contains(secret_marker));
+        let texts_dir = root.join("texts");
+        for item in fs::read_dir(&texts_dir).unwrap().flatten() {
+            let raw = fs::read(item.path()).unwrap();
+            assert!(raw.starts_with(DPAPI_TEXT_MAGIC), "archived text must use DPCT1 DPAPI magic");
+            assert!(!String::from_utf8_lossy(&raw).contains(secret_marker));
+        }
+
+        // Validate text filename safety helper
+        assert!(is_safe_text_filename("123456.bin"));
+        assert!(!is_safe_text_filename("..\\..\\Windows\\win.ini"));
+        assert!(!is_safe_text_filename("sub/123.bin"));
+        assert!(!is_safe_text_filename("123.png"));
+
+        // Orphan archived text files must be garbage-collected on reload
+        let orphan_txt = texts_dir.join("orphan_999.bin");
+        fs::write(&orphan_txt, b"stale").unwrap();
+        let mut reloaded = ClipboardStore::load_from(root.clone(), 30);
+        assert!(!orphan_txt.exists(), "orphan text archive must be GC'd on load");
+        assert!(reloaded.resident_text_bytes() <= MAX_RESIDENT_TEXT_BYTES);
+        let promoted_entry = reloaded
+            .entries
+            .iter()
+            .find(|e| e.id == promoted_id)
+            .expect("promoted offloaded entry must survive reload");
+        assert_eq!(
+            reloaded.load_entry_text(promoted_entry).as_deref(),
+            Some(expected_texts[0].as_str())
+        );
+
+        // Deleting an offloaded entry must delete its archive file too
+        let del_entry = reloaded.entries[0].clone();
+        let del_path = reloaded.text_path(&del_entry).unwrap();
+        assert!(del_path.exists());
+        assert!(reloaded.delete_entry(del_entry.id));
+        assert!(!del_path.exists(), "deleting offloaded entry must remove archive file");
+
+        // Cap pinned favorites strictly at MAX_PINNED_ITEMS while keeping resident RAM bounded
+        for i in 0..(MAX_PINNED_ITEMS + 25) {
+            let txt = if i < 15 {
+                format!("pinned_big_{i:03}_") + &"Z".repeat(64 * 1024)
+            } else {
+                format!("pinned_small_{i:03}")
+            };
+            assert!(reloaded.record_payload(ClipboardPayload::Text(txt), "Note".into()));
+            let top_id = reloaded.entries[0].id;
+            let _ = reloaded.toggle_pin(top_id);
+        }
+        let pinned_cnt = reloaded.entries.iter().filter(|e| e.pinned).count();
+        assert_eq!(
+            pinned_cnt, MAX_PINNED_ITEMS,
+            "pinned favorites must be capped at MAX_PINNED_ITEMS ({MAX_PINNED_ITEMS})"
+        );
+        assert!(
+            reloaded.entries.len() <= MAX_PINNED_ITEMS + MAX_UNPINNED_ITEMS,
+            "total entries {} must stay bounded",
+            reloaded.entries.len()
+        );
+        assert!(
+            reloaded.resident_text_bytes() <= MAX_RESIDENT_TEXT_BYTES,
+            "resident bytes {} must remain bounded even with max pinned favorites",
+            reloaded.resident_text_bytes()
+        );
+
+        // Legacy plaintext history.json containing a large inline text migrates to offloaded archive
+        let legacy_dir = root.join("legacy");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        let huge_legacy = "LEGACY_HUGE_".to_string() + &"L".repeat(96 * 1024);
+        let legacy_payload = ClipboardDiskFormat {
+            entries: vec![ClipboardEntry {
+                id: 42,
+                kind: ClipboardKind::Text,
+                created_unix: now_unix(),
+                pinned: true,
+                content_hash: image_codec::fnv1a_64(huge_legacy.as_bytes()),
+                source_app: "Old".into(),
+                text: Some(huge_legacy.clone()),
+                text_file: None,
+                text_preview: None,
+                text_char_count: None,
+                text_byte_len: 0,
+                files: Vec::new(),
+                image_file: None,
+                img_w: 0,
+                img_h: 0,
+            }],
+        };
+        persistence::atomic_write_json(&legacy_dir.join("history.json"), &legacy_payload, false)
+            .unwrap();
+        let migrated = ClipboardStore::load_from(legacy_dir.clone(), 7);
+        assert_eq!(migrated.entries.len(), 1);
+        assert!(migrated.entries[0].text.is_none());
+        assert!(migrated.entries[0].text_file.is_some());
+        assert_eq!(
+            migrated.load_entry_text(&migrated.entries[0]).as_deref(),
+            Some(huge_legacy.as_str())
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
