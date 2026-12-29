@@ -108,3 +108,43 @@ features/*  ──▶  platform/*  ──▶  graphics/*  ──▶  core/*
 1. **零资源管理器注入**：所有任务栏隐藏、系统托盘代理与桌面坐标操作均基于官方 Win32/COM/AppBar 协议，进程退出或异常崩溃时通过 `main.rs` 钩子自动无痕恢复原生桌面与任务栏。
 2. **共享单 GPU 上下文**：全部窗口（Dock、顶栏、浮层、启动台、Spotlight、右键菜单、截图）共用线程级 `SharedGpuContext`，支持硬件 GPU 与 WARP 软件回退，并具备 `D2DERR_RECREATE_TARGET` 断电/休眠/TDR 自动恢复能力。
 3. **测试严格隔离**：任何单测禁止触碰真实桌面、真实 `%LOCALAPPDATA%\DeskPad` 配置或正在运行的 DeskPad 进程。
+
+---
+
+## 4. 持续集成与双工具链说明
+
+### 4.1 GitHub Actions 持续集成（`.github/workflows/ci.yml`）
+
+针对 `main` 的 `push` / `pull_request` 以及手动 `workflow_dispatch` 会触发 `build-and-test`（`Build & Test (Windows)`）作业，默认运行于 `windows-latest`（Rust `stable` / MSVC 环境），全局启用 `CARGO_TERM_COLOR=always` 与 `RUSTFLAGS="-D warnings"`，按顺序执行以下步骤：
+
+1. **工具链与缓存**：检出仓库，通过 `dtolnay/rust-toolchain@stable` 安装 Rust `stable` 工具链，并用 `Swatinem/rust-cache@v2` 缓存 Cargo registry 与构建产物。
+2. **`DeskPad.iss` UTF-8 BOM 校验**：读取 `packaging/DeskPad.iss` 前 3 字节，强制要求保留 UTF-8 BOM（`EF BB BF`），确保 Inno Setup 正确渲染中文文案。
+3. **Python 协作与安全单测**：
+   ```powershell
+   python -m unittest discover -s tools/feishu-triage/tests -v
+   python -m unittest discover -s tools/codex-worker/tests -v
+   ```
+4. **全工作区零警告检查**：
+   ```powershell
+   cargo check --workspace --tests
+   ```
+5. **`deskpad_shell` 单元测试**：
+   ```powershell
+   cargo test -p deskpad_shell -- --test-threads=1
+   ```
+6. **`deskpad` 无头兼容单元测试**：由于云端 runner 缺少真实桌面、硬件 DWM/GPU 与 Shell 环境，CI 执行 `cargo test -p deskpad -- --test-threads=1` 时通过 `--skip` 过滤以下 7 项实机环境测试：
+   - `verifies_win11_route1_layout_and_gpu_pipeline`
+   - `hardware_dwm_vsync_pacer_delivers_native_ticks_without_false_stalls`
+   - `live_monitor_wallpaper_loads_and_caches_cleanly`
+   - `live_dcomp_visual3_and_present1_dirty_rects_succeed`
+   - `itaskbarlist3_hrinit_and_progress_succeed_with_tray_proxy_at_zrank_1`
+   - `enumerates_live_apps_folder_quickly_and_filters_noise`
+   - `resolves_explorer_shell_dispatch_for_unelevated_app_launch`
+
+### 4.2 Windows MSVC 与本地 GNU 双工具链兼容
+
+- **CI 标准**：`windows-latest` 默认使用 `x86_64-pc-windows-msvc` 工具链执行编译与单测，并受 `RUSTFLAGS="-D warnings"` 约束。
+- **本地兼容**：仓库同时兼容本地开发环境常用的 `x86_64-pc-windows-gnu` 工具链。`crates/deskpad/build.rs` 会根据 `CARGO_CFG_TARGET_ENV` 自动选择资源编译器将 `deskpad.rc` 链接进可执行文件：
+  - `msvc`：优先查找并调用 Windows SDK 的 `rc.exe`（依次检查 `PATH`、`WindowsSdkDir`、`ProgramFiles(x86)\Windows Kits\10\bin`）生成 `deskpad_res.res`，若未找到则回退至 `windres`。
+  - `gnu`：直接调用 `windres` 生成 COFF 目标文件 `deskpad_res.o`。
+- **开发约束**：新增代码与构建脚本应避免依赖仅在单一工具链下可用的链接参数或 FFI 写法；在本地有交互式桌面环境时，建议运行完整的 `cargo test --workspace -- --test-threads=1`，涉及 CI 行为差异时可使用 MSVC 工具链复核。
