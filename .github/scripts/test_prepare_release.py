@@ -406,6 +406,8 @@ class TestPrepareRelease(unittest.TestCase):
         )
         self.assertEqual(ok_card["header"]["template"], "green")
         ok_raw = _json.dumps(ok_card, ensure_ascii=False)
+        self.assertIn("quick_approve_pr", ok_raw)
+        self.assertIn("仅 Approve", ok_raw)
         self.assertIn("quick_merge_pr", ok_raw)
         self.assertIn("合并并打包发版", ok_raw)
 

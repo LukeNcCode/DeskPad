@@ -76,6 +76,19 @@ def build_ci_completion_card(
             row1.append(
                 {
                     "tag": "button",
+                    "text": {"tag": "plain_text", "content": "✅ 仅 Approve"},
+                    "type": "default",
+                    "value": {
+                        "action": "quick_approve_pr",
+                        "pr_number": pr_number,
+                        "repo": repo,
+                        "head_sha": head_sha,
+                    },
+                }
+            )
+            row1.append(
+                {
+                    "tag": "button",
                     "text": {"tag": "plain_text", "content": "🚀 仅 Squash 合并"},
                     "type": "default",
                     "value": {
