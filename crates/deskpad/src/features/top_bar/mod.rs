@@ -57,26 +57,6 @@ const TOP_ANIM_TIMER: usize = 301;
 /// Authentic macOS Menu Bar height in DIPs (30 DIP = 45px @ 150% DPI).
 pub const TOP_BAR_HEIGHT_DIP: f32 = 30.0;
 
-#[repr(C)]
-struct AccentPolicy {
-    accent_state: u32,
-    accent_flags: u32,
-    gradient_color: u32,
-    animation_id: u32,
-}
-
-#[repr(C)]
-struct WindowCompositionAttribData {
-    attrib: u32,
-    pv_data: *mut std::ffi::c_void,
-    cb_data: usize,
-}
-
-#[link(name = "user32")]
-extern "system" {
-    fn SetWindowCompositionAttribute(hwnd: HWND, data: *mut WindowCompositionAttribData) -> i32;
-}
-
 #[derive(Debug, Clone)]
 pub enum TopBarAction {
     OpenWindowsSettings,
@@ -1724,17 +1704,11 @@ fn apply_dwm_topbar_glass(hwnd: HWND, light: bool) {
 
         // Dark mode: airy 16% crystal obsidian (0x28_BBGGRR)
         // Light mode: frosted pearl glass (0x84_F6F4F0 -> clean dark-ink contrast over white webpages/bright wallpapers)
-        let mut policy = AccentPolicy {
-            accent_state: 4,
-            accent_flags: 2,
-            gradient_color: if light { 0x84F6_F4F0 } else { 0x2816_120E },
-            animation_id: 0,
-        };
-        let mut data = WindowCompositionAttribData {
-            attrib: 19,
-            pv_data: &mut policy as *mut AccentPolicy as *mut std::ffi::c_void,
-            cb_data: std::mem::size_of::<AccentPolicy>(),
-        };
-        let _ = SetWindowCompositionAttribute(hwnd, &mut data);
+        crate::core::win32_util::set_window_accent_policy(
+            hwnd,
+            4,
+            2,
+            if light { 0x84F6_F4F0 } else { 0x2816_120E },
+        );
     }
 }

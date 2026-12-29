@@ -40,26 +40,6 @@ const PAD_Y: f32 = 6.0;
 const ITEM_H: f32 = 30.0;
 const SEP_H: f32 = 9.0;
 
-#[repr(C)]
-struct AccentPolicy {
-    accent_state: u32,
-    accent_flags: u32,
-    gradient_color: u32,
-    animation_id: u32,
-}
-
-#[repr(C)]
-struct WindowCompositionAttribData {
-    attrib: u32,
-    pv_data: *mut std::ffi::c_void,
-    cb_data: usize,
-}
-
-#[link(name = "user32")]
-extern "system" {
-    fn SetWindowCompositionAttribute(hwnd: HWND, data: *mut WindowCompositionAttribData) -> i32;
-}
-
 #[derive(Debug, Clone)]
 pub enum MenuItem {
     Action {
@@ -817,18 +797,7 @@ fn apply_dwm_menu_glass(hwnd: HWND, pal: PanelPalette) {
             &border_none as *const u32 as *const _,
             std::mem::size_of::<u32>() as u32,
         );
-        let mut policy = AccentPolicy {
-            accent_state: 4, // ACCENT_ENABLE_ACRYLICBLURBEHIND
-            accent_flags: 2,
-            gradient_color: pal.dwm_acrylic_tint,
-            animation_id: 0,
-        };
-        let mut data = WindowCompositionAttribData {
-            attrib: 19,
-            pv_data: &mut policy as *mut AccentPolicy as *mut std::ffi::c_void,
-            cb_data: std::mem::size_of::<AccentPolicy>(),
-        };
-        let _ = SetWindowCompositionAttribute(hwnd, &mut data);
+        crate::core::win32_util::set_window_accent_policy(hwnd, 4, 2, pal.dwm_acrylic_tint);
     }
 }
 
