@@ -569,6 +569,7 @@ def send_release_feishu_card(
         "patch": "修订版本升级 (fix/perf)",
         "manual": "手动指定版本",
         "resume": "断点续传重试发布",
+        "published": "GitHub Release 发布",
     }
     bump_label = bump_labels.get(bump_kind, bump_kind)
     safe_trigger = sanitize_untrusted_text(triggered_by or "GitHub Actions")[:120]
@@ -631,10 +632,10 @@ def send_release_feishu_card(
                     "tag": "markdown",
                     "content": (
                         f"**版本号**：v{version}（{bump_label}）\n"
-                        f"**安装包**：{installer_name}\n"
-                        f"**SHA256**：{installer_sha256[:24]}...\n"
-                        f"**触发来源**：{safe_trigger}\n\n"
-                        f"**更新公告预览**：\n{preview_clean}"
+                        + (f"**安装包**：{installer_name}\n" if installer_name else "")
+                        + (f"**SHA256**：{installer_sha256[:24]}...\n" if installer_sha256 else "")
+                        + f"**触发来源**：{safe_trigger}\n\n"
+                        + f"**更新公告预览**：\n{preview_clean}"
                     ),
                 },
                 {"tag": "action", "actions": actions},
@@ -662,9 +663,53 @@ def _write_github_output(pairs: dict[str, str]) -> None:
             f.write(f"{k}={v}\n")
 
 
+def parse_release_event_payload(event_obj: dict[str, Any], default_repo: str = "LukeNcCode/DeskPad") -> dict[str, str]:
+    """Safely extracts Release fields from GitHub Actions `release` event JSON (`$GITHUB_EVENT_PATH`)."""
+    rel = event_obj.get("release") if isinstance(event_obj, dict) else None
+    if not isinstance(rel, dict):
+        raise ValueError("Missing `release` object in GitHub event payload")
+    repo = str((event_obj.get("repository") or {}).get("full_name") or default_repo).strip()
+    tag = str(rel.get("tag_name") or "").strip()
+    version = tag.lstrip("vV") or str(rel.get("name") or "").strip()
+    release_url = str(rel.get("html_url") or f"https://github.com/{repo}/releases/tag/{tag}").strip()
+    notes = str(rel.get("body") or "").strip()
+    author = str((rel.get("author") or {}).get("login") or (event_obj.get("sender") or {}).get("login") or "GitHub").strip()
+
+    installer_name = ""
+    download_url = ""
+    installer_sha256 = ""
+    assets = rel.get("assets") if isinstance(rel.get("assets"), list) else []
+    preferred = next(
+        (a for a in assets if isinstance(a, dict) and str(a.get("name", "")).lower().endswith(".exe")),
+        assets[0] if assets and isinstance(assets[0], dict) else None,
+    )
+    if preferred:
+        installer_name = str(preferred.get("name") or "").strip()
+        download_url = str(preferred.get("browser_download_url") or "").strip()
+        digest = str(preferred.get("digest") or "").strip()
+        if digest.lower().startswith("sha256:"):
+            installer_sha256 = digest.split(":", 1)[1].strip()
+    if not installer_sha256 and notes:
+        m_sha = _HEX64_RE.search(notes)
+        if m_sha:
+            installer_sha256 = m_sha.group(0)
+
+    return {
+        "repo": repo,
+        "version": version,
+        "tag": tag,
+        "release_url": release_url,
+        "download_url": download_url,
+        "installer_name": installer_name,
+        "installer_sha256": installer_sha256,
+        "notes_preview": notes,
+        "triggered_by": author,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="DeskPad automated release helper.")
-    parser.add_argument("--mode", choices=("plan", "notes", "notify"), required=True)
+    parser.add_argument("--mode", choices=("plan", "notes", "notify", "notify-event"), required=True)
     parser.add_argument("--repo-root", type=Path, default=Path.cwd())
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", "LukeNcCode/DeskPad"))
     parser.add_argument("--version", default="", help="Optional manual version override (e.g. v4.11.0)")
@@ -762,6 +807,26 @@ def main() -> int:
             error_detail=args.error_detail,
         )
         print("Sent Feishu release notification.")
+        return 0
+
+    if args.mode == "notify-event":
+        event_path = os.environ.get("GITHUB_EVENT_PATH", "").strip()
+        if not event_path or not Path(event_path).is_file():
+            raise SystemExit("GITHUB_EVENT_PATH not found for --mode notify-event")
+        event_obj = json.loads(Path(event_path).read_text(encoding="utf-8"))
+        info = parse_release_event_payload(event_obj, default_repo=args.repo)
+        send_release_feishu_card(
+            repo=info["repo"],
+            version=info["version"],
+            bump_kind="published",
+            release_url=info["release_url"],
+            download_url=info["download_url"],
+            installer_name=info["installer_name"],
+            installer_sha256=info["installer_sha256"],
+            notes_preview=info["notes_preview"],
+            triggered_by=info["triggered_by"],
+        )
+        print(f"Sent Feishu notification for published Release {info['tag']}.")
         return 0
 
     return 1

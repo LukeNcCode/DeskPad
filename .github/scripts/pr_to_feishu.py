@@ -103,6 +103,7 @@ def build_feishu_pr_incoming_card(
                 f"**作者**：`@{author}`（`{risk.author_association}`）\n"
                 f"**分支**：`{head_ref}` → `{base_ref}`（`{head_sha[:7] if head_sha else 'HEAD'}`）\n"
                 f"**变更规模**：`{total_files}` 个文件（`+{additions}` / `-{deletions}`）\n"
+                f"**CI 状态**：⏳ Build & Test (Windows) 云端质检运行中（完成后自动发卡通知）\n"
                 f"**安全评级**：{badge}{risk_note}"
             ),
         },
@@ -118,35 +119,64 @@ def build_feishu_pr_incoming_card(
         },
     ]
 
-    actions: list[dict[str, Any]] = []
+    row1: list[dict[str, Any]] = []
+    row2: list[dict[str, Any]] = []
     if interactive_buttons:
-        actions.extend(
-            [
+        row1.append(
+            {
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": "🔍 用我的 AI 审核 PR"},
+                "type": "primary",
+                "value": {
+                    "action": "start_pr_review",
+                    "pr_number": pr_number,
+                    "repo": repo,
+                    "head_sha": head_sha,
+                },
+            }
+        )
+        # Only expose 1-click skip-AI Approve for trusted authors (owner/collaborator/member) with non-high risk.
+        # Merge buttons are intentionally offered AFTER CI completes so clicks never hit 405 "CI in progress".
+        if risk.trusted_author and risk.level != "high":
+            row1.append(
                 {
                     "tag": "button",
-                    "text": {"tag": "plain_text", "content": "🔍 用我的 AI 审核 PR"},
-                    "type": "primary",
+                    "text": {"tag": "plain_text", "content": "✅ 免审一键 Approve"},
+                    "type": "default",
                     "value": {
-                        "action": "start_pr_review",
+                        "action": "quick_approve_pr",
                         "pr_number": pr_number,
                         "repo": repo,
                         "head_sha": head_sha,
                     },
+                }
+            )
+        row1.append(
+            {
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": "🔄 查看 CI 进度"},
+                "type": "default",
+                "value": {
+                    "action": "check_pr_ci",
+                    "pr_number": pr_number,
+                    "repo": repo,
                 },
-                {
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "🚫 暂不审核"},
-                    "type": "default",
-                    "value": {
-                        "action": "ignore_pr_review",
-                        "pr_number": pr_number,
-                        "repo": repo,
-                    },
+            }
+        )
+        row2.append(
+            {
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": "🚫 暂不审核"},
+                "type": "default",
+                "value": {
+                    "action": "ignore_pr_review",
+                    "pr_number": pr_number,
+                    "repo": repo,
                 },
-            ]
+            }
         )
     if html_url:
-        actions.append(
+        row2.append(
             {
                 "tag": "button",
                 "text": {"tag": "plain_text", "content": "🌐 查看 GitHub PR"},
@@ -154,8 +184,10 @@ def build_feishu_pr_incoming_card(
                 "url": html_url,
             }
         )
-    if actions:
-        elements.append({"tag": "action", "actions": actions})
+    if row1:
+        elements.append({"tag": "action", "actions": row1})
+    if row2:
+        elements.append({"tag": "action", "actions": row2})
 
     elements.append(
         {
@@ -163,7 +195,7 @@ def build_feishu_pr_incoming_card(
             "elements": [
                 {
                     "tag": "plain_text",
-                    "content": "点击「用我的 AI 审核 PR」后，系统将自动路由给点击者本机的 AI（Antigravity 或 Codex）执行严格只读审查，完成后在本群弹出审查报告与 Approve / 合并确认按钮。",
+                    "content": "点「查看 CI 进度」可实时看当前质检步骤；Build & Test (Windows) 跑完后本群会自动推送绿卡并提供一键合并按钮。",
                 }
             ],
         }

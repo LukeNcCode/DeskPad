@@ -262,6 +262,7 @@ jobs:
               )
             }
           } catch {
+            $global:LASTEXITCODE = 0
             Write-Warning "Optional version-sync PR skipped (check Settings -> Actions -> General -> Allow GitHub Actions to create and approve pull requests): $_"
           } finally {
             Remove-Item -Path $prBodyPath -ErrorAction SilentlyContinue
@@ -270,6 +271,7 @@ jobs:
           $dlUrl = "https://github.com/$env:GITHUB_REPO_NAME/releases/download/$env:REL_TAG/DeskPad-Setup-$env:REL_VERSION.exe"
           "release_url=$relUrl" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "download_url=$dlUrl" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          $global:LASTEXITCODE = 0
 
       - name: Notify Feishu group on Release success
         if: success()

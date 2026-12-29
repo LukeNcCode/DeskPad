@@ -309,6 +309,149 @@ class TestPrepareRelease(unittest.TestCase):
         self.assertIn("resume_existing_tag:", wf_text)
         self.assertIn("--resume-existing-tag", wf_text)
         self.assertIn("^v?(\\d+)\\.(\\d+)\\.(\\d+)$", wf_text)
+        # Optional version-sync PR catch block MUST reset $global:LASTEXITCODE so release step never fails on skipped PR
+        catch_idx = wf_text.index("Optional version-sync PR skipped")
+        self.assertIn("$global:LASTEXITCODE = 0", wf_text[catch_idx - 120 : catch_idx])
+
+    def test_parse_release_event_payload_extracts_installer_and_sha256(self) -> None:
+        ev = {
+            "repository": {"full_name": "LukeNcCode/DeskPad"},
+            "release": {
+                "tag_name": "v4.10.2",
+                "html_url": "https://github.com/LukeNcCode/DeskPad/releases/tag/v4.10.2",
+                "body": "## DeskPad v4.10.2\n- `DeskPad-Setup-4.10.2.exe` SHA256: `" + ("b" * 64) + "`",
+                "author": {"login": "LukeNcCode"},
+                "assets": [
+                    {
+                        "name": "DeskPad-Setup-4.10.2.exe",
+                        "browser_download_url": "https://github.com/LukeNcCode/DeskPad/releases/download/v4.10.2/DeskPad-Setup-4.10.2.exe",
+                        "digest": "sha256:" + ("c" * 64),
+                    }
+                ],
+            },
+        }
+        parsed = pr.parse_release_event_payload(ev)
+        self.assertEqual(parsed["version"], "4.10.2")
+        self.assertEqual(parsed["installer_name"], "DeskPad-Setup-4.10.2.exe")
+        self.assertEqual(parsed["installer_sha256"], "c" * 64)
+        self.assertEqual(parsed["triggered_by"], "LukeNcCode")
+
+    def test_pr_incoming_card_shows_quick_merge_only_for_trusted_non_high_risk_prs(self) -> None:
+        import json as _json
+        import pr_to_feishu
+        from issue_sanitizer import RiskReport
+
+        low_trusted = RiskReport(
+            level="low", flags=(), trusted_author=True, author_association="OWNER", requires_human_release=False
+        )
+        card_trusted = pr_to_feishu.build_feishu_pr_incoming_card(
+            repo="LukeNcCode/DeskPad",
+            pr_number=11,
+            author="LukeNcCode",
+            html_url="https://github.com/LukeNcCode/DeskPad/pull/11",
+            head_ref="fix/release",
+            base_ref="main",
+            head_sha="abc1234",
+            clean_title="fix(release): tweak",
+            clean_body="body",
+            risk=low_trusted,
+            changed_files=[],
+            interactive_buttons=True,
+        )
+        raw_trusted = _json.dumps(card_trusted, ensure_ascii=False)
+        self.assertIn("quick_approve_pr", raw_trusted)
+        self.assertIn("check_pr_ci", raw_trusted)
+        self.assertNotIn("quick_merge_pr", raw_trusted)  # merge waits until CI passes!
+        self.assertIn("免审一键 Approve", raw_trusted)
+        self.assertIn("查看 CI 进度", raw_trusted)
+
+        ext_risk = RiskReport(
+            level="medium", flags=(), trusted_author=False, author_association="NONE", requires_human_release=True
+        )
+        card_ext = pr_to_feishu.build_feishu_pr_incoming_card(
+            repo="LukeNcCode/DeskPad",
+            pr_number=12,
+            author="stranger",
+            html_url="https://github.com/LukeNcCode/DeskPad/pull/12",
+            head_ref="feat/ext",
+            base_ref="main",
+            head_sha="def5678",
+            clean_title="feat: ext",
+            clean_body="body",
+            risk=ext_risk,
+            changed_files=[],
+            interactive_buttons=True,
+        )
+        raw_ext = _json.dumps(card_ext, ensure_ascii=False)
+        self.assertNotIn("quick_approve_pr", raw_ext)
+        self.assertIn("check_pr_ci", raw_ext)
+
+    def test_ci_completion_card_exposes_merge_only_on_success_and_trusted_author(self) -> None:
+        import json as _json
+        import ci_status_to_feishu
+
+        ok_card = ci_status_to_feishu.build_ci_completion_card(
+            repo="LukeNcCode/DeskPad",
+            pr_number=11,
+            title="fix(release): ci notify",
+            author="LukeNcCode",
+            head_ref="fix/release",
+            base_ref="main",
+            head_sha="abc1234",
+            pr_url="https://github.com/LukeNcCode/DeskPad/pull/11",
+            run_url="https://github.com/LukeNcCode/DeskPad/actions/runs/1",
+            overall_ok=True,
+            step_outcomes=[("DeskPad.iss BOM", "success"), ("cargo test", "success")],
+            trusted_quick_merge=True,
+        )
+        self.assertEqual(ok_card["header"]["template"], "green")
+        ok_raw = _json.dumps(ok_card, ensure_ascii=False)
+        self.assertIn("quick_approve_pr", ok_raw)
+        self.assertIn("仅 Approve", ok_raw)
+        self.assertIn("quick_merge_pr", ok_raw)
+        self.assertIn("合并并打包发版", ok_raw)
+
+        fail_card = ci_status_to_feishu.build_ci_completion_card(
+            repo="LukeNcCode/DeskPad",
+            pr_number=11,
+            title="fix(release): ci notify",
+            author="LukeNcCode",
+            head_ref="fix/release",
+            base_ref="main",
+            head_sha="abc1234",
+            pr_url="https://github.com/LukeNcCode/DeskPad/pull/11",
+            run_url="https://github.com/LukeNcCode/DeskPad/actions/runs/998877",
+            overall_ok=False,
+            step_outcomes=[("DeskPad.iss BOM", "success"), ("cargo check", "failure")],
+            trusted_quick_merge=True,
+            run_id="998877",
+        )
+        self.assertEqual(fail_card["header"]["template"], "red")
+        fail_raw = _json.dumps(fail_card, ensure_ascii=False)
+        self.assertNotIn("quick_merge_pr", fail_raw)
+        self.assertIn("fix_pr_ci", fail_raw)
+        self.assertIn("派 AI 修复 CI", fail_raw)
+        self.assertIn("998877", fail_raw)
+
+        # Untrusted external PR failure MUST NOT expose automated AI fix button
+        ext_fail_card = ci_status_to_feishu.build_ci_completion_card(
+            repo="LukeNcCode/DeskPad",
+            pr_number=12,
+            title="feat: external",
+            author="stranger",
+            head_ref="feat/ext",
+            base_ref="main",
+            head_sha="def5678",
+            pr_url="https://github.com/LukeNcCode/DeskPad/pull/12",
+            run_url="https://github.com/LukeNcCode/DeskPad/actions/runs/998878",
+            overall_ok=False,
+            step_outcomes=[("cargo check", "failure")],
+            trusted_quick_merge=False,
+            run_id="998878",
+        )
+        ext_fail_raw = _json.dumps(ext_fail_card, ensure_ascii=False)
+        self.assertNotIn("fix_pr_ci", ext_fail_raw)
+        self.assertNotIn("quick_merge_pr", ext_fail_raw)
 
 
 if __name__ == "__main__":
