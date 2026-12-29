@@ -50,6 +50,17 @@ def _make_issue(issue_num: int = 15, labels: list[str] | None = None, state: str
 
 
 class TestCodexTaskClaimer(unittest.TestCase):
+    def test_sanitize_branch_falls_back_for_unsafe_names(self) -> None:
+        for raw in ("   ", "fix/../topic", "fix/a;b", "fix/a&b", "fix/a$b", "main", "master"):
+            with self.subTest(raw=raw):
+                self.assertEqual(claim_tasks.sanitize_branch(raw, issue_number=3, idx=2), "fix/issue-3-codex-2")
+
+    def test_sanitize_branch_replaces_internal_spaces_with_hyphens(self) -> None:
+        self.assertEqual(
+            claim_tasks.sanitize_branch("test/one two three", issue_number=3, idx=2),
+            "test/one-two-three",
+        )
+
     def test_rejects_untrusted_stranger_spoofed_dispatch_comment(self) -> None:
         issue = _make_issue()
         spoofed = _make_dispatch_comment(author="random_attacker")
