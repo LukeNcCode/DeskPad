@@ -506,6 +506,549 @@ class TestPrepareRelease(unittest.TestCase):
         with self.assertRaises(ValueError):
             pr.build_sync_pr_signature("", 1700000000, "{}")
 
+    def test_pure_release_sync_pr_strict_allowlist_and_auto_merge_workflow_invariants(self) -> None:
+        head_sha = "50dae57d6fcf88f2ef5940aab0219d2ef51d8109"
+        other_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        # Valid pure version-sync PR by deskpad-reviewer[bot]
+        self.assertTrue(
+            pr.is_pure_release_sync_pr(
+                author="deskpad-reviewer[bot]",
+                head_ref="chore/release-version-v4.12.0",
+                base_ref="main",
+                changed_files=[
+                    "crates/deskpad/Cargo.toml",
+                    "Cargo.lock",
+                    "packaging/DeskPad.iss",
+                    "packaging/AppxManifest.xml",
+                    "README.md",
+                    "docs/ARCHITECTURE.md",
+                ],
+                expected_file_count=6,
+            )
+        )
+        # gh pr view payload format (`app/deskpad-reviewer` + `{path, changeType}` + `changedFiles` + `headRefOid`)
+        self.assertTrue(
+            pr.is_pure_release_sync_pr_from_gh_view(
+                {
+                    "author": {"login": "app/deskpad-reviewer"},
+                    "headRefName": "chore/release-version-v4.12.1",
+                    "baseRefName": "main",
+                    "headRefOid": head_sha,
+                    "changedFiles": 2,
+                    "files": [
+                        {"path": "crates/deskpad/Cargo.toml", "changeType": "MODIFIED"},
+                        {"path": "packaging/DeskPad.iss", "changeType": "MODIFIED"},
+                    ],
+                },
+                expected_head_oid=head_sha,
+            )
+        )
+        # Fail-closed when changed_files is None or omitted
+        self.assertFalse(
+            pr.is_pure_release_sync_pr(
+                author="deskpad-reviewer[bot]",
+                head_ref="chore/release-version-v4.12.0",
+                base_ref="main",
+                changed_files=None,
+            )
+        )
+        with self.assertRaises(TypeError):
+            pr.is_pure_release_sync_pr(  # type: ignore[call-arg]
+                author="deskpad-reviewer[bot]",
+                head_ref="chore/release-version-v4.12.0",
+                base_ref="main",
+            )
+        # Rejects wrong author, wrong branch, wrong base, empty files, or ANY non-metadata file!
+        self.assertFalse(
+            pr.is_pure_release_sync_pr(
+                author="LukeNcCode",
+                head_ref="chore/release-version-v4.12.0",
+                base_ref="main",
+                changed_files=["README.md"],
+            )
+        )
+        self.assertFalse(
+            pr.is_pure_release_sync_pr(
+                author="deskpad-reviewer[bot]",
+                head_ref="fix/something",
+                base_ref="main",
+                changed_files=["README.md"],
+            )
+        )
+        self.assertFalse(
+            pr.is_pure_release_sync_pr(
+                author="deskpad-reviewer[bot]",
+                head_ref="chore/release-version-v4.12.0",
+                base_ref="develop",
+                changed_files=["README.md"],
+            )
+        )
+        self.assertFalse(
+            pr.is_pure_release_sync_pr(
+                author="deskpad-reviewer[bot]",
+                head_ref="chore/release-version-v4.12.0",
+                base_ref="main",
+                changed_files=[],
+            )
+        )
+        self.assertFalse(
+            pr.is_pure_release_sync_pr(
+                author="deskpad-reviewer[bot]",
+                head_ref="chore/release-version-v4.12.0",
+                base_ref="main",
+                changed_files=["README.md", "crates/deskpad/src/main.rs"],
+            )
+        )
+        self.assertFalse(
+            pr.is_pure_release_sync_pr(
+                author="deskpad-reviewer[bot]",
+                head_ref="chore/release-version-v4.12.0",
+                base_ref="main",
+                changed_files=[".github/workflows/release.yml"],
+            )
+        )
+        # Rejects empty/whitespace paths, renamed outside allowlist, deleted, mismatched counts, and SHA mismatch
+        self.assertFalse(
+            pr.is_pure_release_sync_pr(
+                author="deskpad-reviewer[bot]",
+                head_ref="chore/release-version-v4.12.0",
+                base_ref="main",
+                changed_files=["README.md", "   "],
+            )
+        )
+        self.assertFalse(
+            pr.is_pure_release_sync_pr(
+                author="deskpad-reviewer[bot]",
+                head_ref="chore/release-version-v4.12.0",
+                base_ref="main",
+                changed_files=[
+                    {
+                        "filename": "README.md",
+                        "status": "renamed",
+                        "previous_filename": "crates/deskpad/src/main.rs",
+                    }
+                ],
+                expected_file_count=1,
+            )
+        )
+        self.assertFalse(
+            pr.is_pure_release_sync_pr(
+                author="deskpad-reviewer[bot]",
+                head_ref="chore/release-version-v4.12.0",
+                base_ref="main",
+                changed_files=[{"filename": "README.md", "status": "renamed"}],
+                expected_file_count=1,
+            )
+        )
+        self.assertTrue(
+            pr.is_pure_release_sync_pr(
+                author="deskpad-reviewer[bot]",
+                head_ref="chore/release-version-v4.12.0",
+                base_ref="main",
+                changed_files=[
+                    {
+                        "filename": "README.md",
+                        "status": "renamed",
+                        "previous_filename": "docs/ARCHITECTURE.md",
+                    }
+                ],
+                expected_file_count=1,
+            )
+        )
+        self.assertFalse(
+            pr.is_pure_release_sync_pr(
+                author="deskpad-reviewer[bot]",
+                head_ref="chore/release-version-v4.12.0",
+                base_ref="main",
+                changed_files=["README.md"],
+                expected_file_count=2,
+            )
+        )
+        self.assertFalse(
+            pr.is_pure_release_sync_pr_from_gh_view(
+                {
+                    "author": {"login": "app/deskpad-reviewer"},
+                    "headRefName": "chore/release-version-v4.12.1",
+                    "baseRefName": "main",
+                    "headRefOid": head_sha,
+                    "changedFiles": 2,
+                    "files": [
+                        {"path": "README.md", "changeType": "MODIFIED"},
+                        {"path": "", "changeType": "MODIFIED"},
+                    ],
+                },
+                expected_head_oid=head_sha,
+            )
+        )
+        self.assertFalse(
+            pr.is_pure_release_sync_pr_from_gh_view(
+                {
+                    "author": {"login": "app/deskpad-reviewer"},
+                    "headRefName": "chore/release-version-v4.12.1",
+                    "baseRefName": "main",
+                    "headRefOid": head_sha,
+                    "changedFiles": 1,
+                    "files": [{"path": "README.md", "changeType": "RENAMED"}],
+                },
+                expected_head_oid=head_sha,
+            )
+        )
+        self.assertFalse(
+            pr.is_pure_release_sync_pr_from_gh_view(
+                {
+                    "author": {"login": "app/deskpad-reviewer"},
+                    "headRefName": "chore/release-version-v4.12.1",
+                    "baseRefName": "main",
+                    "headRefOid": head_sha,
+                    "changedFiles": 1,
+                    "files": [{"path": "README.md", "changeType": "DELETED"}],
+                },
+                expected_head_oid=head_sha,
+            )
+        )
+        self.assertFalse(
+            pr.is_pure_release_sync_pr_from_gh_view(
+                {
+                    "author": {"login": "app/deskpad-reviewer"},
+                    "headRefName": "chore/release-version-v4.12.1",
+                    "baseRefName": "main",
+                    "headRefOid": head_sha,
+                    "changedFiles": 1,
+                    "files": [{"path": "README.md"}],
+                },
+                expected_head_oid=head_sha,
+            )
+        )
+        self.assertFalse(
+            pr.is_pure_release_sync_pr_from_gh_view(
+                {
+                    "author": {"login": "app/deskpad-reviewer"},
+                    "headRefName": "chore/release-version-v4.12.1",
+                    "baseRefName": "main",
+                    "headRefOid": head_sha,
+                    "files": [{"path": "README.md", "changeType": "MODIFIED"}],
+                },
+                expected_head_oid=head_sha,
+            )
+        )
+        self.assertFalse(
+            pr.is_pure_release_sync_pr_from_gh_view(
+                {
+                    "author": {"login": "app/deskpad-reviewer"},
+                    "headRefName": "chore/release-version-v4.12.1",
+                    "baseRefName": "main",
+                    "headRefOid": head_sha,
+                    "changedFiles": 1,
+                    "files": [{"path": "README.md", "changeType": "MODIFIED"}],
+                },
+                expected_head_oid=other_sha,
+            )
+        )
+        self.assertFalse(
+            pr.is_pure_release_sync_pr_from_gh_view(
+                {
+                    "author": {"login": "app/deskpad-reviewer"},
+                    "headRefName": "chore/release-version-v4.12.1",
+                    "baseRefName": "main",
+                    "headRefOid": head_sha,
+                    "changedFiles": 1,
+                    "files": [{"path": "README.md", "changeType": "MODIFIED"}],
+                },
+                expected_head_oid="",
+            )
+        )
+
+        # Verify release.yml binds headRefOid == local HEAD before check/approve/merge and reports status
+        wf_text = (SCRIPT_DIR.parent / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertIn("git rev-parse HEAD", wf_text)
+        self.assertIn("headRefOid,changedFiles,files", wf_text)
+        self.assertIn("--expected-head-oid", wf_text)
+        self.assertIn("commit_id=$localHeadSha", wf_text)
+        self.assertIn("event=APPROVE", wf_text)
+        self.assertIn('"--match-head-commit", "$localHeadSha"', wf_text)
+        self.assertIn("sync_pr_status=", wf_text)
+        self.assertIn("GITHUB_STEP_SUMMARY", wf_text)
+        self.assertIn("--sync-pr-status", wf_text)
+        check_idx = wf_text.index("--mode check-sync-pr")
+        approve_idx = wf_text.index("event=APPROVE")
+        auto_idx = wf_text.index('"--auto",')
+        self.assertLess(check_idx, approve_idx)
+        self.assertLess(approve_idx, auto_idx)
+
+        # Verify ci.yml grants pull-requests: read and passes GITHUB_TOKEN to ci_status_to_feishu.py
+        ci_text = (SCRIPT_DIR.parent / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn("pull-requests: read", ci_text)
+        notify_idx = ci_text.index("ci_status_to_feishu.py")
+        self.assertIn("GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}", ci_text[max(0, notify_idx - 600) : notify_idx])
+
+    def test_cli_check_sync_pr_exit_codes_and_open_sync_pr_out_json(self) -> None:
+        import json as _json
+
+        head_sha = "50dae57d6fcf88f2ef5940aab0219d2ef51d8109"
+        other_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        script = str(SCRIPT_DIR / "prepare_release.py")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            valid_json = root / "valid.json"
+            valid_json.write_text(
+                _json.dumps(
+                    {
+                        "author": {"login": "app/deskpad-reviewer"},
+                        "headRefName": "chore/release-version-v4.12.0",
+                        "baseRefName": "main",
+                        "headRefOid": head_sha,
+                        "changedFiles": 1,
+                        "files": [{"path": "README.md", "changeType": "MODIFIED"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ok_proc = subprocess.run(
+                [sys.executable, script, "--mode", "check-sync-pr", "--pr-json", str(valid_json), "--expected-head-oid", head_sha],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(ok_proc.returncode, 0, msg=ok_proc.stderr)
+
+            mismatch_proc = subprocess.run(
+                [sys.executable, script, "--mode", "check-sync-pr", "--pr-json", str(valid_json), "--expected-head-oid", other_sha],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(mismatch_proc.returncode, 2)
+
+            empty_sha_proc = subprocess.run(
+                [sys.executable, script, "--mode", "check-sync-pr", "--pr-json", str(valid_json), "--expected-head-oid", ""],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(empty_sha_proc.returncode, 2)
+
+            bad_json = root / "bad.json"
+            bad_json.write_text(
+                _json.dumps(
+                    {
+                        "author": {"login": "app/deskpad-reviewer"},
+                        "headRefName": "chore/release-version-v4.12.0",
+                        "baseRefName": "main",
+                        "headRefOid": head_sha,
+                        "changedFiles": 2,
+                        "files": [
+                            {"path": "README.md", "changeType": "MODIFIED"},
+                            {"path": "", "changeType": "MODIFIED"},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            bad_proc = subprocess.run(
+                [sys.executable, script, "--mode", "check-sync-pr", "--pr-json", str(bad_json), "--expected-head-oid", head_sha],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(bad_proc.returncode, 2)
+
+            out_json = root / "out.json"
+            body_file = root / "body.md"
+            body_file.write_text("auto sync", encoding="utf-8")
+            fake_res = {
+                "ok": True,
+                "created": True,
+                "pr_number": 29,
+                "html_url": "https://github.com/LukeNcCode/DeskPad/pull/29",
+            }
+            with mock.patch.dict("os.environ", {"FEISHU_APP_SECRET": "sec_test"}, clear=False), mock.patch.object(
+                pr, "open_sync_pr_via_hub", return_value=fake_res
+            ), mock.patch.object(
+                sys,
+                "argv",
+                [
+                    "prepare_release.py",
+                    "--mode",
+                    "open-sync-pr",
+                    "--repo",
+                    "LukeNcCode/DeskPad",
+                    "--head",
+                    "chore/release-version-v4.13.0",
+                    "--title",
+                    "chore(release): sync version files to v4.13.0",
+                    "--body-file",
+                    str(body_file),
+                    "--out-json",
+                    str(out_json),
+                ],
+            ):
+                self.assertEqual(pr.main(), 0)
+            self.assertEqual(_json.loads(out_json.read_text(encoding="utf-8")), fake_res)
+
+    def test_ci_status_and_pr_notify_fail_closed_when_files_missing_or_mixed(self) -> None:
+        import json as _json
+        import ci_status_to_feishu
+        import pr_to_feishu
+
+        head_sha = "50dae57d6fcf88f2ef5940aab0219d2ef51d8109"
+        base_event = {
+            "pull_request": {
+                "number": 29,
+                "title": "chore(release): sync version files to v4.12.0",
+                "body": "Auto sync",
+                "html_url": "https://github.com/LukeNcCode/DeskPad/pull/29",
+                "author_association": "NONE",
+                "user": {"login": "deskpad-reviewer[bot]", "type": "Bot"},
+                "head": {"ref": "chore/release-version-v4.12.0", "sha": head_sha},
+                "base": {"ref": "main"},
+                "changed_files": 1,
+            }
+        }
+        valid_pr_full = {
+            **base_event["pull_request"],
+            "changed_files": 1,
+        }
+        valid_files = [{"filename": "README.md", "status": "modified", "additions": 1, "deletions": 1}]
+        mixed_files = [
+            {"filename": "README.md", "status": "modified"},
+            {"filename": "crates/deskpad/src/main.rs", "status": "modified"},
+        ]
+
+        with tempfile.TemporaryDirectory() as td:
+            ev_path = Path(td) / "event.json"
+            ev_path.write_text(_json.dumps(base_event), encoding="utf-8")
+
+            ci_env = {
+                "FEISHU_APP_ID": "cli_test",
+                "FEISHU_APP_SECRET": "sec_test",
+                "FEISHU_CHAT_ID": "oc_test",
+                "GITHUB_EVENT_PATH": str(ev_path),
+                "GITHUB_REPOSITORY": "LukeNcCode/DeskPad",
+                "GITHUB_RUN_ID": "12345",
+                "GITHUB_TOKEN": "ghs_test",
+                "STEP_BOM_OUTCOME": "success",
+            }
+
+            # 1) Pure sync PR with verified file list -> skip green card
+            with mock.patch.dict("os.environ", ci_env, clear=False), mock.patch.object(
+                ci_status_to_feishu, "_fetch_pr_and_files", return_value=(valid_pr_full, valid_files)
+            ), mock.patch.object(ci_status_to_feishu, "_send_via_feishu_app") as send_mock:
+                self.assertEqual(ci_status_to_feishu.main(), 0)
+                send_mock.assert_not_called()
+
+            # 2) Mixed non-allowlisted file -> DO NOT skip green card
+            mixed_pr_full = {**valid_pr_full, "changed_files": 2}
+            with mock.patch.dict("os.environ", ci_env, clear=False), mock.patch.object(
+                ci_status_to_feishu, "_fetch_pr_and_files", return_value=(mixed_pr_full, mixed_files)
+            ), mock.patch.object(ci_status_to_feishu, "_send_via_feishu_app") as send_mock:
+                self.assertEqual(ci_status_to_feishu.main(), 0)
+                send_mock.assert_called_once()
+
+            # 3) File fetch error -> DO NOT skip green card (fail-closed toward notifying)
+            with mock.patch.dict("os.environ", ci_env, clear=False), mock.patch.object(
+                ci_status_to_feishu, "_fetch_pr_and_files", side_effect=RuntimeError("boom")
+            ), mock.patch.object(ci_status_to_feishu, "_send_via_feishu_app") as send_mock:
+                self.assertEqual(ci_status_to_feishu.main(), 0)
+                send_mock.assert_called_once()
+
+            # 4) Missing GITHUB_TOKEN -> DO NOT skip green card
+            no_tok_env = {**ci_env, "GITHUB_TOKEN": ""}
+            with mock.patch.dict("os.environ", no_tok_env, clear=False), mock.patch.object(
+                ci_status_to_feishu, "_send_via_feishu_app"
+            ) as send_mock:
+                self.assertEqual(ci_status_to_feishu.main(), 0)
+                send_mock.assert_called_once()
+
+            # 5) Head SHA changed after CI event -> DO NOT skip green card
+            moved_pr_full = {
+                **valid_pr_full,
+                "head": {"ref": "chore/release-version-v4.12.0", "sha": "f" * 40},
+            }
+            with mock.patch.dict("os.environ", ci_env, clear=False), mock.patch.object(
+                ci_status_to_feishu, "_fetch_pr_and_files", return_value=(moved_pr_full, valid_files)
+            ), mock.patch.object(ci_status_to_feishu, "_send_via_feishu_app") as send_mock:
+                self.assertEqual(ci_status_to_feishu.main(), 0)
+                send_mock.assert_called_once()
+
+            pr_env = {
+                "FEISHU_APP_ID": "cli_test",
+                "FEISHU_APP_SECRET": "sec_test",
+                "FEISHU_CHAT_ID": "oc_test",
+                "GITHUB_EVENT_PATH": str(ev_path),
+                "GITHUB_REPOSITORY": "LukeNcCode/DeskPad",
+                "GITHUB_TOKEN": "ghs_test",
+                "DISPATCH_PR_NUMBER": "",
+            }
+
+            # 6) pr_to_feishu: valid pure sync PR -> skip review card
+            with mock.patch.dict("os.environ", pr_env, clear=False), mock.patch.object(
+                pr_to_feishu, "_fetch_pr_and_files", return_value=(valid_pr_full, valid_files)
+            ), mock.patch.object(pr_to_feishu, "_send_via_feishu_app") as send_mock:
+                self.assertEqual(pr_to_feishu.main(), 0)
+                send_mock.assert_not_called()
+
+            # 7) pr_to_feishu: fetch error (missing files list) -> DO NOT skip review card
+            with mock.patch.dict("os.environ", pr_env, clear=False), mock.patch.object(
+                pr_to_feishu, "_fetch_pr_and_files", side_effect=RuntimeError("boom")
+            ), mock.patch.object(pr_to_feishu, "_send_via_feishu_app") as send_mock:
+                self.assertEqual(pr_to_feishu.main(), 0)
+                send_mock.assert_called_once()
+
+            # 8) pr_to_feishu: empty filename entry mixed in -> DO NOT skip review card
+            empty_entry_pr = {**valid_pr_full, "changed_files": 2}
+            empty_entry_files = [
+                {"filename": "README.md", "status": "modified"},
+                {"filename": "", "status": "modified"},
+            ]
+            with mock.patch.dict("os.environ", pr_env, clear=False), mock.patch.object(
+                pr_to_feishu, "_fetch_pr_and_files", return_value=(empty_entry_pr, empty_entry_files)
+            ), mock.patch.object(pr_to_feishu, "_send_via_feishu_app") as send_mock:
+                self.assertEqual(pr_to_feishu.main(), 0)
+                send_mock.assert_called_once()
+
+            # 9) pr_to_feishu: renamed from outside allowlist -> DO NOT skip review card
+            renamed_files = [
+                {
+                    "filename": "README.md",
+                    "status": "renamed",
+                    "previous_filename": "crates/deskpad/src/main.rs",
+                }
+            ]
+            with mock.patch.dict("os.environ", pr_env, clear=False), mock.patch.object(
+                pr_to_feishu, "_fetch_pr_and_files", return_value=(valid_pr_full, renamed_files)
+            ), mock.patch.object(pr_to_feishu, "_send_via_feishu_app") as send_mock:
+                self.assertEqual(pr_to_feishu.main(), 0)
+                send_mock.assert_called_once()
+
+    def test_send_release_feishu_card_includes_sanitized_sync_pr_status(self) -> None:
+        captured: dict[str, object] = {}
+
+        def _fake_send(_app_id: str, _secret: str, _chat_id: str, card: dict) -> None:
+            captured["card"] = card
+
+        env = {
+            "FEISHU_APP_ID": "cli_test",
+            "FEISHU_APP_SECRET": "sec_test",
+            "FEISHU_CHAT_ID": "oc_test",
+        }
+        with mock.patch.dict("os.environ", env, clear=False), mock.patch.object(
+            pr, "_feishu_send_card", side_effect=_fake_send
+        ):
+            pr.send_release_feishu_card(
+                repo="LukeNcCode/DeskPad",
+                version="4.12.1",
+                bump_kind="patch",
+                release_url="https://github.com/LukeNcCode/DeskPad/releases/tag/v4.12.1",
+                download_url="https://github.com/LukeNcCode/DeskPad/releases/download/v4.12.1/DeskPad-Setup-4.12.1.exe",
+                installer_name="DeskPad-Setup-4.12.1.exe",
+                installer_sha256="a" * 64,
+                notes_preview="## DeskPad v4.12.1\n例行维护",
+                triggered_by="tester",
+                sync_pr_status="自动合并启用失败（PR #29，请手动合并）<at id=all></at>",
+            )
+        card = captured["card"]
+        assert isinstance(card, dict)
+        md = card["elements"][0]["content"]
+        self.assertIn("**版本同步 PR**：自动合并启用失败（PR #29，请手动合并）", md)
+        self.assertNotIn("<at", md)
+
 
 if __name__ == "__main__":
     unittest.main()

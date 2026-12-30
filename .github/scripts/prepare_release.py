@@ -25,8 +25,21 @@ from typing import Any
 SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
 CONVENTIONAL_RE = re.compile(r"^([a-zA-Z]+)(?:\(([^)]+)\))?(!)?:\s*(.+)$")
 INTERNAL_SCOPES = frozenset({"workflow", "ci", "release", "ops"})
+RELEASE_SYNC_BRANCH_RE = re.compile(r"^chore/release-version-v\d+\.\d+\.\d+$")
+RELEASE_SYNC_BOT_LOGINS = frozenset({"deskpad-reviewer[bot]", "app/deskpad-reviewer"})
+ALLOWED_RELEASE_SYNC_FILES = frozenset(
+    {
+        "crates/deskpad/Cargo.toml",
+        "Cargo.lock",
+        "packaging/DeskPad.iss",
+        "packaging/AppxManifest.xml",
+        "README.md",
+        "docs/ARCHITECTURE.md",
+    }
+)
 UTF8_BOM = b"\xef\xbb\xbf"
 _HEX64_RE = re.compile(r"\b[0-9a-fA-F]{64}\b")
+_GIT_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 _INSTALLER_REF_RE = re.compile(r"DeskPad-Setup-[^\s`\"']+\.exe", re.IGNORECASE)
 _FEISHU_AT_RE = re.compile(r"<\s*/?\s*at\b[^>]*>", re.IGNORECASE)
 _MASS_MENTION_RE = re.compile(r"(?i)(?:@all\b|@everyone\b|@here\b|@所有人)")
@@ -556,6 +569,7 @@ def send_release_feishu_card(
     installer_sha256: str,
     notes_preview: str,
     triggered_by: str = "",
+    sync_pr_status: str = "",
     is_error: bool = False,
     error_detail: str = "",
 ) -> None:
@@ -623,6 +637,7 @@ def send_release_feishu_card(
                     "url": download_url,
                 }
             )
+        safe_sync_status = sanitize_untrusted_text(sync_pr_status)[:240]
         card = {
             "config": {"wide_screen_mode": True},
             "header": {
@@ -636,7 +651,9 @@ def send_release_feishu_card(
                         f"**版本号**：v{version}（{bump_label}）\n"
                         + (f"**安装包**：{installer_name}\n" if installer_name else "")
                         + (f"**SHA256**：{installer_sha256[:24]}...\n" if installer_sha256 else "")
-                        + f"**触发来源**：{safe_trigger}\n\n"
+                        + f"**触发来源**：{safe_trigger}\n"
+                        + (f"**版本同步 PR**：{safe_sync_status}\n" if safe_sync_status else "")
+                        + "\n"
                         + f"**更新公告预览**：\n{preview_clean}"
                     ),
                 },
@@ -709,6 +726,128 @@ def parse_release_event_payload(event_obj: dict[str, Any], default_repo: str = "
     }
 
 
+def _normalize_sync_file_path(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    return raw.strip().replace("\\", "/")
+
+
+def is_release_sync_pr_candidate(
+    *,
+    author: str,
+    head_ref: str,
+    base_ref: str,
+) -> bool:
+    """Checks only actor/branch/base to decide whether to fetch PR files for full verification.
+
+    Do NOT use this alone to skip notifications or authorize auto-merge.
+    """
+    if str(author or "").strip().lower() not in RELEASE_SYNC_BOT_LOGINS:
+        return False
+    if not RELEASE_SYNC_BRANCH_RE.match(str(head_ref or "").strip()):
+        return False
+    if str(base_ref or "").strip() != "main":
+        return False
+    return True
+
+
+def _validate_sync_file_entries(
+    raw_files: Any,
+    *,
+    expected_count: int | None = None,
+    require_dict: bool = False,
+) -> bool:
+    if not isinstance(raw_files, list) or not raw_files:
+        return False
+    if expected_count is not None:
+        if not isinstance(expected_count, int) or isinstance(expected_count, bool):
+            return False
+        if expected_count <= 0 or expected_count > len(ALLOWED_RELEASE_SYNC_FILES):
+            return False
+        if expected_count != len(raw_files):
+            return False
+    for item in raw_files:
+        if isinstance(item, str):
+            if require_dict:
+                return False
+            path = _normalize_sync_file_path(item)
+            if not path or path not in ALLOWED_RELEASE_SYNC_FILES:
+                return False
+            continue
+        if not isinstance(item, dict):
+            return False
+        raw_path = item.get("path") if "path" in item else item.get("filename")
+        path = _normalize_sync_file_path(raw_path)
+        if not path or path not in ALLOWED_RELEASE_SYNC_FILES:
+            return False
+        raw_status = item.get("changeType") if "changeType" in item else item.get("status")
+        change_type = str(raw_status or "").strip().lower() if isinstance(raw_status, str) else ""
+        if change_type == "renamed":
+            raw_prev = (
+                item.get("previous_filename")
+                if "previous_filename" in item
+                else item.get("previousPath")
+            )
+            prev_path = _normalize_sync_file_path(raw_prev)
+            if not prev_path or prev_path not in ALLOWED_RELEASE_SYNC_FILES:
+                return False
+        elif change_type not in ("modified", "added"):
+            return False
+    return True
+
+
+def is_pure_release_sync_pr(
+    *,
+    author: str,
+    head_ref: str,
+    base_ref: str,
+    changed_files: list[str] | list[dict[str, Any]] | None,
+    expected_file_count: int | None = None,
+) -> bool:
+    """Returns True iff a PR is strictly an automated release version-sync PR from `deskpad-reviewer[bot]`.
+
+    Fail-closed: `changed_files` is required and `None`, empty lists, blank/non-string paths,
+    disallowed `changeType`/`status` (including `RENAMED` whose previous path is missing or outside
+    the allowlist), or `expected_file_count` mismatches all return False. Note that `Cargo.toml` and
+    `DeskPad.iss` are build/installer inputs, so callers that auto-approve/auto-merge MUST also bind
+    `headRefOid` to the exact commit built and pushed by `release.yml`.
+    """
+    if not is_release_sync_pr_candidate(author=author, head_ref=head_ref, base_ref=base_ref):
+        return False
+    return _validate_sync_file_entries(changed_files, expected_count=expected_file_count)
+
+
+def is_pure_release_sync_pr_from_gh_view(
+    pr_obj: dict[str, Any],
+    *,
+    expected_head_oid: str | None = None,
+) -> bool:
+    """Validates a `gh pr view --json author,headRefName,baseRefName,headRefOid,changedFiles,files` payload."""
+    if not isinstance(pr_obj, dict):
+        return False
+    if expected_head_oid is not None:
+        exp_sha = str(expected_head_oid).strip().lower()
+        actual_sha = str(pr_obj.get("headRefOid") or "").strip().lower()
+        if not _GIT_SHA40_RE.match(exp_sha) or actual_sha != exp_sha:
+            return False
+    author_obj = pr_obj.get("author")
+    if isinstance(author_obj, dict):
+        author = str(author_obj.get("login") or "")
+    else:
+        author = str(author_obj or "")
+    head_ref = str(pr_obj.get("headRefName") or "")
+    base_ref = str(pr_obj.get("baseRefName") or "")
+    if not is_release_sync_pr_candidate(author=author, head_ref=head_ref, base_ref=base_ref):
+        return False
+    if "changedFiles" not in pr_obj:
+        return False
+    return _validate_sync_file_entries(
+        pr_obj.get("files"),
+        expected_count=pr_obj.get("changedFiles"),
+        require_dict=True,
+    )
+
+
 def build_sync_pr_signature(secret: str, timestamp: int, raw_body: str) -> str:
     """Computes lowercase hex HMAC-SHA256(secret, `${timestamp}.${raw_body}`) matching Cloudflare Hub."""
     sec = str(secret or "").strip()
@@ -770,7 +909,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="DeskPad automated release helper.")
     parser.add_argument(
         "--mode",
-        choices=("plan", "notes", "notify", "notify-event", "open-sync-pr"),
+        choices=("plan", "notes", "notify", "notify-event", "open-sync-pr", "check-sync-pr"),
         required=True,
     )
     parser.add_argument("--repo-root", type=Path, default=Path.cwd())
@@ -787,12 +926,16 @@ def main() -> int:
     parser.add_argument("--release-url", default="")
     parser.add_argument("--download-url", default="")
     parser.add_argument("--triggered-by", default="")
+    parser.add_argument("--sync-pr-status", default="")
     parser.add_argument("--failed", action="store_true")
     parser.add_argument("--error-detail", default="")
     parser.add_argument("--head", default="")
     parser.add_argument("--base", default="main")
     parser.add_argument("--title", default="")
     parser.add_argument("--body-file", type=Path, default=None)
+    parser.add_argument("--out-json", type=Path, default=None)
+    parser.add_argument("--pr-json", type=Path, default=None)
+    parser.add_argument("--expected-head-oid", default=None)
     parser.add_argument("--hub-url", default=os.environ.get("DESKPAD_HUB_URL", "https://feishu.2014288.xyz"))
     args = parser.parse_args()
 
@@ -871,6 +1014,7 @@ def main() -> int:
             installer_sha256=meta.get("installer_sha256", ""),
             notes_preview=notes,
             triggered_by=args.triggered_by,
+            sync_pr_status=args.sync_pr_status,
             is_error=args.failed,
             error_detail=args.error_detail,
         )
@@ -909,9 +1053,24 @@ def main() -> int:
             hub_url=args.hub_url,
             feishu_app_secret=secret,
         )
+        if args.out_json:
+            args.out_json.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
         action_word = "Created" if res.get("created") else "Reused existing"
         print(f"{action_word} version-sync PR via GitHub App: #{res.get('pr_number')} {res.get('html_url')}")
         return 0
+
+    if args.mode == "check-sync-pr":
+        if not args.pr_json or not args.pr_json.is_file():
+            raise SystemExit("--pr-json is required for --mode check-sync-pr")
+        pr_obj = json.loads(args.pr_json.read_text(encoding="utf-8"))
+        if is_pure_release_sync_pr_from_gh_view(
+            pr_obj,
+            expected_head_oid=args.expected_head_oid,
+        ):
+            print("Verified pure release version-sync PR.")
+            return 0
+        print("PR does not match strict pure release version-sync allowlist.", file=sys.stderr)
+        return 2
 
     return 1
 

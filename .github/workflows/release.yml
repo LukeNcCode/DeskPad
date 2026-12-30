@@ -235,17 +235,28 @@ jobs:
           # Best-effort: open a version-sync branch & PR back to protected `main` so version files stay current
           $syncBranch = "chore/release-version-$env:REL_TAG"
           $prBodyPath = Join-Path ([System.IO.Path]::GetTempPath()) "deskpad_release_pr_body_$env:REL_TAG.md"
+          $syncPrOutPath = Join-Path ([System.IO.Path]::GetTempPath()) "deskpad_release_sync_pr_$env:REL_TAG.json"
+          $syncPrViewPath = Join-Path ([System.IO.Path]::GetTempPath()) "deskpad_release_sync_pr_view_$env:REL_TAG.json"
+          $syncPrStatus = ""
           try {
             Invoke-Strict "git" @("push", "origin", "HEAD:refs/heads/$syncBranch", "--force")
-            $existingPrJson = ((& gh pr list --repo "$env:GITHUB_REPO_NAME" --head "$syncBranch" --state open --json url) -join "`n").Trim()
+            $localHeadSha = ((& git rev-parse HEAD) -join "`n").Trim()
+            if ($LASTEXITCODE -ne 0 -or -not ($localHeadSha -match '^[0-9a-fA-F]{40}$')) {
+              throw "Could not resolve valid 40-char local HEAD SHA for sync PR verification."
+            }
+            $existingPrJson = ((& gh pr list --repo "$env:GITHUB_REPO_NAME" --head "$syncBranch" --state open --json number,url) -join "`n").Trim()
             if ($LASTEXITCODE -ne 0) {
               throw "gh pr list failed ($LASTEXITCODE)"
             }
+            $syncPrNumber = 0
             $existingPrUrls = @()
             if ($existingPrJson) {
               foreach ($prItem in (ConvertFrom-Json -InputObject $existingPrJson)) {
                 if ($prItem -and $prItem.url) {
                   $existingPrUrls += [string]$prItem.url
+                }
+                if ($prItem -and $prItem.number -and $syncPrNumber -eq 0) {
+                  $syncPrNumber = [int]$prItem.number
                 }
               }
             }
@@ -265,9 +276,16 @@ jobs:
                     "--head", "$syncBranch",
                     "--base", "main",
                     "--title", "$prTitle",
-                    "--body-file", "$prBodyPath"
+                    "--body-file", "$prBodyPath",
+                    "--out-json", "$syncPrOutPath"
                   )
                   $openedViaApp = $true
+                  if (Test-Path $syncPrOutPath) {
+                    $outObj = Get-Content -Path $syncPrOutPath -Raw -Encoding utf8 | ConvertFrom-Json
+                    if ($outObj -and $outObj.pr_number) {
+                      $syncPrNumber = [int]$outObj.pr_number
+                    }
+                  }
                 } catch {
                   $global:LASTEXITCODE = 0
                   Write-Warning "GitHub App sync-PR via Hub failed; falling back to GITHUB_TOKEN gh pr create: $_"
@@ -282,13 +300,67 @@ jobs:
                   "--title", "$prTitle",
                   "--body-file", $prBodyPath
                 )
+                $syncPrStatus = "已通过 GITHUB_TOKEN 回退创建同步 PR（未启用自动合并，请人工审查）"
+              }
+            }
+
+            # Auto-approve (pinned to $localHeadSha) and enable native GitHub auto-merge ONLY when
+            # strict allowlist + HEAD SHA verification confirms a pure deskpad-reviewer[bot] version-sync PR.
+            if ($syncPrNumber -gt 0) {
+              $prViewRaw = ((& gh pr view "$syncPrNumber" --repo "$env:GITHUB_REPO_NAME" --json number,author,headRefName,baseRefName,headRefOid,changedFiles,files) -join "`n").Trim()
+              if ($LASTEXITCODE -eq 0 -and $prViewRaw) {
+                [System.IO.File]::WriteAllText($syncPrViewPath, $prViewRaw, (New-Object System.Text.UTF8Encoding($false)))
+                & python "$env:HELPER_SCRIPT" --mode check-sync-pr --pr-json "$syncPrViewPath" --expected-head-oid "$localHeadSha"
+                if ($LASTEXITCODE -eq 0) {
+                  try {
+                    Invoke-Strict "gh" @(
+                      "api", "repos/$env:GITHUB_REPO_NAME/pulls/$syncPrNumber/reviews",
+                      "--method", "POST",
+                      "-f", "commit_id=$localHeadSha",
+                      "-f", "event=APPROVE",
+                      "-f", "body=Auto-approved pure release version sync PR for $env:REL_TAG."
+                    )
+                    Invoke-Strict "gh" @(
+                      "pr", "merge", "$syncPrNumber",
+                      "--repo", "$env:GITHUB_REPO_NAME",
+                      "--auto",
+                      "--squash",
+                      "--delete-branch",
+                      "--match-head-commit", "$localHeadSha"
+                    )
+                    $shortSha = $localHeadSha.Substring(0, 7)
+                    $syncPrStatus = "已启用自动合并（PR #$syncPrNumber，commit $shortSha，待 CI 全绿自动 Squash 合并）"
+                    Write-Host "Enabled auto-merge for pure release version-sync PR #$syncPrNumber at $localHeadSha."
+                  } catch {
+                    $global:LASTEXITCODE = 0
+                    $syncPrStatus = "自动合并启用失败（PR #$syncPrNumber，请检查 Actions 权限或手动合并）"
+                    Write-Warning "Failed enabling auto-approve/auto-merge for PR #${syncPrNumber}: $_"
+                  }
+                } else {
+                  $global:LASTEXITCODE = 0
+                  $syncPrStatus = "未启用自动合并（PR #$syncPrNumber 未通过白名单或 HEAD SHA 校验，请人工审查）"
+                  Write-Warning "Skipping auto-merge for PR #${syncPrNumber}: did not match strict pure release version-sync allowlist or HEAD SHA."
+                }
+              } else {
+                $global:LASTEXITCODE = 0
+                $syncPrStatus = "未启用自动合并（无法读取 PR #$syncPrNumber 元数据，请人工审查）"
+                Write-Warning "Could not inspect PR #$syncPrNumber metadata for auto-merge."
               }
             }
           } catch {
             $global:LASTEXITCODE = 0
             Write-Warning "Optional version-sync PR skipped (check Settings -> Actions -> General -> Allow GitHub Actions to create and approve pull requests): $_"
+            if (-not $syncPrStatus) {
+              $syncPrStatus = "版本同步 PR 创建或自动合并失败，请查看 Actions 日志"
+            }
           } finally {
-            Remove-Item -Path $prBodyPath -ErrorAction SilentlyContinue
+            Remove-Item -Path $prBodyPath, $syncPrOutPath, $syncPrViewPath -ErrorAction SilentlyContinue
+            if ($syncPrStatus) {
+              "sync_pr_status=$syncPrStatus" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+              if ($env:GITHUB_STEP_SUMMARY) {
+                "### 版本同步 PR 状态`n- $syncPrStatus`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+              }
+            }
           }
 
           $dlUrl = "https://github.com/$env:GITHUB_REPO_NAME/releases/download/$env:REL_TAG/DeskPad-Setup-$env:REL_VERSION.exe"
@@ -308,6 +380,7 @@ jobs:
           RELEASE_URL: ${{ steps.publish.outputs.release_url }}
           DOWNLOAD_URL: ${{ steps.publish.outputs.download_url }}
           TRIGGERED_BY: ${{ github.event.client_payload.triggered_by || github.actor }}
+          SYNC_PR_STATUS: ${{ steps.publish.outputs.sync_pr_status }}
           HELPER_SCRIPT: ${{ steps.plan.outputs.helper_script || '.github/scripts/prepare_release.py' }}
         run: |
           python "$env:HELPER_SCRIPT" `
@@ -317,7 +390,8 @@ jobs:
             --notes-file release_notes.md `
             --release-url "$env:RELEASE_URL" `
             --download-url "$env:DOWNLOAD_URL" `
-            --triggered-by "$env:TRIGGERED_BY"
+            --triggered-by "$env:TRIGGERED_BY" `
+            --sync-pr-status "$env:SYNC_PR_STATUS"
 
       - name: Notify Feishu group on Release failure
         if: failure()
