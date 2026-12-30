@@ -42,7 +42,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::core::anim::{self, Spring1D, VsyncSubscription, WM_VSYNC_TICK};
 use crate::platform::brightness::{self, BrightnessSnapshot};
 use crate::platform::connectivity::{self, ConnectivitySnapshot, WifiNetworkInfo};
-use crate::features::dock::config::{DockConfig, HotkeySpec, ThemeMode};
+use crate::features::dock::config::{DockConfig, DockThemeMode, HotkeySpec, ThemeMode};
 use crate::graphics::liquid_glass::{LiquidGlassRenderer, SharedGpuContext};
 use crate::platform::media_control::{self, MediaCommand, MediaSnapshot};
 use crate::graphics::renderer::{point_in_rect, rect, rgba};
@@ -137,12 +137,13 @@ enum SettingsToggleId {
 }
 
 const SETTINGS_PANEL_W_DIP: f32 = 416.0;
-const SETTINGS_PANEL_H_DIP: f32 = 456.0;
+const SETTINGS_PANEL_H_DIP: f32 = 492.0;
 const SETTINGS_HEADER_H_DIP: f32 = 84.0;
 
 #[derive(Debug, Clone)]
 pub enum SettingsAction {
     SetThemeMode(ThemeMode),
+    SetDockThemeMode(DockThemeMode),
     ToggleTopBar,
     ToggleTopBarAutoHideFullscreen,
     ToggleTopBarPerfMonitor,
@@ -249,6 +250,7 @@ enum FlyoutHit {
     SettingsTab(SettingsTab),
     SettingsVersionBadge,
     SettingsTheme(ThemeMode),
+    SettingsDockTheme(DockThemeMode),
     SettingsIconSlider,
     SettingsToggle(SettingsToggleId),
     SettingsRecordHotkey(HotkeyTarget),

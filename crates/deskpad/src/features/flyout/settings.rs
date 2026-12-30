@@ -26,12 +26,12 @@ impl StatusFlyoutInner {
     }
 
     pub(super) fn settings_appearance_card_rect(&self, p: D2D_RECT_F) -> D2D_RECT_F {
-        rect(p.left + 16.0, p.top + 108.0, p.right - 16.0, p.top + 208.0)
+        rect(p.left + 16.0, p.top + 108.0, p.right - 16.0, p.top + 242.0)
     }
 
     pub(super) fn settings_theme_rects(&self, p: D2D_RECT_F) -> [(D2D_RECT_F, ThemeMode, &'static str); 3] {
         let card = self.settings_appearance_card_rect(p);
-        let seg_r = rect(card.left + 10.0, card.top + 8.0, card.right - 10.0, card.top + 36.0);
+        let seg_r = rect(card.left + 74.0, card.top + 8.0, card.right - 10.0, card.top + 34.0);
         let w = (seg_r.right - seg_r.left - 8.0) / 3.0;
         [
             (
@@ -52,17 +52,40 @@ impl StatusFlyoutInner {
         ]
     }
 
+    pub(super) fn settings_dock_theme_rects(&self, p: D2D_RECT_F) -> [(D2D_RECT_F, DockThemeMode, &'static str); 3] {
+        let card = self.settings_appearance_card_rect(p);
+        let seg_r = rect(card.left + 74.0, card.top + 40.0, card.right - 10.0, card.top + 66.0);
+        let w = (seg_r.right - seg_r.left - 8.0) / 3.0;
+        [
+            (
+                rect(seg_r.left + 2.0, seg_r.top + 2.0, seg_r.left + 2.0 + w, seg_r.bottom - 2.0),
+                DockThemeMode::Auto,
+                "跟随外观",
+            ),
+            (
+                rect(seg_r.left + 4.0 + w, seg_r.top + 2.0, seg_r.left + 4.0 + w * 2.0, seg_r.bottom - 2.0),
+                DockThemeMode::Light,
+                "晶透原色",
+            ),
+            (
+                rect(seg_r.left + 6.0 + w * 2.0, seg_r.top + 2.0, seg_r.right - 2.0, seg_r.bottom - 2.0),
+                DockThemeMode::Dark,
+                "暗色玻璃",
+            ),
+        ]
+    }
+
     pub(super) fn settings_icon_slider_rect(&self, p: D2D_RECT_F) -> D2D_RECT_F {
         let card = self.settings_appearance_card_rect(p);
-        rect(card.left + 10.0, card.top + 72.0, card.right - 10.0, card.top + 90.0)
+        rect(card.left + 10.0, card.top + 104.0, card.right - 10.0, card.top + 122.0)
     }
 
     pub(super) fn settings_dock_card_rect(&self, p: D2D_RECT_F) -> D2D_RECT_F {
-        rect(p.left + 16.0, p.top + 234.0, p.right - 16.0, p.top + 374.0)
+        rect(p.left + 16.0, p.top + 268.0, p.right - 16.0, p.top + 408.0)
     }
 
     pub(super) fn settings_taskbar_clone_rects(&self, p: D2D_RECT_F) -> (D2D_RECT_F, D2D_RECT_F, Option<D2D_RECT_F>) {
-        let card = rect(p.left + 16.0, p.top + 400.0, p.right - 16.0, p.top + 440.0);
+        let card = rect(p.left + 16.0, p.top + 434.0, p.right - 16.0, p.top + 474.0);
         if DockConfig::has_pre_clone_backup() {
             let clone_btn = rect(card.right - 78.0, card.top + 6.0, card.right - 8.0, card.bottom - 6.0);
             let restore_btn = rect(clone_btn.left - 68.0, card.top + 6.0, clone_btn.left - 6.0, card.bottom - 6.0);
@@ -427,31 +450,76 @@ impl StatusFlyoutInner {
     pub(super) fn draw_settings_tab_appearance_dock(&self, p: D2D_RECT_F, alpha: f32) {
         let pal = self.pal();
 
-        // Card 1: Theme + Dock Icon Size
-        self.draw_settings_section_title(p, p.top + 90.0, "外观与图标缩放", alpha);
+        // Card 1: Global Theme + Dock Theme + Dock Icon Size
+        self.draw_settings_section_title(p, p.top + 90.0, "外观与软件坞主题", alpha);
         let app_card = self.settings_appearance_card_rect(p);
         self.draw_settings_card(app_card, alpha);
 
+        self.renderer.draw_text(
+            "全局外观",
+            &self.renderer.fmt_small,
+            rect(app_card.left + 12.0, app_card.top + 8.0, app_card.left + 70.0, app_card.top + 34.0),
+            self.ink(0.76 * alpha),
+        );
         let seg_bg = rect(
-            app_card.left + 10.0,
+            app_card.left + 74.0,
             app_card.top + 8.0,
             app_card.right - 10.0,
-            app_card.top + 36.0,
+            app_card.top + 34.0,
         );
         self.renderer
-            .fill_rr(seg_bg, 8.5, self.surface(0.08, 0.065, alpha));
+            .fill_rr(seg_bg, 8.0, self.surface(0.08, 0.065, alpha));
         for (sr, mode, lbl) in self.settings_theme_rects(p) {
             let active = self.settings_cfg.theme_mode == mode;
             let hov = self.hovered == Some(FlyoutHit::SettingsTheme(mode));
             if active {
                 self.renderer.fill_rr(
                     sr,
-                    6.8,
+                    6.4,
                     rgba(pal.accent.r, pal.accent.g, pal.accent.b, 0.90 * alpha),
                 );
             } else if hov {
                 self.renderer
-                    .fill_rr(sr, 6.8, self.surface(0.12, 0.08, alpha));
+                    .fill_rr(sr, 6.4, self.surface(0.12, 0.08, alpha));
+            }
+            self.renderer.draw_text(
+                lbl,
+                &self.renderer.fmt_small_center,
+                sr,
+                if active {
+                    rgba(1.0, 1.0, 1.0, 0.98 * alpha)
+                } else {
+                    self.ink(0.84 * alpha)
+                },
+            );
+        }
+
+        self.renderer.draw_text(
+            "软件坞",
+            &self.renderer.fmt_small,
+            rect(app_card.left + 12.0, app_card.top + 40.0, app_card.left + 70.0, app_card.top + 66.0),
+            self.ink(0.76 * alpha),
+        );
+        let dock_seg_bg = rect(
+            app_card.left + 74.0,
+            app_card.top + 40.0,
+            app_card.right - 10.0,
+            app_card.top + 66.0,
+        );
+        self.renderer
+            .fill_rr(dock_seg_bg, 8.0, self.surface(0.08, 0.065, alpha));
+        for (sr, mode, lbl) in self.settings_dock_theme_rects(p) {
+            let active = self.settings_cfg.dock_theme_mode == mode;
+            let hov = self.hovered == Some(FlyoutHit::SettingsDockTheme(mode));
+            if active {
+                self.renderer.fill_rr(
+                    sr,
+                    6.4,
+                    rgba(pal.accent.r, pal.accent.g, pal.accent.b, 0.90 * alpha),
+                );
+            } else if hov {
+                self.renderer
+                    .fill_rr(sr, 6.4, self.surface(0.12, 0.08, alpha));
             }
             self.renderer.draw_text(
                 lbl,
@@ -467,9 +535,9 @@ impl StatusFlyoutInner {
 
         self.renderer.draw_line(
             app_card.left + 12.0,
-            app_card.top + 45.0,
+            app_card.top + 75.0,
             app_card.right - 12.0,
-            app_card.top + 45.0,
+            app_card.top + 75.0,
             1.0,
             self.surface(0.08, 0.08, alpha),
         );
@@ -478,19 +546,19 @@ impl StatusFlyoutInner {
         self.renderer.draw_text(
             "底部软件坞图标大小",
             &self.renderer.fmt_small,
-            rect(app_card.left + 12.0, app_card.top + 52.0, app_card.right - 72.0, app_card.top + 68.0),
+            rect(app_card.left + 12.0, app_card.top + 82.0, app_card.right - 72.0, app_card.top + 98.0),
             self.ink(0.76 * alpha),
         );
         self.renderer.draw_text(
             &format!("{} px", sz.round() as i32),
             &self.renderer.fmt_body_right,
-            rect(app_card.right - 72.0, app_card.top + 50.0, app_card.right - 12.0, app_card.top + 68.0),
+            rect(app_card.right - 72.0, app_card.top + 80.0, app_card.right - 12.0, app_card.top + 98.0),
             self.accent_col(0.95 * alpha),
         );
         self.draw_glass_slider(self.settings_icon_slider_rect(p), (sz - 30.0) / 20.0, alpha);
 
         // Card 2: Dock Behavior & Built-in Slots (5 rows)
-        self.draw_settings_section_title(p, p.top + 216.0, "底部软件坞", alpha);
+        self.draw_settings_section_title(p, p.top + 250.0, "底部软件坞", alpha);
         let dock_card = self.settings_dock_card_rect(p);
         self.draw_settings_card(dock_card, alpha);
         let rows = self.settings_card_toggle_rows(dock_card, 28.0, SETTINGS_DOCK_TOGGLES);
@@ -500,7 +568,7 @@ impl StatusFlyoutInner {
         }
 
         // Card 3: Independent Dock Pin Backup & Windows Taskbar Clone
-        self.draw_settings_section_title(p, p.top + 382.0, "任务栏导入与备份", alpha);
+        self.draw_settings_section_title(p, p.top + 416.0, "任务栏导入与备份", alpha);
         let (pin_card, clone_btn, restore_btn) = self.settings_taskbar_clone_rects(p);
         self.draw_settings_card(pin_card, alpha);
         let text_right = restore_btn
@@ -1049,7 +1117,7 @@ pub(super) const SETTINGS_SHORTCUT_TOGGLES: &[(SettingsToggleId, &str)] = &[
 
 pub(super) fn settings_tab_content_height_dip(tab: SettingsTab, game_blacklist_len: usize) -> f32 {
     match tab {
-        SettingsTab::AppearanceDock => 454.0,
+        SettingsTab::AppearanceDock => 488.0,
         SettingsTab::TopBarScreen => 418.0,
         SettingsTab::Shortcuts => 384.0,
         SettingsTab::System => {

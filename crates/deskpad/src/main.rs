@@ -384,6 +384,7 @@ mod tests {
             multi_monitor_top_bar: true,
             dock_follow_cursor_monitor: true,
             theme_mode: dock_config::ThemeMode::Auto,
+            dock_theme_mode: dock_config::DockThemeMode::Auto,
             dock_icon_size_dip: 36.0,
             battery_saver_dock_fps: true,
             game_fullscreen_blacklist: Vec::new(),
