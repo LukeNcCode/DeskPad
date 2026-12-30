@@ -163,11 +163,13 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
           GITHUB_REPO_NAME: ${{ github.repository }}
           REL_TAG: ${{ steps.plan.outputs.tag }}
           REL_VERSION: ${{ steps.plan.outputs.version }}
           RESUMED: ${{ steps.plan.outputs.resumed }}
           INSTALLER_PATH: ${{ steps.pack.outputs.installer_path }}
+          HELPER_SCRIPT: ${{ steps.plan.outputs.helper_script || '.github/scripts/prepare_release.py' }}
         run: |
           function Invoke-Strict {
             param([string]$File, [string[]]$Arguments)
@@ -250,16 +252,37 @@ jobs:
             if ($existingPrUrls.Count -gt 0) {
               Write-Host "Version-sync PR already exists: $($existingPrUrls[0])"
             } else {
+              $prTitle = "chore(release): sync version files to $env:REL_TAG"
               $prBody = 'Automatically generated after publishing GitHub Release {0} to sync version metadata (`Cargo.toml`, `DeskPad.iss`, `AppxManifest.xml`, `README.md`, `docs/ARCHITECTURE.md`) back to `main`.' -f $env:REL_TAG
               [System.IO.File]::WriteAllText($prBodyPath, $prBody, (New-Object System.Text.UTF8Encoding($false)))
-              Invoke-Strict "gh" @(
-                "pr", "create",
-                "--repo", "$env:GITHUB_REPO_NAME",
-                "--base", "main",
-                "--head", "$syncBranch",
-                "--title", "chore(release): sync version files to $env:REL_TAG",
-                "--body-file", $prBodyPath
-              )
+              $openedViaApp = $false
+              if ($env:FEISHU_APP_SECRET) {
+                try {
+                  Invoke-Strict "python" @(
+                    "$env:HELPER_SCRIPT",
+                    "--mode", "open-sync-pr",
+                    "--repo", "$env:GITHUB_REPO_NAME",
+                    "--head", "$syncBranch",
+                    "--base", "main",
+                    "--title", "$prTitle",
+                    "--body-file", "$prBodyPath"
+                  )
+                  $openedViaApp = $true
+                } catch {
+                  $global:LASTEXITCODE = 0
+                  Write-Warning "GitHub App sync-PR via Hub failed; falling back to GITHUB_TOKEN gh pr create: $_"
+                }
+              }
+              if (-not $openedViaApp) {
+                Invoke-Strict "gh" @(
+                  "pr", "create",
+                  "--repo", "$env:GITHUB_REPO_NAME",
+                  "--base", "main",
+                  "--head", "$syncBranch",
+                  "--title", "$prTitle",
+                  "--body-file", $prBodyPath
+                )
+              }
             }
           } catch {
             $global:LASTEXITCODE = 0

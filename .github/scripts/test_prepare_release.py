@@ -453,6 +453,59 @@ class TestPrepareRelease(unittest.TestCase):
         self.assertNotIn("fix_pr_ci", ext_fail_raw)
         self.assertNotIn("quick_merge_pr", ext_fail_raw)
 
+    def test_open_sync_pr_via_hub_signs_hmac_and_parses_response(self) -> None:
+        import json as _json
+        from unittest import mock
+
+        captured: dict[str, object] = {}
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self) -> bytes:
+                return _json.dumps(
+                    {
+                        "ok": True,
+                        "created": True,
+                        "pr_number": 19,
+                        "html_url": "https://github.com/LukeNcCode/DeskPad/pull/19",
+                    }
+                ).encode("utf-8")
+
+        def _fake_urlopen(req, timeout=15):
+            captured["url"] = req.full_url
+            captured["headers"] = dict(req.header_items())
+            captured["body"] = req.data.decode("utf-8")
+            captured["timeout"] = timeout
+            return _FakeResp()
+
+        with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            res = pr.open_sync_pr_via_hub(
+                repo="LukeNcCode/DeskPad",
+                head="chore/release-version-v4.12.0",
+                base="main",
+                title="chore(release): sync version files to v4.12.0",
+                body="Auto sync",
+                hub_url="https://feishu.2014288.xyz",
+                feishu_app_secret="sec_test_123",
+                timestamp=1700000000,
+            )
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["pr_number"], 19)
+        self.assertEqual(captured["url"], "https://feishu.2014288.xyz/api/release/sync-pr")
+        expected_sig = pr.build_sync_pr_signature("sec_test_123", 1700000000, str(captured["body"]))
+        headers_lower = {k.lower(): v for k, v in captured["headers"].items()}
+        self.assertEqual(headers_lower["x-deskpad-timestamp"], "1700000000")
+        self.assertEqual(headers_lower["x-deskpad-signature"], expected_sig)
+
+        with self.assertRaises(ValueError):
+            pr.build_sync_pr_signature("", 1700000000, "{}")
+
 
 if __name__ == "__main__":
     unittest.main()
