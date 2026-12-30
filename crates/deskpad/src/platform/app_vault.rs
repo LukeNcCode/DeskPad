@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
@@ -10,7 +11,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, RECT,
 };
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM, MOVEFILE_COPY_ALLOWED, MOVEFILE_REPLACE_EXISTING,
@@ -295,53 +296,131 @@ fn is_public_desktop_dir(dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Pure layout-persistence logic when transitioning from Original Desktop -> Clean Desktop,
+/// or when collecting newly added shortcuts while already in Clean Desktop.
+/// Returns `Some(clean_layout_to_apply)` when DeskPad should reposition icons into this display's
+/// saved Clean Desktop layout, or `None` when icons should stay in place (either because we were
+/// already in Clean mode or because this display profile has no saved Clean layout yet).
+fn apply_collect_layout_transition(
+    prev_state: &VaultState,
+    profile_key: &str,
+    work_rects: &[RECT],
+    live_before: Option<&DesktopLayout>,
+    moved_keys: &[String],
+    orig: &mut DesktopLayout,
+    clean: &mut DesktopLayout,
+) -> Option<DesktopLayout> {
+    if !prev_state.collected {
+        // Switching Original Desktop -> Clean Desktop:
+        // Save full Original Desktop positions strictly under THIS display profile.
+        if let Some(live) = live_before {
+            orig.merge_profile_from(profile_key, live, work_rects);
+        }
+        let resolved_clean = clean.resolve_for_profile(profile_key, work_rects);
+        if let Some(ref resolved) = resolved_clean {
+            if !clean.has_profile(profile_key) {
+                clean.replace_profile(profile_key, resolved.items.clone());
+            }
+        }
+        resolved_clean
+    } else if !prev_state.restore_pending {
+        // Already in Clean Desktop ("收纳新增应用到启动台"):
+        // 1. Record ONLY the newly collected shortcuts into Original Desktop (preserving Original's
+        //    existing folder/system icon positions!).
+        // 2. Refresh Clean Desktop's saved positions from `live_before` minus `moved_keys` so any
+        //    folders rearranged in Clean mode are preserved instead of snapping back to stale coords!
+        if let Some(live) = live_before {
+            if !moved_keys.is_empty() {
+                orig.merge_profile_only_keys(profile_key, live, moved_keys, work_rects);
+            }
+            let moved_set: HashSet<String> =
+                moved_keys.iter().map(|s| s.to_lowercase()).collect();
+            let remaining_clean = live
+                .items
+                .iter()
+                .filter(|(k, _)| !moved_set.contains(k.as_str()))
+                .map(|(k, v)| (k.clone(), *v))
+                .collect();
+            clean.replace_profile(profile_key, remaining_clean);
+        }
+        None
+    } else {
+        // Retrying collect after a partial restore: NEVER overwrite Clean Desktop snapshot with
+        // half-restored icons; restore the clean snapshot for this display profile if available.
+        clean.resolve_for_profile(profile_key, work_rects)
+    }
+}
+
 /// Switches to Clean/Organized Desktop:
-/// 1. Saves current Original Desktop full coordinates into Snapshot #1 (`original_layout.json`).
+/// 1. Saves current Original Desktop full coordinates into Snapshot #1 (`original_layout.json`)
+///    isolated by the active display topology (`profile_key`).
 /// 2. Collects ONLY app shortcuts into Vault (leaving all real documents/folders untouched in place!).
-/// 3. Restores Snapshot #2 (`clean_layout.json`) so folders/documents/system icons glide into their
-///    independent Clean Desktop arrangement!
+/// 3. Restores Snapshot #2 (`clean_layout.json`) for THIS display profile so folders/documents/system
+///    icons glide into their independent Clean Desktop arrangement!
 pub fn collect_desktop_apps() -> VaultState {
     let _vault_guard = VaultOpGuard::enter(800);
     ensure_vault_dirs();
     desktop_icons::set_desktop_icons_visible(true);
 
     let prev_state = VaultState::load();
+    let profile_key = layout_store::current_display_profile_key();
+    let work_rects = layout_store::active_monitor_work_rects();
 
-    // 1. If currently on Original Desktop, snapshot EVERY icon's position into original_layout.json
-    if !prev_state.collected {
-        if let Some(live_layout) = layout_store::capture_desktop_layout() {
-            let mut orig = load_original_layout();
-            orig.merge_from(&live_layout);
-            orig.save(&original_layout_path());
-        }
-    }
+    // 1. Capture live coordinates BEFORE moving any files
+    let live_before = layout_store::capture_desktop_layout();
 
     // 2. Move ONLY app shortcuts from User Desktop -> Vault\user\
+    let mut moved_keys = Vec::new();
     if let Some(user_desktop) = desktop_icons::get_user_desktop_path() {
-        let _ = move_matching_entries(&user_desktop, &vault_user_dir(), true, false);
+        moved_keys.extend(move_matching_entries(
+            &user_desktop,
+            &vault_user_dir(),
+            true,
+            false,
+        ));
     }
 
     // 3. Move ONLY app shortcuts from Public Desktop -> Vault\public\ (elevated helper if needed)
     if let Some(public_desktop) = shortcuts::get_public_desktop_path() {
-        move_public_shortcuts_with_elevation(&public_desktop, &vault_public_dir());
+        moved_keys.extend(move_public_shortcuts_with_elevation(
+            &public_desktop,
+            &vault_public_dir(),
+        ));
     }
+
+    let orig_path = original_layout_path();
+    let clean_path = clean_layout_path();
+    let mut orig = load_original_layout();
+    let mut clean = DesktopLayout::load(&clean_path);
+    let clean_to_apply = apply_collect_layout_transition(
+        &prev_state,
+        &profile_key,
+        &work_rects,
+        live_before.as_ref(),
+        &moved_keys,
+        &mut orig,
+        &mut clean,
+    );
+    orig.save(&orig_path);
+    clean.save(&clean_path);
 
     let mut state = VaultState::load();
     state.collected = true;
     state.restore_pending = false;
     state.save();
 
-    // 4. Switch desktop icons to Snapshot #2 (`clean_layout.json`), or initialize it on first switch!
-    let clean_path = clean_layout_path();
-    let clean_layout = DesktopLayout::load(&clean_path);
-    if !clean_layout.items.is_empty() {
-        layout_store::restore_full_layout(&clean_layout, &[]);
+    // 4. Switch desktop icons to Snapshot #2 (`clean_layout.json`) for THIS display profile,
+    //    or initialize this display profile's Clean snapshot on first switch!
+    if let Some(clean_for_display) = clean_to_apply {
+        layout_store::restore_full_layout_after_collect(&clean_for_display, &moved_keys);
+    } else if !prev_state.collected {
+        layout_store::wait_for_collect_removal(&moved_keys);
+        if let Some(initial_clean) = layout_store::capture_desktop_layout() {
+            clean.replace_profile(&profile_key, initial_clean.items);
+            clean.save(&clean_path);
+        }
     } else {
         layout_store::refresh_desktop_view();
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        if let Some(initial_clean) = layout_store::capture_desktop_layout() {
-            initial_clean.save(&clean_path);
-        }
     }
 
     state
@@ -381,6 +460,8 @@ pub fn auto_collect_new_user_shortcuts() -> bool {
         return false;
     }
 
+    let profile_key = layout_store::current_display_profile_key();
+    let work_rects = layout_store::active_monitor_work_rects();
     let live_before = layout_store::capture_desktop_layout();
     let mut moved = Vec::new();
     if has_user {
@@ -397,7 +478,7 @@ pub fn auto_collect_new_user_shortcuts() -> bool {
     if !moved.is_empty() {
         if let Some(live) = live_before {
             let mut orig = load_original_layout();
-            orig.merge_only_keys(&live, &moved);
+            orig.merge_profile_only_keys(&profile_key, &live, &moved, &work_rects);
             orig.save(&original_layout_path());
         }
         layout_store::refresh_desktop_view();
@@ -407,10 +488,12 @@ pub fn auto_collect_new_user_shortcuts() -> bool {
 }
 
 /// Switches back to Original Desktop:
-/// 1. Saves current Clean Desktop arrangement (folders/documents/system icons) into Snapshot #2 (`clean_layout.json`).
+/// 1. Saves current Clean Desktop arrangement (folders/documents/system icons) into Snapshot #2
+///    (`clean_layout.json`) strictly under the active display profile (never wiping other screens!).
 /// 2. Restores all collected app shortcuts from Vault back onto User + Public Desktop.
-/// 3. Restores FULL Snapshot #1 (`original_layout.json`) — repositioning BOTH restored app shortcuts
-///    AND all real folders/documents/system icons back to their exact Original Desktop coordinates!
+/// 3. Restores FULL Snapshot #1 (`original_layout.json`) for THIS display profile — repositioning
+///    BOTH restored app shortcuts AND all real folders/documents/system icons back to their exact
+///    Original Desktop coordinates without smashing layouts across different screen resolutions!
 pub fn restore_desktop_apps() -> VaultState {
     // Hold process-wide vault lock & suppress directory-watcher auto-collect for 2.5s after completion
     // so restored shortcuts are NEVER sucked right back into the Vault mid-restore!
@@ -419,11 +502,16 @@ pub fn restore_desktop_apps() -> VaultState {
     desktop_icons::set_desktop_icons_visible(true);
 
     let prev_state = VaultState::load();
+    let profile_key = layout_store::current_display_profile_key();
+    let work_rects = layout_store::active_monitor_work_rects();
 
-    // 1. Save Clean Desktop snapshot BEFORE switching back to Original Desktop!
+    // 1. Save Clean Desktop snapshot for THIS display profile BEFORE switching back to Original Desktop!
     if prev_state.collected && !prev_state.restore_pending {
         if let Some(live_clean) = layout_store::capture_desktop_layout() {
-            live_clean.save(&clean_layout_path());
+            let clean_path = clean_layout_path();
+            let mut clean = DesktopLayout::load(&clean_path);
+            clean.replace_profile(&profile_key, live_clean.items);
+            clean.save(&clean_path);
         }
     }
 
@@ -474,9 +562,21 @@ pub fn restore_desktop_apps() -> VaultState {
     }
     state.save();
 
-    // 3. Apply FULL Original Desktop snapshot (restored shortcuts + folders + documents + system icons!)
-    let original_layout = load_original_layout();
-    layout_store::restore_full_layout(&original_layout, &restored_keys);
+    // 3. Apply FULL Original Desktop snapshot for THIS display profile (restored shortcuts + folders + documents + system icons!)
+    let orig_path = original_layout_path();
+    let mut original_layout = load_original_layout();
+    if let Some(orig_for_display) = original_layout.resolve_for_profile(&profile_key, &work_rects) {
+        if !original_layout.has_profile(&profile_key) {
+            original_layout.replace_profile(&profile_key, orig_for_display.items.clone());
+            original_layout.save(&orig_path);
+        }
+        layout_store::restore_full_layout(&orig_for_display, &restored_keys);
+    } else {
+        // Brand-new display topology (e.g. first restore on 1920x1080 external monitor while legacy
+        // original_layout was captured on 2560x1600 laptop): let Explorer arrange natively instead
+        // of smashing incompatible coordinates; next collect will save this display's own profile!
+        layout_store::refresh_desktop_view();
+    }
     state
 }
 
@@ -728,19 +828,33 @@ fn move_matching_entries(
     moved
 }
 
-fn move_public_shortcuts_with_elevation(src_dir: &Path, dst_dir: &Path) {
+fn move_public_shortcuts_with_elevation(src_dir: &Path, dst_dir: &Path) -> Vec<String> {
     if !has_collectable_shortcuts(src_dir) {
-        return;
+        return Vec::new();
     }
-    let _ = move_matching_entries(src_dir, dst_dir, true, true);
+    let expected: Vec<String> = fs::read_dir(src_dir)
+        .ok()
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| is_collectable_app_shortcut(&e.path()))
+                .filter_map(|e| e.file_name().into_string().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut moved = move_matching_entries(src_dir, dst_dir, true, true);
     if !has_collectable_shortcuts(src_dir) {
-        return;
+        return moved;
     }
-    let _ = run_elevated_self_args(&format!(
+    if run_elevated_self_args(&format!(
         "--move-shortcuts {} {}",
         shortcuts::quote_windows_arg(&src_dir.to_string_lossy()),
         shortcuts::quote_windows_arg(&dst_dir.to_string_lossy()),
-    ));
+    )) {
+        return expected;
+    }
+    moved.retain(|n| dst_dir.join(n).exists());
+    moved
 }
 
 fn restore_public_with_elevation(src_dir: &Path, dst_dir: &Path) -> Vec<String> {
@@ -1662,5 +1776,144 @@ mod tests {
         assert!(!locked_file.exists());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dual_desktop_and_multi_display_layouts_stay_strictly_isolated() {
+        use crate::core::layout_store::IconPos;
+
+        let laptop_work = [RECT { left: 0, top: 45, right: 2560, bottom: 1555 }];
+        let ext_work = [RECT { left: 0, top: 30, right: 1920, bottom: 1050 }];
+        let laptop_key = "0,0,2560x1600@144";
+        let ext_key = "0,0,1920x1080@96";
+
+        let mut orig = DesktopLayout::default();
+        let mut clean = DesktopLayout::default();
+
+        // 1. On Laptop (2560x1600): user arranges Original Desktop, then switches Original -> Clean
+        let mut laptop_orig_live = DesktopLayout::default();
+        laptop_orig_live.items.insert("微机原理".into(), IconPos { x: 1528, y: 803 });
+        laptop_orig_live.items.insert("git bash.lnk".into(), IconPos { x: 33, y: 1433 });
+        let prev_orig = VaultState {
+            collected: false,
+            auto_collect_new: true,
+            restore_pending: false,
+            load_failed_io: false,
+        };
+        let to_apply = apply_collect_layout_transition(
+            &prev_orig,
+            laptop_key,
+            &laptop_work,
+            Some(&laptop_orig_live),
+            &["git bash.lnk".into()],
+            &mut orig,
+            &mut clean,
+        );
+        assert!(to_apply.is_none(), "no prior clean snapshot exists yet for laptop");
+        // Simulate initial Clean Desktop arrangement on Laptop (folder moved to top-right!)
+        let mut laptop_clean_items = std::collections::HashMap::new();
+        laptop_clean_items.insert("微机原理".into(), IconPos { x: 2400, y: 100 });
+        clean.replace_profile(laptop_key, laptop_clean_items);
+
+        // 2. While in Clean mode on Laptop, user rearranges `微机原理` to (2200, 200) and installs `NewApp.lnk`,
+        //    then clicks "收纳新增应用到启动台" (`collected == true && !restore_pending`):
+        let mut laptop_clean_with_new = DesktopLayout::default();
+        laptop_clean_with_new.items.insert("微机原理".into(), IconPos { x: 2200, y: 200 });
+        laptop_clean_with_new.items.insert("newapp.lnk".into(), IconPos { x: 33, y: 47 });
+        let prev_clean = VaultState {
+            collected: true,
+            auto_collect_new: true,
+            restore_pending: false,
+            load_failed_io: false,
+        };
+        let snap_back = apply_collect_layout_transition(
+            &prev_clean,
+            laptop_key,
+            &laptop_work,
+            Some(&laptop_clean_with_new),
+            &["NewApp.lnk".into()],
+            &mut orig,
+            &mut clean,
+        );
+        assert!(
+            snap_back.is_none(),
+            "collecting new shortcuts while in Clean mode must NOT snap folders back to stale clean layout"
+        );
+        // Original Desktop gets ONLY `newapp.lnk`, while its `微机原理` stays isolated at (1528, 803)!
+        let laptop_orig_after = orig.resolve_for_profile(laptop_key, &laptop_work).unwrap();
+        assert_eq!(laptop_orig_after.items.get("微机原理"), Some(&IconPos { x: 1528, y: 803 }));
+        assert_eq!(laptop_orig_after.items.get("newapp.lnk"), Some(&IconPos { x: 33, y: 47 }));
+        // Clean Desktop keeps updated `微机原理` at (2200, 200) and does NOT contain `newapp.lnk`!
+        let laptop_clean_after = clean.resolve_for_profile(laptop_key, &laptop_work).unwrap();
+        assert_eq!(laptop_clean_after.items.get("微机原理"), Some(&IconPos { x: 2200, y: 200 }));
+        assert!(!laptop_clean_after.items.contains_key("newapp.lnk"));
+
+        // 3. Now user switches to External 1080p Monitor (`1920x1080@96`):
+        //    External monitor MUST NOT inherit Laptop's 2560x1600 Original or Clean layouts!
+        assert!(orig.resolve_for_profile(ext_key, &ext_work).is_none());
+        assert!(clean.resolve_for_profile(ext_key, &ext_work).is_none());
+
+        //    Saving External monitor's Original and Clean layouts keeps Laptop's layouts 100% untouched!
+        let mut ext_orig_live = DesktopLayout::default();
+        ext_orig_live.items.insert("微机原理".into(), IconPos { x: 400, y: 300 });
+        ext_orig_live.items.insert("git bash.lnk".into(), IconPos { x: 22, y: 882 });
+        let _ = apply_collect_layout_transition(
+            &prev_orig,
+            ext_key,
+            &ext_work,
+            Some(&ext_orig_live),
+            &["git bash.lnk".into()],
+            &mut orig,
+            &mut clean,
+        );
+        let mut ext_clean_items = std::collections::HashMap::new();
+        ext_clean_items.insert("微机原理".into(), IconPos { x: 1542, y: 797 });
+        clean.replace_profile(ext_key, ext_clean_items);
+
+        // Verify ALL FOUR quadrants (Laptop Original, Laptop Clean, External Original, External Clean) are 100% independent!
+        assert_eq!(
+            orig.resolve_for_profile(laptop_key, &laptop_work).unwrap().items.get("微机原理"),
+            Some(&IconPos { x: 1528, y: 803 })
+        );
+        assert_eq!(
+            clean.resolve_for_profile(laptop_key, &laptop_work).unwrap().items.get("微机原理"),
+            Some(&IconPos { x: 2200, y: 200 })
+        );
+        assert_eq!(
+            orig.resolve_for_profile(ext_key, &ext_work).unwrap().items.get("微机原理"),
+            Some(&IconPos { x: 400, y: 300 })
+        );
+        assert_eq!(
+            clean.resolve_for_profile(ext_key, &ext_work).unwrap().items.get("微机原理"),
+            Some(&IconPos { x: 1542, y: 797 })
+        );
+
+        // 4. Retrying collect while `restore_pending == true` MUST NOT overwrite Clean Desktop with half-restored icons!
+        let prev_partial = VaultState {
+            collected: true,
+            auto_collect_new: true,
+            restore_pending: true,
+            load_failed_io: false,
+        };
+        let mut half_restored_live = DesktopLayout::default();
+        half_restored_live.items.insert("微机原理".into(), IconPos { x: 228, y: 460 });
+        let restored_clean = apply_collect_layout_transition(
+            &prev_partial,
+            ext_key,
+            &ext_work,
+            Some(&half_restored_live),
+            &[],
+            &mut orig,
+            &mut clean,
+        );
+        assert_eq!(
+            restored_clean.unwrap().items.get("微机原理"),
+            Some(&IconPos { x: 1542, y: 797 }),
+            "partial-restore collect must restore saved Clean Desktop instead of overwriting it"
+        );
+        assert_eq!(
+            clean.resolve_for_profile(ext_key, &ext_work).unwrap().items.get("微机原理"),
+            Some(&IconPos { x: 1542, y: 797 })
+        );
     }
 }
