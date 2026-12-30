@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use windows::core::{Interface, VARIANT};
-use windows::Win32::Foundation::{LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{BOOL, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
 use windows::Win32::System::Com::{
     CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, IServiceProvider,
 };
@@ -241,10 +242,81 @@ fn count_matching(view: &IFolderView, folder: &IShellFolder, targets: &HashSet<S
     }
 }
 
+unsafe extern "system" fn collect_monitor_work_proc(
+    hmon: HMONITOR,
+    _hdc: HDC,
+    _rc: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    let list = &mut *(lparam.0 as *mut Vec<RECT>);
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+        let r = mi.rcWork;
+        if r.right > r.left && r.bottom > r.top {
+            list.push(r);
+        }
+    }
+    BOOL(1)
+}
+
+fn active_monitor_work_rects() -> Vec<RECT> {
+    let mut rects = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(collect_monitor_work_proc),
+            LPARAM(&mut rects as *mut Vec<RECT> as isize),
+        );
+    }
+    rects
+}
+
+/// Ensures a saved desktop icon coordinate stays visible when restoring onto a different display
+/// topology (e.g. external monitor only, lower resolution, or unplugged secondary monitor):
+/// - Leaves any coordinate already inside ANY active monitor's work area 100% untouched.
+/// - Clamps coordinates from disconnected/shrunk screens safely onto the nearest active monitor.
+pub fn clamp_icon_pos_to_monitors(pos: IconPos, work_rects: &[RECT]) -> IconPos {
+    if work_rects.is_empty() {
+        return pos;
+    }
+    // Preserve exact pixel coordinate whenever it already lies inside an active monitor work area.
+    for r in work_rects {
+        let max_x = (r.right - 24).max(r.left);
+        let max_y = (r.bottom - 24).max(r.top);
+        if pos.x >= r.left && pos.x <= max_x && pos.y >= r.top && pos.y <= max_y {
+            return pos;
+        }
+    }
+    // Otherwise clamp to the nearest active monitor work area with clean visual margins.
+    let mut best = pos;
+    let mut best_dist_sq = i64::MAX;
+    for r in work_rects {
+        let min_x = (r.left + 16).min(r.right - 1);
+        let max_x = (r.right - 64).max(min_x);
+        let min_y = (r.top + 16).min(r.bottom - 1);
+        let max_y = (r.bottom - 64).max(min_y);
+        let cx = pos.x.clamp(min_x, max_x);
+        let cy = pos.y.clamp(min_y, max_y);
+        let dx = (pos.x - cx) as i64;
+        let dy = (pos.y - cy) as i64;
+        let dist_sq = dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy));
+        if dist_sq < best_dist_sq {
+            best_dist_sq = dist_sq;
+            best = IconPos { x: cx, y: cy };
+        }
+    }
+    best
+}
+
 fn apply_positions_once(layout: &DesktopLayout, only_keys: Option<&HashSet<String>>) {
     let Some((_, view, folder)) = get_desktop_views() else {
         return;
     };
+    let work_rects = active_monitor_work_rects();
     unsafe {
         // Respect Windows Auto-Arrange if enabled
         if let Ok(v2) = view.cast::<IFolderView2>() {
@@ -269,9 +341,13 @@ fn apply_positions_once(layout: &DesktopLayout, only_keys: Option<&HashSet<Strin
                         let allowed = only_keys.map(|s| s.contains(&key)).unwrap_or(true);
                         if allowed {
                             if let Some(pos) = layout.items.get(&key) {
+                                let safe_pos = clamp_icon_pos_to_monitors(*pos, &work_rects);
                                 owned_pidls.push(pidl);
                                 const_pidls.push(pidl as *const ITEMIDLIST);
-                                points.push(POINT { x: pos.x, y: pos.y });
+                                points.push(POINT {
+                                    x: safe_pos.x,
+                                    y: safe_pos.y,
+                                });
                                 continue;
                             }
                         }
@@ -293,5 +369,35 @@ fn apply_positions_once(layout: &DesktopLayout, only_keys: Option<&HashSet<Strin
         for pidl in owned_pidls {
             CoTaskMemFree(Some(pidl as *const _));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_icon_pos_preserves_in_bounds_and_clamps_disconnected_monitor_coords() {
+        let external_1080p = [RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        }];
+        // In-bounds icon stays pixel-identical
+        let ok = IconPos { x: 263, y: 425 };
+        assert_eq!(clamp_icon_pos_to_monitors(ok, &external_1080p), ok);
+
+        // Coordinate saved on a taller 2560x1600 screen (y=1350) clamps cleanly inside 1080p external screen
+        let clamped = clamp_icon_pos_to_monitors(IconPos { x: 2200, y: 1350 }, &external_1080p);
+        assert_eq!(clamped, IconPos { x: 1856, y: 976 });
+
+        // Extended dual monitor with left secondary screen (negative X) keeps negative X untouched!
+        let dual = [
+            RECT { left: 0, top: 0, right: 1920, bottom: 1040 },
+            RECT { left: -1920, top: 0, right: 0, bottom: 1040 },
+        ];
+        let on_left = IconPos { x: -400, y: 200 };
+        assert_eq!(clamp_icon_pos_to_monitors(on_left, &dual), on_left);
     }
 }

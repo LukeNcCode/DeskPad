@@ -242,8 +242,12 @@ enum ShellAction {
 }
 
 fn desktop_menu_action() -> ShellAction {
-    if !is_vault_collected() {
+    let (collected, restore_pending) = read_vault_flags();
+    if !collected {
         return ShellAction::CollectAll;
+    }
+    if restore_pending {
+        return ShellAction::RestoreAll;
     }
     if has_uncollected_desktop_apps() {
         ShellAction::CollectNew
@@ -252,17 +256,21 @@ fn desktop_menu_action() -> ShellAction {
     }
 }
 
-fn is_vault_collected() -> bool {
+fn read_vault_flags() -> (bool, bool) {
     let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") else {
-        return false;
+        return (false, false);
     };
     let state_file = PathBuf::from(local_app_data)
         .join("DeskPad")
         .join("vault_state.json");
     if let Ok(content) = std::fs::read_to_string(state_file) {
-        return content.contains("\"collected\": true") || content.contains("\"collected\":true");
+        let collected =
+            content.contains("\"collected\": true") || content.contains("\"collected\":true");
+        let restore_pending = content.contains("\"restore_pending\": true")
+            || content.contains("\"restore_pending\":true");
+        return (collected, restore_pending);
     }
-    false
+    (false, false)
 }
 
 fn lnk_points_to_directory(lnk_path: &std::path::Path) -> bool {

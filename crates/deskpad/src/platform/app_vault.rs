@@ -3,10 +3,15 @@ use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+};
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM, MOVEFILE_COPY_ALLOWED, MOVEFILE_REPLACE_EXISTING,
     MOVEFILE_WRITE_THROUGH, MOVE_FILE_FLAGS, MoveFileExW,
@@ -29,6 +34,11 @@ pub struct VaultState {
     /// into DeskPad's Launchpad vault so Desktop stays clean like macOS.
     #[serde(default = "default_true")]
     pub auto_collect_new: bool,
+    /// True when a restore operation completed only partially (e.g. a locked file remained in Vault).
+    /// Suppresses `auto_collect_new_user_shortcuts()` even across restarts so already-restored icons
+    /// are NEVER re-collected back into the Vault while waiting for a retry.
+    #[serde(default)]
+    pub restore_pending: bool,
     #[serde(skip)]
     pub load_failed_io: bool,
 }
@@ -42,8 +52,64 @@ impl Default for VaultState {
         Self {
             collected: false,
             auto_collect_new: true,
+            restore_pending: false,
             load_failed_io: false,
         }
+    }
+}
+
+/// Process-wide serializer & suppression state preventing directory-watcher `auto_collect_new`
+/// from racing with in-flight `restore_desktop_apps()` / `collect_desktop_apps()` operations.
+static VAULT_OP_MUTEX: Mutex<()> = Mutex::new(());
+static VAULT_OP_ACTIVE: AtomicBool = AtomicBool::new(false);
+static AUTO_COLLECT_SUPPRESS_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+fn monotonic_ms() -> u64 {
+    MONO_EPOCH
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis()
+        .min(u64::MAX as u128) as u64
+}
+
+fn extend_auto_collect_suppression(duration_ms: u64) {
+    let target = monotonic_ms().saturating_add(duration_ms);
+    let _ = AUTO_COLLECT_SUPPRESS_UNTIL_MS.fetch_max(target, Ordering::SeqCst);
+}
+
+/// Returns `true` while an explicit collect/restore is executing or during the post-operation
+/// directory-watcher cooldown window, preventing `WM_DESKPAD_REFRESH` from re-collecting icons
+/// that were just restored to the Desktop.
+pub fn is_auto_collect_suppressed() -> bool {
+    VAULT_OP_ACTIVE.load(Ordering::Acquire)
+        || monotonic_ms() < AUTO_COLLECT_SUPPRESS_UNTIL_MS.load(Ordering::Acquire)
+}
+
+struct VaultOpGuard {
+    _lock: MutexGuard<'static, ()>,
+    suppress_after_ms: u64,
+}
+
+impl VaultOpGuard {
+    fn enter(suppress_after_ms: u64) -> Self {
+        let lock = VAULT_OP_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        VAULT_OP_ACTIVE.store(true, Ordering::SeqCst);
+        Self {
+            _lock: lock,
+            suppress_after_ms,
+        }
+    }
+}
+
+impl Drop for VaultOpGuard {
+    fn drop(&mut self) {
+        if self.suppress_after_ms > 0 {
+            extend_auto_collect_suppression(self.suppress_after_ms);
+        }
+        VAULT_OP_ACTIVE.store(false, Ordering::SeqCst);
     }
 }
 
@@ -235,6 +301,7 @@ fn is_public_desktop_dir(dir: &Path) -> bool {
 /// 3. Restores Snapshot #2 (`clean_layout.json`) so folders/documents/system icons glide into their
 ///    independent Clean Desktop arrangement!
 pub fn collect_desktop_apps() -> VaultState {
+    let _vault_guard = VaultOpGuard::enter(800);
     ensure_vault_dirs();
     desktop_icons::set_desktop_icons_visible(true);
 
@@ -261,6 +328,7 @@ pub fn collect_desktop_apps() -> VaultState {
 
     let mut state = VaultState::load();
     state.collected = true;
+    state.restore_pending = false;
     state.save();
 
     // 4. Switch desktop icons to Snapshot #2 (`clean_layout.json`), or initialize it on first switch!
@@ -284,8 +352,18 @@ pub fn collect_desktop_apps() -> VaultState {
 /// `DeskPadAutoStart`), ALSO silently collects new `Public\Desktop` shortcuts into `Vault\public\`
 /// with ZERO UAC prompts so upgrading installers never leave duplicate icons behind!
 pub fn auto_collect_new_user_shortcuts() -> bool {
+    // Never race with an active collect/restore operation or its trailing watcher notifications!
+    if is_auto_collect_suppressed() {
+        return false;
+    }
+    let Ok(_lock) = VAULT_OP_MUTEX.try_lock() else {
+        return false;
+    };
+    if is_auto_collect_suppressed() {
+        return false;
+    }
     let state = VaultState::load();
-    if !state.collected || !state.auto_collect_new {
+    if !state.collected || !state.auto_collect_new || state.restore_pending {
         return false;
     }
     let user_desktop = desktop_icons::get_user_desktop_path();
@@ -334,13 +412,16 @@ pub fn auto_collect_new_user_shortcuts() -> bool {
 /// 3. Restores FULL Snapshot #1 (`original_layout.json`) — repositioning BOTH restored app shortcuts
 ///    AND all real folders/documents/system icons back to their exact Original Desktop coordinates!
 pub fn restore_desktop_apps() -> VaultState {
+    // Hold process-wide vault lock & suppress directory-watcher auto-collect for 2.5s after completion
+    // so restored shortcuts are NEVER sucked right back into the Vault mid-restore!
+    let _vault_guard = VaultOpGuard::enter(2500);
     ensure_vault_dirs();
     desktop_icons::set_desktop_icons_visible(true);
 
     let prev_state = VaultState::load();
 
     // 1. Save Clean Desktop snapshot BEFORE switching back to Original Desktop!
-    if prev_state.collected {
+    if prev_state.collected && !prev_state.restore_pending {
         if let Some(live_clean) = layout_store::capture_desktop_layout() {
             live_clean.save(&clean_layout_path());
         }
@@ -379,12 +460,14 @@ pub fn restore_desktop_apps() -> VaultState {
     let mut state = VaultState::load();
     if !remaining_user && !remaining_pub {
         state.collected = false;
+        state.restore_pending = false;
     } else {
         state.collected = true;
+        state.restore_pending = true;
         crate::core::logger::log_warn(
             "vault",
             &format!(
-                "partial restore: remaining items still in vault (user={}, public={}); keeping collected=true for retry",
+                "partial restore: remaining items still in vault (user={}, public={}); keeping collected=true & restore_pending=true for retry",
                 remaining_user, remaining_pub
             ),
         );
@@ -405,6 +488,7 @@ fn restore_vault_dirs_for_test(
     public_desktop: &Path,
     state_file: &Path,
 ) -> VaultState {
+    let _vault_guard = VaultOpGuard::enter(2500);
     let _ = move_matching_entries(vault_user, user_desktop, false, false);
     let _ = move_matching_entries(vault_public, public_desktop, false, false);
     let mut state: VaultState = match persistence::load_json_with_backup(state_file) {
@@ -414,6 +498,7 @@ fn restore_vault_dirs_for_test(
     let still_has_items =
         has_any_entries_or_unreadable(vault_user) || has_any_entries_or_unreadable(vault_public);
     state.collected = still_has_items;
+    state.restore_pending = still_has_items;
     let _ = persistence::atomic_write_json(state_file, &state, true);
     state
 }
@@ -1160,33 +1245,56 @@ fn move_single_file_with_mode(
         MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH
     };
 
+    // Bounded backoff retries for transient Explorer/AV/monitor-refresh sharing locks (err 32/33),
+    // while failing immediately on ERROR_ACCESS_DENIED (5) so Public Desktop UAC fallback stays instant.
+    const TRANSIENT_RETRY_MS: [u64; 4] = [25, 60, 120, 220];
+
     unsafe {
-        if MoveFileExW(PCWSTR(src_w.as_ptr()), PCWSTR(dst_w.as_ptr()), primary_flags).is_ok() {
-            if dst_is_public {
-                reset_inherited_dacl(&dst);
+        let mut last_err = 0u32;
+        for attempt in 0..=TRANSIENT_RETRY_MS.len() {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(TRANSIENT_RETRY_MS[attempt - 1]));
+                if !src.exists() && dst.exists() {
+                    return Ok(final_name);
+                }
             }
-            if prefer_src_on_duplicate {
-                remove_vault_same_app_duplicates(&dst, dst_dir);
-            } else {
-                remove_same_app_duplicates_in_dir(&dst, dst_dir);
+            if MoveFileExW(PCWSTR(src_w.as_ptr()), PCWSTR(dst_w.as_ptr()), primary_flags).is_ok() {
+                if dst_is_public {
+                    reset_inherited_dacl(&dst);
+                }
+                if prefer_src_on_duplicate {
+                    remove_vault_same_app_duplicates(&dst, dst_dir);
+                } else {
+                    remove_same_app_duplicates_in_dir(&dst, dst_dir);
+                }
+                return Ok(final_name);
             }
-            return Ok(final_name);
+            let err = windows::Win32::Foundation::GetLastError().0;
+            last_err = err;
+            if err == ERROR_ACCESS_DENIED.0 {
+                return Err(err);
+            }
+            if err == ERROR_SHARING_VIOLATION.0 || err == ERROR_LOCK_VIOLATION.0 {
+                continue;
+            }
+            if MoveFileExW(PCWSTR(src_w.as_ptr()), PCWSTR(dst_w.as_ptr()), fallback_flags).is_ok() {
+                if dst_is_public {
+                    reset_inherited_dacl(&dst);
+                }
+                if prefer_src_on_duplicate {
+                    remove_vault_same_app_duplicates(&dst, dst_dir);
+                } else {
+                    remove_same_app_duplicates_in_dir(&dst, dst_dir);
+                }
+                return Ok(final_name);
+            }
+            let fb_err = windows::Win32::Foundation::GetLastError().0;
+            last_err = fb_err;
+            if fb_err != ERROR_SHARING_VIOLATION.0 && fb_err != ERROR_LOCK_VIOLATION.0 {
+                return Err(fb_err);
+            }
         }
-        let err = windows::Win32::Foundation::GetLastError().0;
-        if err != ERROR_ACCESS_DENIED.0
-            && MoveFileExW(PCWSTR(src_w.as_ptr()), PCWSTR(dst_w.as_ptr()), fallback_flags).is_ok()
-        {
-            if dst_is_public {
-                reset_inherited_dacl(&dst);
-            }
-            if prefer_src_on_duplicate {
-                remove_vault_same_app_duplicates(&dst, dst_dir);
-            } else {
-                remove_same_app_duplicates_in_dir(&dst, dst_dir);
-            }
-            return Ok(final_name);
-        }
-        Err(err)
+        Err(last_err)
     }
 }
 
@@ -1459,6 +1567,7 @@ mod tests {
         let initial = VaultState {
             collected: true,
             auto_collect_new: false,
+            restore_pending: false,
             load_failed_io: false,
         };
         persistence::atomic_write_json(&state_file, &initial, true).unwrap();
@@ -1480,15 +1589,77 @@ mod tests {
         assert!(d_user.join("site_a.url").exists(), "unlocked file should be restored");
         assert!(url_b.exists(), "locked file stays in vault");
         assert!(
-            after_partial.collected,
-            "collected MUST stay true when files remain in vault after partial restore!"
+            after_partial.collected && after_partial.restore_pending,
+            "collected & restore_pending MUST stay true when files remain in vault after partial restore!"
         );
 
         drop(lock);
         let after_retry = restore_vault_dirs_for_test(&v_user, &v_pub, &d_user, &d_pub, &state_file);
         assert!(d_user.join("site_b.url").exists(), "remaining file restored on retry");
         assert!(!url_b.exists());
-        assert!(!after_retry.collected, "collected becomes false once vault is completely empty");
+        assert!(!after_retry.collected && !after_retry.restore_pending, "collected & restore_pending clear once vault is empty");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn auto_collect_is_suppressed_during_active_restore_and_transient_sharing_lock_recovers() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "deskpad_vault_race_retry_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let src_dir = base.join("vault");
+        let dst_dir = base.join("desktop");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+
+        // 1. Holding VaultOpGuard MUST suppress `is_auto_collect_suppressed()` AND keep suppressing during cooldown
+        AUTO_COLLECT_SUPPRESS_UNTIL_MS.store(0, Ordering::SeqCst);
+        assert!(!is_auto_collect_suppressed());
+        {
+            let _guard = VaultOpGuard::enter(300);
+            assert!(
+                is_auto_collect_suppressed(),
+                "auto_collect MUST be suppressed while VaultOpGuard is active"
+            );
+            assert!(
+                VAULT_OP_MUTEX.try_lock().is_err(),
+                "auto_collect non-blocking try_lock MUST yield while restore/collect holds VAULT_OP_MUTEX"
+            );
+        }
+        assert!(
+            is_auto_collect_suppressed(),
+            "post-restore cooldown MUST keep suppressing delayed WM_DESKPAD_REFRESH watcher bursts"
+        );
+        // Reset global suppression window cleanly so sibling tests aren't affected
+        AUTO_COLLECT_SUPPRESS_UNTIL_MS.store(0, Ordering::SeqCst);
+
+        // 2. Transient ERROR_SHARING_VIOLATION (32) held for 65ms MUST succeed cleanly via backoff retry!
+        let locked_file = src_dir.join("ExternalApp.url");
+        fs::write(&locked_file, "[InternetShortcut]\r\nURL=https://deskpad.example/\r\n").unwrap();
+        let holder = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&locked_file)
+            .unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(65));
+            drop(holder);
+        });
+
+        let moved = move_single_file_with_mode(&locked_file, &dst_dir, false);
+        releaser.join().unwrap();
+        assert_eq!(
+            moved,
+            Ok("ExternalApp.url".to_string()),
+            "transient sharing violation (err=32) must recover automatically on retry"
+        );
+        assert!(dst_dir.join("ExternalApp.url").exists());
+        assert!(!locked_file.exists());
 
         let _ = fs::remove_dir_all(&base);
     }
