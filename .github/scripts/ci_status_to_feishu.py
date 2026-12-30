@@ -19,6 +19,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from issue_sanitizer import evaluate_issue_risk  # noqa: E402
 from issue_to_feishu import _send_via_feishu_app  # noqa: E402
+from prepare_release import is_pure_release_sync_pr  # noqa: E402
 
 _OUTCOME_ICONS = {
     "success": "✅",
@@ -240,13 +241,27 @@ def main() -> int:
     step_outcomes = [(k, v) for k, v in step_outcomes if v]
     overall_ok = bool(step_outcomes) and all(v == "success" for _, v in step_outcomes)
 
+    head_ref = str(head.get("ref", ""))
+    base_ref = str(base.get("ref", "main"))
+    if overall_ok and is_pure_release_sync_pr(
+        author=author,
+        head_ref=head_ref,
+        base_ref=base_ref,
+        changed_files=None,
+    ):
+        print(
+            f"PR #{pr_number} is a pure release version-sync PR with green CI (auto-merging); "
+            "skipping Feishu green merge card."
+        )
+        return 0
+
     card = build_ci_completion_card(
         repo=repo,
         pr_number=pr_number,
         title=clean_title,
         author=author,
-        head_ref=str(head.get("ref", "")),
-        base_ref=str(base.get("ref", "main")),
+        head_ref=head_ref,
+        base_ref=base_ref,
         head_sha=head_sha,
         pr_url=str(pr.get("html_url") or f"https://github.com/{repo}/pull/{pr_number}"),
         run_url=run_url,

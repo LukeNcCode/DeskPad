@@ -20,6 +20,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from issue_sanitizer import RiskReport, evaluate_issue_risk  # noqa: E402
 from issue_to_feishu import _send_via_feishu_app, _send_via_webhook  # noqa: E402
+from prepare_release import is_pure_release_sync_pr  # noqa: E402
 
 
 def _preview_pr_body(clean_body: str, max_chars: int = 1800) -> str:
@@ -249,6 +250,25 @@ def main() -> int:
     author = str(user.get("login", "unknown"))
     head = pr.get("head") or {}
     base = pr.get("base") or {}
+    head_ref = str(head.get("ref", ""))
+    base_ref = str(base.get("ref", "main"))
+    changed_file_paths = [
+        str(f.get("filename", "")).strip()
+        for f in changed_files
+        if isinstance(f, dict) and str(f.get("filename", "")).strip()
+    ]
+    if not dispatch_pr and is_pure_release_sync_pr(
+        author=author,
+        head_ref=head_ref,
+        base_ref=base_ref,
+        changed_files=changed_file_paths,
+    ):
+        print(
+            f"PR #{pr_number} is a pure release version-sync PR (auto-merges after CI); "
+            "skipping Feishu review card."
+        )
+        return 0
+
     clean_title, clean_body, risk = evaluate_issue_risk(
         raw_title=pr.get("title"),
         raw_body=pr.get("body"),

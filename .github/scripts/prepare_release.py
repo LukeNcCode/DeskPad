@@ -25,6 +25,18 @@ from typing import Any
 SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
 CONVENTIONAL_RE = re.compile(r"^([a-zA-Z]+)(?:\(([^)]+)\))?(!)?:\s*(.+)$")
 INTERNAL_SCOPES = frozenset({"workflow", "ci", "release", "ops"})
+RELEASE_SYNC_BRANCH_RE = re.compile(r"^chore/release-version-v\d+\.\d+\.\d+$")
+RELEASE_SYNC_BOT_LOGINS = frozenset({"deskpad-reviewer[bot]", "app/deskpad-reviewer"})
+ALLOWED_RELEASE_SYNC_FILES = frozenset(
+    {
+        "crates/deskpad/Cargo.toml",
+        "Cargo.lock",
+        "packaging/DeskPad.iss",
+        "packaging/AppxManifest.xml",
+        "README.md",
+        "docs/ARCHITECTURE.md",
+    }
+)
 UTF8_BOM = b"\xef\xbb\xbf"
 _HEX64_RE = re.compile(r"\b[0-9a-fA-F]{64}\b")
 _INSTALLER_REF_RE = re.compile(r"DeskPad-Setup-[^\s`\"']+\.exe", re.IGNORECASE)
@@ -709,6 +721,61 @@ def parse_release_event_payload(event_obj: dict[str, Any], default_repo: str = "
     }
 
 
+def is_pure_release_sync_pr(
+    *,
+    author: str,
+    head_ref: str,
+    base_ref: str,
+    changed_files: list[str] | None = None,
+) -> bool:
+    """Returns True iff a PR is strictly an automated release version-sync PR from `deskpad-reviewer[bot]`.
+
+    When `changed_files` is provided, requires a non-empty list where EVERY modified file belongs to
+    `ALLOWED_RELEASE_SYNC_FILES` so code/workflow edits can never be auto-approved or auto-merged.
+    """
+    if str(author or "").strip().lower() not in RELEASE_SYNC_BOT_LOGINS:
+        return False
+    if not RELEASE_SYNC_BRANCH_RE.match(str(head_ref or "").strip()):
+        return False
+    if str(base_ref or "").strip() != "main":
+        return False
+    if changed_files is not None:
+        normalized = [
+            str(f or "").strip().replace("\\", "/")
+            for f in changed_files
+            if str(f or "").strip()
+        ]
+        if not normalized or any(f not in ALLOWED_RELEASE_SYNC_FILES for f in normalized):
+            return False
+    return True
+
+
+def is_pure_release_sync_pr_from_gh_view(pr_obj: dict[str, Any]) -> bool:
+    """Validates a `gh pr view --json author,headRefName,baseRefName,files` payload."""
+    if not isinstance(pr_obj, dict):
+        return False
+    author_obj = pr_obj.get("author")
+    if isinstance(author_obj, dict):
+        author = str(author_obj.get("login") or "")
+    else:
+        author = str(author_obj or "")
+    head_ref = str(pr_obj.get("headRefName") or "")
+    base_ref = str(pr_obj.get("baseRefName") or "")
+    raw_files = pr_obj.get("files")
+    if not isinstance(raw_files, list):
+        return False
+    changed_files = [
+        str((item.get("path") or item.get("filename") or "") if isinstance(item, dict) else item)
+        for item in raw_files
+    ]
+    return is_pure_release_sync_pr(
+        author=author,
+        head_ref=head_ref,
+        base_ref=base_ref,
+        changed_files=changed_files,
+    )
+
+
 def build_sync_pr_signature(secret: str, timestamp: int, raw_body: str) -> str:
     """Computes lowercase hex HMAC-SHA256(secret, `${timestamp}.${raw_body}`) matching Cloudflare Hub."""
     sec = str(secret or "").strip()
@@ -770,7 +837,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="DeskPad automated release helper.")
     parser.add_argument(
         "--mode",
-        choices=("plan", "notes", "notify", "notify-event", "open-sync-pr"),
+        choices=("plan", "notes", "notify", "notify-event", "open-sync-pr", "check-sync-pr"),
         required=True,
     )
     parser.add_argument("--repo-root", type=Path, default=Path.cwd())
@@ -793,6 +860,8 @@ def main() -> int:
     parser.add_argument("--base", default="main")
     parser.add_argument("--title", default="")
     parser.add_argument("--body-file", type=Path, default=None)
+    parser.add_argument("--out-json", type=Path, default=None)
+    parser.add_argument("--pr-json", type=Path, default=None)
     parser.add_argument("--hub-url", default=os.environ.get("DESKPAD_HUB_URL", "https://feishu.2014288.xyz"))
     args = parser.parse_args()
 
@@ -909,9 +978,21 @@ def main() -> int:
             hub_url=args.hub_url,
             feishu_app_secret=secret,
         )
+        if args.out_json:
+            args.out_json.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
         action_word = "Created" if res.get("created") else "Reused existing"
         print(f"{action_word} version-sync PR via GitHub App: #{res.get('pr_number')} {res.get('html_url')}")
         return 0
+
+    if args.mode == "check-sync-pr":
+        if not args.pr_json or not args.pr_json.is_file():
+            raise SystemExit("--pr-json is required for --mode check-sync-pr")
+        pr_obj = json.loads(args.pr_json.read_text(encoding="utf-8"))
+        if is_pure_release_sync_pr_from_gh_view(pr_obj):
+            print("Verified pure release version-sync PR.")
+            return 0
+        print("PR does not match strict pure release version-sync allowlist.", file=sys.stderr)
+        return 2
 
     return 1
 

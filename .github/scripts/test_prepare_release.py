@@ -506,6 +506,95 @@ class TestPrepareRelease(unittest.TestCase):
         with self.assertRaises(ValueError):
             pr.build_sync_pr_signature("", 1700000000, "{}")
 
+    def test_pure_release_sync_pr_strict_allowlist_and_auto_merge_workflow_invariants(self) -> None:
+        # Valid pure version-sync PR by deskpad-reviewer[bot]
+        self.assertTrue(
+            pr.is_pure_release_sync_pr(
+                author="deskpad-reviewer[bot]",
+                head_ref="chore/release-version-v4.12.0",
+                base_ref="main",
+                changed_files=[
+                    "crates/deskpad/Cargo.toml",
+                    "Cargo.lock",
+                    "packaging/DeskPad.iss",
+                    "packaging/AppxManifest.xml",
+                    "README.md",
+                    "docs/ARCHITECTURE.md",
+                ],
+            )
+        )
+        # gh pr view payload format (`app/deskpad-reviewer` + `{path: ...}`)
+        self.assertTrue(
+            pr.is_pure_release_sync_pr_from_gh_view(
+                {
+                    "author": {"login": "app/deskpad-reviewer"},
+                    "headRefName": "chore/release-version-v4.12.1",
+                    "baseRefName": "main",
+                    "files": [
+                        {"path": "crates/deskpad/Cargo.toml"},
+                        {"path": "packaging/DeskPad.iss"},
+                    ],
+                }
+            )
+        )
+        # Rejects wrong author, wrong branch, wrong base, empty files, or ANY non-metadata file!
+        self.assertFalse(
+            pr.is_pure_release_sync_pr(
+                author="LukeNcCode",
+                head_ref="chore/release-version-v4.12.0",
+                base_ref="main",
+                changed_files=["README.md"],
+            )
+        )
+        self.assertFalse(
+            pr.is_pure_release_sync_pr(
+                author="deskpad-reviewer[bot]",
+                head_ref="fix/something",
+                base_ref="main",
+                changed_files=["README.md"],
+            )
+        )
+        self.assertFalse(
+            pr.is_pure_release_sync_pr(
+                author="deskpad-reviewer[bot]",
+                head_ref="chore/release-version-v4.12.0",
+                base_ref="develop",
+                changed_files=["README.md"],
+            )
+        )
+        self.assertFalse(
+            pr.is_pure_release_sync_pr(
+                author="deskpad-reviewer[bot]",
+                head_ref="chore/release-version-v4.12.0",
+                base_ref="main",
+                changed_files=[],
+            )
+        )
+        self.assertFalse(
+            pr.is_pure_release_sync_pr(
+                author="deskpad-reviewer[bot]",
+                head_ref="chore/release-version-v4.12.0",
+                base_ref="main",
+                changed_files=["README.md", "crates/deskpad/src/main.rs"],
+            )
+        )
+        self.assertFalse(
+            pr.is_pure_release_sync_pr(
+                author="deskpad-reviewer[bot]",
+                head_ref="chore/release-version-v4.12.0",
+                base_ref="main",
+                changed_files=[".github/workflows/release.yml"],
+            )
+        )
+
+        # Verify release.yml enforces check-sync-pr BEFORE auto-approving and enabling --auto --squash
+        wf_text = (SCRIPT_DIR.parent / "workflows" / "release.yml").read_text(encoding="utf-8")
+        check_idx = wf_text.index("--mode check-sync-pr")
+        approve_idx = wf_text.index('"--approve",')
+        auto_idx = wf_text.index('"--auto",')
+        self.assertLess(check_idx, approve_idx)
+        self.assertLess(approve_idx, auto_idx)
+
 
 if __name__ == "__main__":
     unittest.main()
