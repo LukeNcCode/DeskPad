@@ -1082,6 +1082,7 @@ impl TrayProxyInner {
                             pkt.guid,
                             pre_exe_path.as_deref(),
                             &pre_proc_lower,
+                            target_hwnd_live,
                         )
                     })
                     .unwrap_or(TrackedIconSnapshot {
@@ -1138,7 +1139,7 @@ impl TrayProxyInner {
                     if fwd_sent {
                         self.clear_explorer_timeout();
                     } else if self.is_valid_explorer_tray(tray) {
-                        self.record_explorer_timeout(now);
+                        self.record_explorer_timeout(Instant::now());
                     }
                 }
             }
@@ -1206,7 +1207,7 @@ impl TrayProxyInner {
                                 explorer_accepted = true;
                             }
                         } else if self.is_valid_explorer_tray(tray) {
-                            self.record_explorer_timeout(now);
+                            self.record_explorer_timeout(Instant::now());
                         }
                     }
                 }
@@ -1241,15 +1242,17 @@ impl TrayProxyInner {
                             &pre_proc_lower,
                             snap.guid_conflict,
                         );
-                        if (!snap.already_tracked && can_adopt)
-                            || (snap.already_tracked
-                                && (self.is_self_broadcast_active()
-                                    || !fwd_sent
-                                    || snap.was_locally_hosted
-                                    || (snap.needs_full_add && can_adopt)))
-                        {
+                        let (reply_one, adopt_here) = classify_rejected_nim_add(
+                            snap.already_tracked,
+                            snap.was_locally_hosted,
+                            snap.needs_full_add,
+                            fwd_sent,
+                            self.is_self_broadcast_active(),
+                            can_adopt,
+                        );
+                        if reply_one {
                             fwd_res = 1;
-                            adopted_locally = true;
+                            adopted_locally = adopt_here;
                         }
                     }
                     NIM_MODIFY | NIM_SETVERSION | NIM_DELETE => {
@@ -1263,8 +1266,11 @@ impl TrayProxyInner {
             }
 
             // Never commit a rejected `NIM_ADD` (`fwd_res == 0`) into `TrayStore` (eliminates
-            // ghost icon flash / resize jitter for dead/excluded/duplicate rejected additions).
-            if should_commit_tray_packet(pkt.nim, fwd_res) {
+            // ghost icon flash / resize jitter for dead/excluded/duplicate rejected additions),
+            // and never apply a cross-EXE GUID conflict that Explorer did not accept.
+            if !(snap.guid_conflict && !explorer_accepted)
+                && should_commit_tray_packet(pkt.nim, fwd_res)
+            {
                 self.apply_tray_packet_with_context(
                     pkt,
                     pre_extracted,
@@ -1287,6 +1293,7 @@ impl TrayProxyInner {
         guid: Option<GUID>,
         incoming_exe: Option<&Path>,
         incoming_proc: &str,
+        incoming_hwnd_live: bool,
     ) -> TrackedIconSnapshot {
         let Ok(st) = self.store.lock() else {
             return TrackedIconSnapshot {
@@ -1316,13 +1323,15 @@ impl TrayProxyInner {
         if let Some(g) = guid {
             if let Some((&k, it)) = st.items.iter().find(|(_, it)| it.guid == Some(g)) {
                 let existing_live = unsafe { IsWindow(it.target_hwnd).as_bool() };
-                let conflict = is_guid_conflict_with_existing(
-                    it.exe_path.as_deref(),
-                    &it.proc_name,
-                    existing_live,
-                    incoming_exe,
-                    incoming_proc,
-                );
+                let conflict = !target_hwnd.is_invalid()
+                    && is_guid_conflict_with_existing(
+                        it.exe_path.as_deref(),
+                        &it.proc_name,
+                        existing_live,
+                        incoming_exe,
+                        incoming_proc,
+                        incoming_hwnd_live,
+                    );
                 let needs_add = it.callback_msg == 0 || it.pixels.is_none();
                 return TrackedIconSnapshot {
                     already_tracked: !conflict,
@@ -1445,6 +1454,31 @@ impl TrayProxyInner {
                 None
             };
 
+            // Enforce GUID ownership across ALL mutating operations (`NIM_ADD` / `NIM_MODIFY` /
+            // `NIM_DELETE` / `NIM_SETVERSION`) whenever a non-NULL incoming HWND targets an
+            // existing entry by `guidItem`. Legal `hWnd == NULL` GUID-only operations stay allowed.
+            if matches!(pkt.nim, NIM_DELETE | NIM_SETVERSION | NIM_ADD | NIM_MODIFY) {
+                if let Some(old_k) = guid_matched_key {
+                    if !pkt.target_hwnd.is_invalid() && old_k != incoming_key {
+                        if let Some(existing) = st.items.get(&old_k) {
+                            let existing_live =
+                                unsafe { IsWindow(existing.target_hwnd).as_bool() };
+                            let incoming_live = unsafe { IsWindow(pkt.target_hwnd).as_bool() };
+                            if is_guid_conflict_with_existing(
+                                existing.exe_path.as_deref(),
+                                &existing.proc_name,
+                                existing_live,
+                                exe_path.as_deref(),
+                                &proc_lower,
+                                incoming_live,
+                            ) {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+
             match pkt.nim {
                 NIM_DELETE => {
                     let del_key = guid_matched_key.unwrap_or(incoming_key);
@@ -1480,19 +1514,6 @@ impl TrayProxyInner {
                     // ownership matches (never let a different executable hijack a GUID!).
                     let key = if let Some(old_k) = guid_matched_key {
                         if !pkt.target_hwnd.is_invalid() && old_k != incoming_key {
-                            if let Some(existing) = st.items.get(&old_k) {
-                                let existing_live =
-                                    unsafe { IsWindow(existing.target_hwnd).as_bool() };
-                                if is_guid_conflict_with_existing(
-                                    existing.exe_path.as_deref(),
-                                    &existing.proc_name,
-                                    existing_live,
-                                    exe_path.as_deref(),
-                                    &proc_lower,
-                                ) {
-                                    return;
-                                }
-                            }
                             if let Some(mut migrated) = st.items.remove(&old_k) {
                                 migrated.id = incoming_key;
                                 migrated.target_hwnd = pkt.target_hwnd;
@@ -1865,7 +1886,7 @@ impl TrayProxyInner {
             if sent {
                 self.clear_explorer_timeout();
             } else if self.is_valid_explorer_tray(tray) {
-                self.record_explorer_timeout(now);
+                self.record_explorer_timeout(Instant::now());
             }
             LRESULT(fwd_res as isize)
         }
@@ -1964,6 +1985,7 @@ fn is_guid_conflict_with_existing(
     existing_hwnd_live: bool,
     incoming_exe: Option<&Path>,
     incoming_proc: &str,
+    incoming_hwnd_live: bool,
 ) -> bool {
     if let (Some(ex), Some(inc)) = (existing_exe, incoming_exe) {
         let ex_s = ex.to_string_lossy().to_ascii_lowercase();
@@ -1983,7 +2005,41 @@ fn is_guid_conflict_with_existing(
     if !ex_p.is_empty() && !inc_p.is_empty() && !ex_p.eq_ignore_ascii_case(inc_p) {
         return true;
     }
+    // Conservatively block GUID takeover when the existing icon belongs to a live window with
+    // a known executable/process name and a live non-NULL incoming window lacks identity
+    // (e.g. `OpenProcess` denied on an elevated/protected process).
+    if existing_hwnd_live
+        && incoming_hwnd_live
+        && (existing_exe.is_some() || !ex_p.is_empty())
+        && incoming_exe.is_none()
+        && inc_p.is_empty()
+    {
+        return true;
+    }
     false
+}
+
+/// Evaluates how to handle a `NIM_ADD` packet that Explorer returned `0` for (or did not receive).
+/// Returns `(should_reply_one, adopted_locally)`.
+///
+/// During DeskPad's startup `TaskbarCreated` discovery broadcast, healthy Explorer returns `0`
+/// for icons it already holds: reply `1` so the app keeps its icon, without marking it
+/// `locally_hosted` unless Explorer was unreachable or the icon needs local adoption/hosting.
+#[inline]
+fn classify_rejected_nim_add(
+    already_tracked: bool,
+    was_locally_hosted: bool,
+    needs_full_add: bool,
+    fwd_sent: bool,
+    self_broadcast_active: bool,
+    can_adopt: bool,
+) -> (bool, bool) {
+    let adopt_untracked = !already_tracked && can_adopt;
+    let adopt_tracked =
+        already_tracked && (!fwd_sent || was_locally_hosted || (needs_full_add && can_adopt));
+    let adopt_locally = adopt_untracked || adopt_tracked;
+    let reply_one = adopt_locally || (already_tracked && self_broadcast_active);
+    (reply_one, adopt_locally)
 }
 
 /// Returns `true` when a rejected `NIM_ADD` should probe real Explorer with `NIM_MODIFY` first
@@ -2760,6 +2816,37 @@ mod tests {
         assert!(!should_probe_nim_modify(true, true, NIM_ADD, false, false, false, false));
         assert!(!should_probe_nim_modify(false, false, NIM_ADD, false, false, false, false));
 
+        // Rejected NIM_ADD classification: startup self-broadcast must reply 1 WITHOUT marking
+        // healthy Explorer-hosted icons as `locally_hosted`.
+        assert_eq!(
+            classify_rejected_nim_add(true, false, false, true, true, true),
+            (true, false)
+        );
+        assert_eq!(
+            classify_rejected_nim_add(false, false, false, true, true, true),
+            (true, true)
+        );
+        assert_eq!(
+            classify_rejected_nim_add(false, false, false, true, true, false),
+            (false, false)
+        );
+        assert_eq!(
+            classify_rejected_nim_add(true, false, false, false, false, false),
+            (true, true)
+        );
+        assert_eq!(
+            classify_rejected_nim_add(true, true, false, true, false, false),
+            (true, true)
+        );
+        assert_eq!(
+            classify_rejected_nim_add(true, false, true, true, false, true),
+            (true, true)
+        );
+        assert_eq!(
+            classify_rejected_nim_add(true, false, false, true, false, true),
+            (false, false)
+        );
+
         // Cross-EXE GUID ownership verification
         assert!(!is_guid_conflict_with_existing(
             Some(Path::new(r"C:\Apps\Weixin.exe")),
@@ -2767,6 +2854,7 @@ mod tests {
             true,
             Some(Path::new(r"c:\apps\weixin.exe")),
             "weixin",
+            true,
         ));
         assert!(is_guid_conflict_with_existing(
             Some(Path::new(r"C:\Apps\AppA.exe")),
@@ -2774,6 +2862,7 @@ mod tests {
             true,
             Some(Path::new(r"C:\Apps\AppB.exe")),
             "appb",
+            true,
         ));
         assert!(is_guid_conflict_with_existing(
             Some(Path::new(r"C:\Apps\AppA.exe")),
@@ -2781,6 +2870,7 @@ mod tests {
             false,
             Some(Path::new(r"C:\Apps\AppB.exe")),
             "appb",
+            true,
         ));
         assert!(!is_guid_conflict_with_existing(
             Some(Path::new(r"C:\Discord\app-1.0\Discord.exe")),
@@ -2788,6 +2878,7 @@ mod tests {
             false,
             Some(Path::new(r"C:\Discord\app-2.0\Discord.exe")),
             "discord",
+            true,
         ));
         assert!(is_guid_conflict_with_existing(
             Some(Path::new(r"C:\Discord\app-1.0\Discord.exe")),
@@ -2795,6 +2886,57 @@ mod tests {
             true,
             Some(Path::new(r"C:\Discord\app-2.0\Discord.exe")),
             "discord",
+            true,
+        ));
+        // Unknown incoming identity on a live window must conservatively conflict when existing
+        // icon is live with a known EXE or process name.
+        assert!(is_guid_conflict_with_existing(
+            Some(Path::new(r"C:\Apps\AppA.exe")),
+            "appa",
+            true,
+            None,
+            "",
+            true,
+        ));
+        assert!(is_guid_conflict_with_existing(
+            None,
+            "appa",
+            true,
+            None,
+            "",
+            true,
+        ));
+        assert!(!is_guid_conflict_with_existing(
+            Some(Path::new(r"C:\Apps\AppA.exe")),
+            "appa",
+            true,
+            None,
+            "",
+            false,
+        ));
+        assert!(!is_guid_conflict_with_existing(
+            Some(Path::new(r"C:\Apps\AppA.exe")),
+            "appa",
+            false,
+            None,
+            "",
+            true,
+        ));
+        assert!(!is_guid_conflict_with_existing(
+            None,
+            "",
+            true,
+            None,
+            "",
+            true,
+        ));
+        assert!(!is_guid_conflict_with_existing(
+            Some(Path::new(r"C:\Apps\AppA.exe")),
+            "appa",
+            true,
+            None,
+            "appa",
+            true,
         ));
 
         // 4. Re-entrant `DepthGuard` allows concurrent `WM_COPYDATA` replies during
@@ -2894,6 +3036,63 @@ mod tests {
             false,
             None,
         );
+        proxy.inner.apply_tray_packet_with_context(
+            make_pkt(NIM_SETVERSION, dead_hwnd, 10, None, Some(guid), 3),
+            None,
+            "wallpaper64".into(),
+            Some(PathBuf::from(r"C:\WP\wallpaper64.exe")),
+            true,
+            false,
+            None,
+        );
+        {
+            let st = proxy.inner.store.lock().unwrap();
+            assert!(
+                st.locally_hosted.contains(&id_old),
+                "local NIM_SETVERSION must retain locally_hosted"
+            );
+            assert_eq!(st.items.get(&id_old).unwrap().version, 3);
+        }
+        // Cross-EXE NIM_SETVERSION and NIM_DELETE with victim's GUID must be blocked
+        let seq_before_spoof = proxy.inner.store.lock().unwrap().mutation_seq;
+        proxy.inner.apply_tray_packet_with_context(
+            make_pkt(NIM_SETVERSION, live_hwnd, 99, None, Some(guid), 1),
+            None,
+            "otherapp".into(),
+            Some(PathBuf::from(r"C:\Other\otherapp.exe")),
+            false,
+            true,
+            None,
+        );
+        proxy.inner.apply_tray_packet_with_context(
+            make_pkt(NIM_DELETE, live_hwnd, 99, None, Some(guid), 0),
+            None,
+            "otherapp".into(),
+            Some(PathBuf::from(r"C:\Other\otherapp.exe")),
+            false,
+            true,
+            None,
+        );
+        {
+            let st = proxy.inner.store.lock().unwrap();
+            assert!(
+                st.items.contains_key(&id_old),
+                "cross-EXE NIM_DELETE must not delete victim icon"
+            );
+            assert!(
+                st.locally_hosted.contains(&id_old),
+                "cross-EXE NIM_SETVERSION/NIM_DELETE must not clear victim locally_hosted"
+            );
+            assert_eq!(
+                st.items.get(&id_old).unwrap().version,
+                3,
+                "cross-EXE NIM_SETVERSION must not overwrite victim version"
+            );
+            assert_eq!(
+                st.mutation_seq, seq_before_spoof,
+                "blocked cross-EXE GUID ops must not bump mutation_seq"
+            );
+        }
         proxy.inner.apply_tray_packet_with_context(
             make_pkt(NIM_SETVERSION, dead_hwnd, 10, None, Some(guid), 4),
             None,
