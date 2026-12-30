@@ -15,13 +15,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RMENU, VK_RWIN, VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetForegroundWindow, GetMessageW,
-    HHOOK, KBDLLHOOKSTRUCT, MSG, PeekMessageW, PM_NOREMOVE, PostMessageW, PostThreadMessageW,
-    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
-    WINEVENT_OUTOFCONTEXT, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, DispatchMessageW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
+    GetForegroundWindow, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, MSG, PeekMessageW, PM_NOREMOVE,
+    PostMessageW, PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+    WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN,
+    WM_SYSKEYUP,
 };
 
-use crate::core::ipc::{WM_DESKPAD_TOGGLE, WM_DESKPAD_TOGGLE_SPOTLIGHT};
+use crate::core::ipc::{WM_DESKPAD_SHOW, WM_DESKPAD_TOGGLE, WM_DESKPAD_TOGGLE_SPOTLIGHT};
 pub(crate) use crate::core::win32_util::{DESKPAD_MASK_TAG, VK_MENU_MASK};
 use crate::platform::system_status;
 
@@ -31,12 +32,20 @@ const WM_HOOK_PROMOTE: u32 = WM_APP + 3;
 
 /// `KBDLLHOOKSTRUCT.flags` bit indicating the Alt context key is down for this event.
 const LLKHF_ALTDOWN: u32 = 0x20;
-/// Debounce window (ms) preventing duplicate elevated-window Start Menu takeovers.
+/// Debounce window (ms) preventing duplicate elevated-window Start Menu takeovers
+/// across paired `EVENT_SYSTEM_FOREGROUND` + `EVENT_OBJECT_UNCLOAKED` deliveries.
 const ELEVATED_TAKEOVER_COOLDOWN_MS: u64 = 400;
-/// Bounded wait on the normal-priority `deskpad-fg-hook` thread for Start Menu dismissal before
-/// posting `WM_DESKPAD_TOGGLE` (prevents duplicate `VK_ESCAPE` and async focus bounce).
-const ELEVATED_START_DISMISS_WAIT_MS: u64 = 120;
-const ELEVATED_START_DISMISS_POLL_MS: u64 = 8;
+/// Grace window (ms) preserving elevated provenance across a transient shell/IME foreground bridge
+/// (`Shell_TrayWnd`, `XamlExplorerHostIslandWindow`, `IME`, etc.) between an elevated app and Start Menu.
+const ELEVATED_BRIDGE_GRACE_MS: u64 = 400;
+/// Bounded post-takeover watchdog on the normal-priority `deskpad-fg-hook` thread ensuring
+/// late-uncloaking Windows 11 Start Menu (`DWMWA_CLOAKED: 2 -> 0`) is reliably dismissed via
+/// `SendInput(VK_ESCAPE)` and never traps Launchpad behind `ZBID_IMMERSIVE_START`.
+const ELEVATED_START_WATCHDOG_MS: u64 = 240;
+const ELEVATED_START_WATCHDOG_POLL_MS: u64 = 10;
+const ELEVATED_START_RETRY_INTERVAL_MS: u64 = 45;
+const ELEVATED_START_SETTLE_TICKS: u8 = 3;
+const ELEVATED_START_MAX_DISMISS_ATTEMPTS: u8 = 3;
 
 const STATE_WIN_DOWN: u8 = 0x01;
 const STATE_WIN_COMBO_USED: u8 = 0x02;
@@ -62,18 +71,21 @@ static GAME_FULLSCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
 struct ElevatedStartTakeoverState {
     prev_fg_hwnd: isize,
     prev_fg_elevated: bool,
+    last_elevated_fg_ms: u64,
     last_takeover_ms: u64,
 }
 
 impl ElevatedStartTakeoverState {
-    fn seed(&mut self, hwnd_raw: isize, is_elevated: bool) {
+    fn seed(&mut self, hwnd_raw: isize, is_elevated: bool, now_ms: u64) {
         self.prev_fg_hwnd = hwnd_raw;
         self.prev_fg_elevated = is_elevated;
+        self.last_elevated_fg_ms = if is_elevated { now_ms } else { 0 };
     }
 
     fn reset(&mut self) {
         self.prev_fg_hwnd = 0;
         self.prev_fg_elevated = false;
+        self.last_elevated_fg_ms = 0;
     }
 
     #[inline]
@@ -81,15 +93,49 @@ impl ElevatedStartTakeoverState {
         hwnd_raw != 0 && self.prev_fg_hwnd == hwnd_raw
     }
 
+    fn try_consume_start_menu_takeover(
+        &mut self,
+        hwnd_raw: isize,
+        win_enabled: bool,
+        game_fullscreen: bool,
+        cursor_on_visible_taskbar: bool,
+        lbutton_down: bool,
+        now_ms: u64,
+        last_ll_win_trigger_ms: u64,
+    ) -> bool {
+        let came_from_elevated = self.prev_fg_elevated;
+        self.prev_fg_hwnd = hwnd_raw;
+        self.prev_fg_elevated = false;
+        if !win_enabled || game_fullscreen || !came_from_elevated {
+            return false;
+        }
+        if cursor_on_visible_taskbar || lbutton_down {
+            return false;
+        }
+        if self.last_takeover_ms != 0
+            && now_ms.saturating_sub(self.last_takeover_ms) < ELEVATED_TAKEOVER_COOLDOWN_MS
+        {
+            return false;
+        }
+        if last_ll_win_trigger_ms != 0
+            && now_ms.saturating_sub(last_ll_win_trigger_ms) < ELEVATED_TAKEOVER_COOLDOWN_MS
+        {
+            return false;
+        }
+        self.last_takeover_ms = now_ms;
+        true
+    }
+
     /// Evaluates a foreground window change to recover standalone `Win` presses that Windows UIPI
     /// hides from non-elevated `WH_KEYBOARD_LL` hooks while an Administrator window (e.g. Argus,
-    /// Task Manager, Admin Terminal) holds keyboard focus.
+    /// HiBit Uninstaller, Task Manager, Admin Terminal) holds keyboard focus.
     #[allow(clippy::too_many_arguments)]
     fn on_foreground_changed(
         &mut self,
         hwnd_raw: isize,
         is_elevated: bool,
         is_start_menu: bool,
+        is_transient_shell_bridge: bool,
         win_enabled: bool,
         game_fullscreen: bool,
         cursor_on_visible_taskbar: bool,
@@ -101,32 +147,58 @@ impl ElevatedStartTakeoverState {
             return false;
         }
         if is_start_menu {
-            let came_from_elevated = self.prev_fg_elevated;
+            self.try_consume_start_menu_takeover(
+                hwnd_raw,
+                win_enabled,
+                game_fullscreen,
+                cursor_on_visible_taskbar,
+                lbutton_down,
+                now_ms,
+                last_ll_win_trigger_ms,
+            )
+        } else if is_elevated {
             self.prev_fg_hwnd = hwnd_raw;
-            self.prev_fg_elevated = false;
-            if !win_enabled || game_fullscreen || !came_from_elevated {
-                return false;
-            }
-            if cursor_on_visible_taskbar || lbutton_down {
-                return false;
-            }
-            if self.last_takeover_ms != 0
-                && now_ms.saturating_sub(self.last_takeover_ms) < ELEVATED_TAKEOVER_COOLDOWN_MS
-            {
-                return false;
-            }
-            if last_ll_win_trigger_ms != 0
-                && now_ms.saturating_sub(last_ll_win_trigger_ms) < ELEVATED_TAKEOVER_COOLDOWN_MS
-            {
-                return false;
-            }
-            self.last_takeover_ms = now_ms;
-            true
+            self.prev_fg_elevated = true;
+            self.last_elevated_fg_ms = now_ms;
+            false
+        } else if is_transient_shell_bridge
+            && self.prev_fg_elevated
+            && self.last_elevated_fg_ms != 0
+            && now_ms.saturating_sub(self.last_elevated_fg_ms) < ELEVATED_BRIDGE_GRACE_MS
+        {
+            // Preserve elevated provenance across a fleeting Shell_TrayWnd / IME transition right
+            // before Windows 11 activates StartMenuExperienceHost.
+            self.prev_fg_hwnd = hwnd_raw;
+            false
         } else {
             self.prev_fg_hwnd = hwnd_raw;
-            self.prev_fg_elevated = is_elevated;
+            self.prev_fg_elevated = false;
             false
         }
+    }
+
+    /// Evaluates `EVENT_OBJECT_UNCLOAKED` for `StartMenuExperienceHost.exe` (`CoreWindow`) in case
+    /// Windows 11 uncloaks Start Menu before (or without) a fresh `EVENT_SYSTEM_FOREGROUND`.
+    #[allow(clippy::too_many_arguments)]
+    fn on_start_menu_uncloaked(
+        &mut self,
+        hwnd_raw: isize,
+        win_enabled: bool,
+        game_fullscreen: bool,
+        cursor_on_visible_taskbar: bool,
+        lbutton_down: bool,
+        now_ms: u64,
+        last_ll_win_trigger_ms: u64,
+    ) -> bool {
+        self.try_consume_start_menu_takeover(
+            hwnd_raw,
+            win_enabled,
+            game_fullscreen,
+            cursor_on_visible_taskbar,
+            lbutton_down,
+            now_ms,
+            last_ll_win_trigger_ms,
+        )
     }
 }
 
@@ -138,13 +210,14 @@ fn elevated_start_state() -> &'static Mutex<ElevatedStartTakeoverState> {
 fn seed_elevated_start_state_from_live_fg() {
     unsafe {
         let fg = GetForegroundWindow();
+        let now_ms = GetTickCount64();
         let (raw, elev) = if !fg.is_invalid() && !system_status::is_start_menu_experience_host_window(fg) {
             (fg.0 as isize, system_status::is_window_process_elevated(fg))
         } else {
             (0, false)
         };
         if let Ok(mut st) = elevated_start_state().lock() {
-            st.seed(raw, elev);
+            st.seed(raw, elev, now_ms);
         }
     }
 }
@@ -436,13 +509,14 @@ fn spawn_fg_hook_thread(
             }
 
             let mut fg_hook = HWINEVENTHOOK::default();
-            sync_fg_hook_on_thread(&mut fg_hook);
+            let mut uncloak_hook = HWINEVENTHOOK::default();
+            sync_fg_hooks_on_thread(&mut fg_hook, &mut uncloak_hook);
 
             let mut msg = MSG::default();
             while !stop_flag.load(Ordering::Acquire) && GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                 match msg.message {
-                    WM_HOOK_SYNC => sync_fg_hook_on_thread(&mut fg_hook),
-                    WM_HOOK_REINSTALL => reinstall_fg_hook_on_thread(&mut fg_hook),
+                    WM_HOOK_SYNC => sync_fg_hooks_on_thread(&mut fg_hook, &mut uncloak_hook),
+                    WM_HOOK_REINSTALL => reinstall_fg_hooks_on_thread(&mut fg_hook, &mut uncloak_hook),
                     _ => {
                         let _ = TranslateMessage(&msg);
                         DispatchMessageW(&msg);
@@ -450,6 +524,9 @@ fn spawn_fg_hook_thread(
                 }
             }
 
+            if !uncloak_hook.is_invalid() {
+                let _ = UnhookWinEvent(uncloak_hook);
+            }
             if !fg_hook.is_invalid() {
                 let _ = UnhookWinEvent(fg_hook);
             }
@@ -467,34 +544,66 @@ unsafe fn install_ll_keyboard_hook() -> windows::core::Result<HHOOK> {
         .or_else(|_| SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), None, 0))
 }
 
-unsafe fn sync_fg_hook_on_thread(fg_hook: &mut HWINEVENTHOOK) {
+unsafe fn sync_fg_hooks_on_thread(
+    fg_hook: &mut HWINEVENTHOOK,
+    uncloak_hook: &mut HWINEVENTHOOK,
+) {
     let want_win = WIN_KEY_ENABLED.load(Ordering::SeqCst);
-    if want_win && fg_hook.is_invalid() {
-        seed_elevated_start_state_from_live_fg();
-        // Omit `WINEVENT_SKIPOWNPROCESS` so transitions into DeskPad's own Launchpad/Settings
-        // also clear `prev_fg_elevated` accurately.
-        let h = SetWinEventHook(
-            EVENT_SYSTEM_FOREGROUND,
-            EVENT_SYSTEM_FOREGROUND,
-            None,
-            Some(foreground_win_event_proc),
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT,
-        );
-        if !h.is_invalid() {
-            *fg_hook = h;
+    if want_win {
+        if fg_hook.is_invalid() {
+            seed_elevated_start_state_from_live_fg();
+            // Omit `WINEVENT_SKIPOWNPROCESS` so transitions into DeskPad's own Launchpad/Settings
+            // also clear `prev_fg_elevated` accurately.
+            let h = SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                None,
+                Some(foreground_win_event_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            );
+            if !h.is_invalid() {
+                *fg_hook = h;
+            }
         }
-    } else if !want_win && !fg_hook.is_invalid() {
-        let _ = UnhookWinEvent(*fg_hook);
-        *fg_hook = HWINEVENTHOOK::default();
+        if uncloak_hook.is_invalid() {
+            let h = SetWinEventHook(
+                EVENT_OBJECT_UNCLOAKED,
+                EVENT_OBJECT_UNCLOAKED,
+                None,
+                Some(foreground_win_event_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            );
+            if !h.is_invalid() {
+                *uncloak_hook = h;
+            }
+        }
+    } else {
+        if !uncloak_hook.is_invalid() {
+            let _ = UnhookWinEvent(*uncloak_hook);
+            *uncloak_hook = HWINEVENTHOOK::default();
+        }
+        if !fg_hook.is_invalid() {
+            let _ = UnhookWinEvent(*fg_hook);
+            *fg_hook = HWINEVENTHOOK::default();
+        }
         if let Ok(mut st) = elevated_start_state().lock() {
             st.reset();
         }
     }
 }
 
-unsafe fn reinstall_fg_hook_on_thread(fg_hook: &mut HWINEVENTHOOK) {
+unsafe fn reinstall_fg_hooks_on_thread(
+    fg_hook: &mut HWINEVENTHOOK,
+    uncloak_hook: &mut HWINEVENTHOOK,
+) {
+    if !uncloak_hook.is_invalid() {
+        let _ = UnhookWinEvent(*uncloak_hook);
+        *uncloak_hook = HWINEVENTHOOK::default();
+    }
     if !fg_hook.is_invalid() {
         let _ = UnhookWinEvent(*fg_hook);
         *fg_hook = HWINEVENTHOOK::default();
@@ -502,7 +611,7 @@ unsafe fn reinstall_fg_hook_on_thread(fg_hook: &mut HWINEVENTHOOK) {
     if let Ok(mut st) = elevated_start_state().lock() {
         st.reset();
     }
-    sync_fg_hook_on_thread(fg_hook);
+    sync_fg_hooks_on_thread(fg_hook, uncloak_hook);
 }
 
 unsafe fn sync_hook_on_thread(hook: &mut HHOOK) {
@@ -529,54 +638,107 @@ unsafe fn reinstall_hook_on_thread(hook: &mut HHOOK) {
     }
 }
 
-fn wait_for_start_menu_dismissal(
+/// Pure, deterministic post-takeover watchdog coordinating Launchpad activation and Windows 11
+/// Start Menu dismissal:
+/// 1. Opens Launchpad immediately while `StartMenuExperienceHost` (`elev=0`, AppContainer) holds
+///    foreground focus so `force_activate_window` can steal focus directly (light-dismissing Start
+///    Menu) instead of bouncing focus back to an elevated Admin window first.
+/// 2. Monitors `(is_fg, is_cloaked)` in bounded steps to catch Windows 11's late-uncloak race
+///    (`DWMWA_CLOAKED: 2 -> 0` arriving 10–60ms after `EVENT_SYSTEM_FOREGROUND`), dismissing any
+///    still-open foreground Start Menu via `SendInput(VK_ESCAPE)` (with bounded retry) and
+///    re-activating Launchpad once Start Menu finishes closing.
+#[allow(clippy::too_many_arguments)]
+fn run_elevated_start_takeover_watchdog(
     max_wait_ms: u64,
     poll_ms: u64,
-    mut is_still_active: impl FnMut() -> bool,
+    retry_interval_ms: u64,
+    settle_ticks: u8,
+    max_dismiss_attempts: u8,
+    mut request_show_launchpad: impl FnMut(),
+    mut poll_start_menu_state: impl FnMut() -> (bool, bool),
+    mut dismiss_start_menu: impl FnMut() -> bool,
     mut should_abort: impl FnMut() -> bool,
     mut sleep_fn: impl FnMut(u64),
 ) -> bool {
+    if should_abort() {
+        return false;
+    }
+    request_show_launchpad();
+
     let step = poll_ms.max(1);
-    let mut waited = 0u64;
-    while is_still_active() {
-        if should_abort() || waited >= max_wait_ms {
+    let mut elapsed = 0u64;
+    let mut dismiss_attempts = 0u8;
+    let mut last_dismiss_ms = 0u64;
+    let mut needs_reactivate = false;
+    let mut settled_ticks = 0u8;
+
+    loop {
+        if should_abort() {
             return false;
         }
-        let nap = step.min(max_wait_ms - waited);
+        let (is_fg, is_cloaked) = poll_start_menu_state();
+        if is_fg && !is_cloaked {
+            settled_ticks = 0;
+            let can_retry = dismiss_attempts < max_dismiss_attempts
+                && (dismiss_attempts == 0
+                    || elapsed.saturating_sub(last_dismiss_ms) >= retry_interval_ms);
+            if can_retry {
+                if dismiss_start_menu() {
+                    needs_reactivate = true;
+                }
+                dismiss_attempts = dismiss_attempts.saturating_add(1);
+                last_dismiss_ms = elapsed;
+            }
+        } else if !is_fg && is_cloaked {
+            if needs_reactivate {
+                request_show_launchpad();
+                needs_reactivate = false;
+            }
+            settled_ticks = settled_ticks.saturating_add(1);
+            if settled_ticks >= settle_ticks {
+                return true;
+            }
+        } else {
+            // Either Start Menu is foreground but still mid-uncloak (`is_fg && is_cloaked`), or
+            // fading out (`!is_fg && !is_cloaked`) -> keep watching until settled or timeout.
+            settled_ticks = 0;
+        }
+
+        if elapsed >= max_wait_ms {
+            if needs_reactivate && !should_abort() {
+                request_show_launchpad();
+            }
+            return !is_fg && is_cloaked;
+        }
+        let nap = step.min(max_wait_ms - elapsed);
         sleep_fn(nap);
-        waited = waited.saturating_add(nap);
+        elapsed = elapsed.saturating_add(nap);
     }
-    true
 }
 
 fn dismiss_elevated_start_menu_and_toggle(hwnd: HWND, ipc_hwnd_raw: isize) {
-    if !system_status::dismiss_start_menu_if_verified(hwnd) {
+    if ipc_hwnd_raw == 0 {
         return;
     }
-    // Wait briefly on the normal-priority `deskpad-fg-hook` thread so Start Menu finishes hiding
-    // before `launchpad::open()` runs (avoids duplicate `VK_ESCAPE` and prevents Start Menu's
-    // async close from bouncing focus back to the elevated window during Launchpad's 120ms guard).
-    let _ = wait_for_start_menu_dismissal(
-        ELEVATED_START_DISMISS_WAIT_MS,
-        ELEVATED_START_DISMISS_POLL_MS,
-        || system_status::is_start_menu_still_foreground_active(hwnd),
+    let _ = run_elevated_start_takeover_watchdog(
+        ELEVATED_START_WATCHDOG_MS,
+        ELEVATED_START_WATCHDOG_POLL_MS,
+        ELEVATED_START_RETRY_INTERVAL_MS,
+        ELEVATED_START_SETTLE_TICKS,
+        ELEVATED_START_MAX_DISMISS_ATTEMPTS,
+        || unsafe {
+            let _ = PostMessageW(
+                HWND(ipc_hwnd_raw as *mut _),
+                WM_DESKPAD_SHOW,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        },
+        || system_status::poll_start_menu_window_state(hwnd),
+        || system_status::dismiss_start_menu_if_verified(hwnd),
         || !WIN_KEY_ENABLED.load(Ordering::Relaxed) || GAME_FULLSCREEN_ACTIVE.load(Ordering::Relaxed),
         |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
     );
-    if !WIN_KEY_ENABLED.load(Ordering::Relaxed)
-        || GAME_FULLSCREEN_ACTIVE.load(Ordering::Relaxed)
-        || ipc_hwnd_raw == 0
-    {
-        return;
-    }
-    unsafe {
-        let _ = PostMessageW(
-            HWND(ipc_hwnd_raw as *mut _),
-            WM_DESKPAD_TOGGLE,
-            WPARAM(0),
-            LPARAM(0),
-        );
-    }
 }
 
 unsafe extern "system" fn foreground_win_event_proc(
@@ -588,13 +750,48 @@ unsafe extern "system" fn foreground_win_event_proc(
     _thread: u32,
     _time: u32,
 ) {
-    if event != EVENT_SYSTEM_FOREGROUND || id_object != 0 || id_child != 0 || hwnd.is_invalid() {
+    if id_object != 0 || id_child != 0 || hwnd.is_invalid() {
         return;
     }
     let win_enabled = WIN_KEY_ENABLED.load(Ordering::Relaxed);
     if !win_enabled {
         return;
     }
+
+    if event == EVENT_OBJECT_UNCLOAKED {
+        if !system_status::is_start_menu_uncloak_candidate(hwnd) {
+            return;
+        }
+        let game_fs = GAME_FULLSCREEN_ACTIVE.load(Ordering::Relaxed);
+        let cursor_on_taskbar = system_status::is_cursor_over_visible_native_taskbar();
+        let lbutton_down = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
+        let now_ms = GetTickCount64();
+        let last_ll_win_ms = LAST_WIN_LL_TRIGGER_MS.load(Ordering::Relaxed);
+        let should_takeover = elevated_start_state()
+            .lock()
+            .map(|mut st| {
+                st.on_start_menu_uncloaked(
+                    hwnd.0 as isize,
+                    win_enabled,
+                    game_fs,
+                    cursor_on_taskbar,
+                    lbutton_down,
+                    now_ms,
+                    last_ll_win_ms,
+                )
+            })
+            .unwrap_or(false);
+        if should_takeover {
+            let ipc_hwnd_raw = IPC_TARGET_HWND.load(Ordering::Relaxed);
+            dismiss_elevated_start_menu_and_toggle(hwnd, ipc_hwnd_raw);
+        }
+        return;
+    }
+
+    if event != EVENT_SYSTEM_FOREGROUND {
+        return;
+    }
+
     let hwnd_raw = hwnd.0 as isize;
     let is_duplicate = elevated_start_state()
         .lock()
@@ -605,10 +802,16 @@ unsafe extern "system" fn foreground_win_event_proc(
     }
 
     let is_start_menu = system_status::is_start_menu_experience_host_window(hwnd);
-    let is_elevated = if is_start_menu {
-        false
+    let (is_elevated, is_transient_shell_bridge) = if is_start_menu {
+        (false, false)
     } else {
-        system_status::is_window_process_elevated(hwnd)
+        let bridge = system_status::is_transient_shell_bridge_window(hwnd);
+        let elev = if bridge {
+            false
+        } else {
+            system_status::is_window_process_elevated(hwnd)
+        };
+        (elev, bridge)
     };
     let game_fs = GAME_FULLSCREEN_ACTIVE.load(Ordering::Relaxed);
     let (cursor_on_taskbar, lbutton_down) = if is_start_menu {
@@ -629,6 +832,7 @@ unsafe extern "system" fn foreground_win_event_proc(
                 hwnd_raw,
                 is_elevated,
                 is_start_menu,
+                is_transient_shell_bridge,
                 win_enabled,
                 game_fs,
                 cursor_on_taskbar,
@@ -1131,96 +1335,168 @@ mod tests {
         let mut st = ElevatedStartTakeoverState::default();
 
         // 1. Normal non-elevated app -> Start Menu (e.g. explicit Start click): MUST NOT hijack!
-        assert!(!st.on_foreground_changed(100, false, false, true, false, false, false, 1000, 0));
-        assert!(!st.on_foreground_changed(200, false, true, true, false, false, false, 1100, 0));
+        assert!(!st.on_foreground_changed(100, false, false, false, true, false, false, false, 1000, 0));
+        assert!(!st.on_foreground_changed(200, false, true, false, true, false, false, false, 1100, 0));
 
-        // 2. Elevated Admin window (Argus) -> Start Menu via Win key: MUST take over immediately!
-        assert!(!st.on_foreground_changed(300, true, false, true, false, false, false, 2000, 0));
-        assert!(st.on_foreground_changed(200, false, true, true, false, false, false, 2200, 0));
+        // 2. Elevated Admin window (Argus / HiBit) -> Start Menu via Win key: MUST take over immediately!
+        assert!(!st.on_foreground_changed(300, true, false, false, true, false, false, false, 2000, 0));
+        assert!(st.on_foreground_changed(200, false, true, false, true, false, false, false, 2200, 0));
 
-        // 3. Duplicate Start Menu foreground event (even AFTER cooldown!) must be filtered by prev_fg_hwnd
-        assert!(!st.on_foreground_changed(200, false, true, true, false, false, false, 2250, 0));
+        // 3. Duplicate Start Menu foreground event & immediate paired uncloak MUST be debounced!
+        assert!(!st.on_foreground_changed(200, false, true, false, true, false, false, false, 2250, 0));
+        assert!(!st.on_start_menu_uncloaked(200, true, false, false, false, 2260, 0));
         assert!(st.is_duplicate_hwnd(200));
-        assert!(!st.on_foreground_changed(200, false, true, true, false, false, false, 2900, 0));
+        assert!(!st.on_foreground_changed(200, false, true, false, true, false, false, false, 2900, 0));
 
         // 4. Focus returns to Argus (after closing Launchpad) -> next Win press MUST work again!
-        assert!(!st.on_foreground_changed(300, true, false, true, false, false, false, 3000, 0));
+        assert!(!st.on_foreground_changed(300, true, false, false, true, false, false, false, 3000, 0));
         assert!(!st.is_duplicate_hwnd(200));
         assert!(st.is_duplicate_hwnd(300));
-        assert!(st.on_foreground_changed(200, false, true, true, false, false, false, 3100, 0));
+        assert!(st.on_foreground_changed(200, false, true, false, true, false, false, false, 3100, 0));
 
-        // 5. Explicit mouse click over a visible native taskbar -> MUST NOT hijack!
-        assert!(!st.on_foreground_changed(300, true, false, true, false, false, false, 4000, 0));
-        assert!(!st.on_foreground_changed(200, false, true, true, false, true, false, 4100, 0));
+        // 5. Transient Shell_TrayWnd / IME bridge within grace window preserves elevated provenance!
+        assert!(!st.on_foreground_changed(300, true, false, false, true, false, false, false, 3600, 0));
+        assert!(!st.on_foreground_changed(350, false, false, true, true, false, false, false, 3650, 0));
+        assert!(
+            st.on_foreground_changed(200, false, true, false, true, false, false, false, 3700, 0),
+            "transient shell bridge between elevated app and Start Menu must not wipe elevated flag"
+        );
 
-        // 6. Left mouse button held -> MUST NOT hijack!
-        assert!(!st.on_foreground_changed(300, true, false, true, false, false, false, 5000, 0));
-        assert!(!st.on_foreground_changed(200, false, true, true, false, false, true, 5100, 0));
+        // 6. Expired transient shell bridge (> grace window) MUST NOT hijack!
+        assert!(!st.on_foreground_changed(300, true, false, false, true, false, false, false, 4000, 0));
+        assert!(!st.on_foreground_changed(350, false, false, true, true, false, false, false, 4600, 0));
+        assert!(!st.on_foreground_changed(200, false, true, false, true, false, false, false, 4650, 0));
 
-        // 7. Fullscreen game active or win_key disabled -> MUST stay silent!
-        assert!(!st.on_foreground_changed(300, true, false, true, true, false, false, 6000, 0));
-        assert!(!st.on_foreground_changed(200, false, true, true, true, false, false, 6100, 0));
-        assert!(!st.on_foreground_changed(300, true, false, false, false, false, false, 7000, 0));
-        assert!(!st.on_foreground_changed(200, false, true, false, false, false, false, 7100, 0));
+        // 7. EVENT_OBJECT_UNCLOAKED arriving before EVENT_SYSTEM_FOREGROUND triggers once and debounces foreground!
+        assert!(!st.on_foreground_changed(300, true, false, false, true, false, false, false, 5000, 0));
+        assert!(st.on_start_menu_uncloaked(200, true, false, false, false, 5050, 0));
+        assert!(!st.on_foreground_changed(200, false, true, false, true, false, false, false, 5065, 0));
 
-        // 8. Recent WH_KEYBOARD_LL Win trigger within cooldown -> MUST NOT double-toggle!
-        assert!(!st.on_foreground_changed(300, true, false, true, false, false, false, 8000, 0));
-        assert!(!st.on_foreground_changed(200, false, true, true, false, false, false, 8100, 8050));
+        // 8. Explicit mouse click over a visible native taskbar -> MUST NOT hijack!
+        assert!(!st.on_foreground_changed(300, true, false, false, true, false, false, false, 6000, 0));
+        assert!(!st.on_foreground_changed(200, false, true, false, true, false, true, false, 6100, 0));
 
-        // 9. Focus moved from Argus -> DeskPad Launchpad (non-elevated) -> clears prev_fg_elevated
-        assert!(!st.on_foreground_changed(300, true, false, true, false, false, false, 9000, 0));
-        assert!(!st.on_foreground_changed(400, false, false, true, false, false, false, 9100, 0));
-        assert!(!st.on_foreground_changed(200, false, true, true, false, false, false, 9200, 0));
+        // 9. Left mouse button held -> MUST NOT hijack!
+        assert!(!st.on_foreground_changed(300, true, false, false, true, false, false, false, 7000, 0));
+        assert!(!st.on_foreground_changed(200, false, true, false, true, false, false, true, 7100, 0));
+
+        // 10. Fullscreen game active or win_key disabled -> MUST stay silent!
+        assert!(!st.on_foreground_changed(300, true, false, false, true, true, false, false, 8000, 0));
+        assert!(!st.on_foreground_changed(200, false, true, false, true, true, false, false, 8100, 0));
+        assert!(!st.on_foreground_changed(300, true, false, false, false, false, false, false, 9000, 0));
+        assert!(!st.on_foreground_changed(200, false, true, false, false, false, false, false, 9100, 0));
+
+        // 11. Recent WH_KEYBOARD_LL Win trigger within cooldown -> MUST NOT double-toggle!
+        assert!(!st.on_foreground_changed(300, true, false, false, true, false, false, false, 10000, 0));
+        assert!(!st.on_foreground_changed(200, false, true, false, true, false, false, false, 10100, 10050));
+
+        // 12. Focus moved from Argus -> DeskPad Launchpad / Chrome (non-elevated real app) -> clears prev_fg_elevated
+        assert!(!st.on_foreground_changed(300, true, false, false, true, false, false, false, 11000, 0));
+        assert!(!st.on_foreground_changed(400, false, false, false, true, false, false, false, 11100, 0));
+        assert!(!st.on_foreground_changed(200, false, true, false, true, false, false, false, 11200, 0));
     }
 
     #[test]
-    fn wait_for_start_menu_dismissal_handles_immediate_poll_abort_and_timeout() {
-        // Already dismissed -> returns true without sleeping
+    fn elevated_start_takeover_watchdog_handles_light_dismiss_late_uncloak_retry_and_abort() {
+        // 1. Immediate light-dismiss: Launchpad steals focus before Start Menu even uncloaks -> 0 Esc sent!
+        let mut shows = 0;
+        let mut dismisses = 0;
         let mut sleeps = Vec::new();
-        assert!(wait_for_start_menu_dismissal(
-            120,
-            8,
-            || false,
-            || false,
-            |ms| sleeps.push(ms),
-        ));
-        assert!(sleeps.is_empty());
-
-        // Dismisses on 3rd check -> stops polling early
-        let mut checks = 0;
-        let mut sleeps = Vec::new();
-        assert!(wait_for_start_menu_dismissal(
-            120,
-            8,
+        assert!(run_elevated_start_takeover_watchdog(
+            240,
+            10,
+            45,
+            3,
+            3,
+            || shows += 1,
+            || (false, true),
             || {
-                checks += 1;
-                checks < 3
+                dismisses += 1;
+                true
             },
             || false,
             |ms| sleeps.push(ms),
         ));
-        assert_eq!(sleeps, vec![8, 8]);
+        assert_eq!(shows, 1);
+        assert_eq!(dismisses, 0);
+        assert_eq!(sleeps, vec![10, 10]);
 
-        // Aborted (e.g. Win key disabled or shutdown) -> exits immediately returning false
+        // 2. Late uncloak race: cloaked at t=0..10ms, uncloaks at t=20ms, first Esc absorbed,
+        //    retry Esc at t=70ms dismisses it -> re-activates Launchpad cleanly!
+        let mut shows = 0;
+        let mut dismisses = 0;
+        let mut tick = 0usize;
         let mut sleeps = Vec::new();
-        assert!(!wait_for_start_menu_dismissal(
-            120,
-            8,
-            || true,
-            || true,
-            |ms| sleeps.push(ms),
-        ));
-        assert!(sleeps.is_empty());
-
-        // Stays active past deadline -> bounds total sleep strictly to max_wait_ms
-        let mut sleeps = Vec::new();
-        assert!(!wait_for_start_menu_dismissal(
-            20,
-            8,
-            || true,
+        assert!(run_elevated_start_takeover_watchdog(
+            240,
+            10,
+            45,
+            3,
+            3,
+            || shows += 1,
+            || {
+                tick += 1;
+                match tick {
+                    1..=2 => (true, true),   // foreground, still DWMWA_CLOAKED=2
+                    3..=8 => (true, false),  // uncloaked & active until 2nd Esc
+                    _ => (false, true),      // dismissed and cloaked again
+                }
+            },
+            || {
+                dismisses += 1;
+                true
+            },
             || false,
             |ms| sleeps.push(ms),
         ));
-        assert_eq!(sleeps, vec![8, 8, 4]);
+        assert_eq!(dismisses, 2, "must dismiss once on uncloak and retry after interval");
+        assert_eq!(shows, 2, "must open initially and re-activate after Start Menu dismisses");
+        assert!(sleeps.iter().sum::<u64>() < 240);
+
+        // 3. Aborted immediately when Win key disabled -> 0 shows, 0 dismisses, 0 sleeps
+        let mut shows = 0;
+        let mut dismisses = 0;
+        let mut sleeps = Vec::new();
+        assert!(!run_elevated_start_takeover_watchdog(
+            240,
+            10,
+            45,
+            3,
+            3,
+            || shows += 1,
+            || (true, false),
+            || {
+                dismisses += 1;
+                true
+            },
+            || true,
+            |ms| sleeps.push(ms),
+        ));
+        assert_eq!(shows, 0);
+        assert_eq!(dismisses, 0);
+        assert!(sleeps.is_empty());
+
+        // 4. Persistent stubborn Start Menu -> strictly caps dismisses and total sleep time
+        let mut shows = 0;
+        let mut dismisses = 0;
+        let mut sleeps = Vec::new();
+        assert!(!run_elevated_start_takeover_watchdog(
+            120,
+            10,
+            45,
+            3,
+            3,
+            || shows += 1,
+            || (true, false),
+            || {
+                dismisses += 1;
+                true
+            },
+            || false,
+            |ms| sleeps.push(ms),
+        ));
+        assert_eq!(dismisses, 3);
+        assert_eq!(shows, 2);
+        assert_eq!(sleeps.iter().sum::<u64>(), 120);
     }
 }

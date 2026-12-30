@@ -1188,6 +1188,7 @@ impl LaunchpadAppInner {
             }
         }
         if self.state == VisibilityState::Open || self.state == VisibilityState::Opening {
+            force_activate_window(self.overlay_hwnd);
             return;
         }
         if self.dirty_shortcuts {
@@ -1265,10 +1266,6 @@ impl LaunchpadAppInner {
         self.render_frame();
         self.renderer.set_presentation_state(0.0, 0.0, 1.055);
 
-        // If Windows Start Menu / Search is currently open (`ZBID_IMMERSIVE_START` sits above
-        // `HWND_TOPMOST`), dismiss it cleanly before showing & activating DeskPad Launchpad!
-        system_status::dismiss_native_start_menu_if_foreground();
-
         unsafe {
             let _ = SetWindowPos(
                 self.overlay_hwnd,
@@ -1286,8 +1283,15 @@ impl LaunchpadAppInner {
         if let Some(ref mut dock) = self.dock {
             dock.on_launchpad_opened();
         }
-        // Force foreground + keyboard focus ABOVE TopMenuBar even when opened via WinKeyHook or Dock!
+        // Force foreground + keyboard focus ABOVE TopMenuBar BEFORE sending Esc to Start Menu so
+        // focus transitions directly StartMenu (AppContainer, elev=0) -> Launchpad instead of
+        // bouncing back to an elevated Admin window where UIPI blocks foreground activation.
         force_activate_window(self.overlay_hwnd);
+        // If Windows Start Menu / Search still holds foreground (`ZBID_IMMERSIVE_START` sits above
+        // `HWND_TOPMOST`), dismiss it via SendInput(VK_ESCAPE) and re-activate Launchpad cleanly.
+        if system_status::dismiss_native_start_menu_if_foreground() {
+            force_activate_window(self.overlay_hwnd);
+        }
 
         // Launch native 240Hz DWM hardware animation ONCE and arm a single completion timer!
         self.phase_started_at = Instant::now();

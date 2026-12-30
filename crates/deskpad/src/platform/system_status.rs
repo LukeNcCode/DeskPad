@@ -1445,7 +1445,7 @@ pub fn is_window_process_elevated(hwnd: HWND) -> bool {
     }
 }
 
-fn is_window_cloaked(hwnd: HWND) -> bool {
+pub fn is_window_cloaked(hwnd: HWND) -> bool {
     unsafe {
         let mut cloaked: u32 = 0;
         DwmGetWindowAttribute(
@@ -1459,20 +1459,65 @@ fn is_window_cloaked(hwnd: HWND) -> bool {
     }
 }
 
-/// Returns `true` if `hwnd` is a visible, uncloaked Windows 10/11 Start Menu window
-/// (`StartMenuExperienceHost.exe`). Explicitly excludes `SearchHost.exe` (`Win+S`) and
-/// hidden/cloaked preloaded Start Menu instances.
+fn get_window_class_name(hwnd: HWND) -> Option<String> {
+    if hwnd.is_invalid() {
+        return None;
+    }
+    unsafe {
+        let mut buf = [0u16; 128];
+        let len = GetClassNameW(hwnd, &mut buf) as usize;
+        if len > 0 {
+            Some(String::from_utf16_lossy(&buf[..len]))
+        } else {
+            None
+        }
+    }
+}
+
+#[inline]
+fn is_ime_helper_class(cls: &str) -> bool {
+    cls.eq_ignore_ascii_case("IME") || cls.eq_ignore_ascii_case("MSCTFIME UI")
+}
+
+/// Returns `true` for transient Windows shell / IME bridge windows that may momentarily hold
+/// foreground focus between an elevated window and `StartMenuExperienceHost.exe` when pressing `Win`.
+/// Never matches normal user applications (browsers, editors, Explorer folder windows, Launchpad).
+pub fn is_transient_shell_bridge_window(hwnd: HWND) -> bool {
+    let Some(cls) = get_window_class_name(hwnd) else {
+        return false;
+    };
+    is_ime_helper_class(&cls)
+        || matches!(
+            cls.as_str(),
+            "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "XamlExplorerHostIslandWindow"
+                | "WorkerW"
+                | "Progman"
+                | "Windows.UI.Input.InputSite.WindowClass"
+        )
+}
+
+/// Returns `true` if `hwnd` is the Windows 10/11 Start Menu core window
+/// (`StartMenuExperienceHost.exe`, excluding hidden IME helpers and `SearchHost.exe`).
+///
+/// NOTE: Deliberately does NOT reject `DWMWA_CLOAKED != 0`! On Windows 11, Start Menu's
+/// `Windows.UI.Core.CoreWindow` stays preloaded with `IsWindowVisible = true` and
+/// `DWMWA_CLOAKED = DWM_CLOAKED_SHELL (2)`, and `EVENT_SYSTEM_FOREGROUND` routinely fires
+/// milliseconds BEFORE DWM clears `DWMWA_CLOAKED` (`EVENT_OBJECT_UNCLOAKED`).
 pub fn is_start_menu_experience_host_window(hwnd: HWND) -> bool {
     if hwnd.is_invalid() {
         return false;
     }
     unsafe {
-        if !IsWindowVisible(hwnd).as_bool() {
+        if !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
             return false;
         }
     }
-    if is_window_cloaked(hwnd) {
-        return false;
+    if let Some(cls) = get_window_class_name(hwnd) {
+        if is_ime_helper_class(&cls) {
+            return false;
+        }
     }
     let Some(exe_lower) = get_window_exe_path_lower(hwnd) else {
         return false;
@@ -1484,17 +1529,31 @@ pub fn is_start_menu_experience_host_window(hwnd: HWND) -> bool {
     exe_file == "startmenuexperiencehost.exe"
 }
 
-/// Lightweight check used while waiting for an already-verified Start Menu handle to close
-/// (avoids querying `QueryFullProcessImageNameW` on every poll tick).
-pub fn is_start_menu_still_foreground_active(hwnd: HWND) -> bool {
-    if hwnd.is_invalid() {
+/// Ultra-fast filter for `EVENT_OBJECT_UNCLOAKED`: checks the window class name (`CoreWindow`)
+/// BEFORE opening a process handle so normal windows uncloaking incur zero process-query overhead.
+pub fn is_start_menu_uncloak_candidate(hwnd: HWND) -> bool {
+    let Some(cls) = get_window_class_name(hwnd) else {
+        return false;
+    };
+    if cls != "Windows.UI.Core.CoreWindow" {
         return false;
     }
+    is_start_menu_experience_host_window(hwnd)
+}
+
+/// Returns `(is_foreground, is_cloaked)` for a previously-verified Start Menu handle without
+/// re-querying `QueryFullProcessImageNameW` on every watchdog poll tick.
+pub fn poll_start_menu_window_state(hwnd: HWND) -> (bool, bool) {
+    if hwnd.is_invalid() {
+        return (false, true);
+    }
     unsafe {
-        IsWindow(hwnd).as_bool()
-            && IsWindowVisible(hwnd).as_bool()
-            && !is_window_cloaked(hwnd)
-            && GetForegroundWindow() == hwnd
+        if !IsWindow(hwnd).as_bool() {
+            return (false, true);
+        }
+        let is_fg = GetForegroundWindow() == hwnd;
+        let cloaked = !IsWindowVisible(hwnd).as_bool() || is_window_cloaked(hwnd);
+        (is_fg, cloaked)
     }
 }
 
@@ -1528,15 +1587,54 @@ pub fn is_cursor_over_visible_native_taskbar() -> bool {
     }
 }
 
-/// Posts `VK_ESCAPE` to an explicit Start Menu / Search window handle to dismiss it immediately.
-/// Returns `true` if both `WM_KEYDOWN` and `WM_KEYUP` were posted.
+/// Dismisses a foreground Windows 11 Start Menu / Search XAML `CoreWindow` via `SendInput(VK_ESCAPE)`
+/// tagged with `DESKPAD_MASK_TAG`, with `PostMessageW` fallback.
+///
+/// On Windows 11, `StartMenuExperienceHost.exe` hosts a WinUI/XAML `InputSite` that ignores legacy
+/// posted `PostMessageW(WM_KEYDOWN, VK_ESCAPE)` messages on its outer `CoreWindow`. Because
+/// `StartMenuExperienceHost.exe` runs in a non-elevated AppContainer (`TokenIsElevated == 0`),
+/// Medium-IL `SendInput` is never blocked by UIPI and routes cleanly through CoreInput.
+/// Strictly re-verifies `GetForegroundWindow() == hwnd` immediately before injecting so `Esc` can
+/// never leak to an unrelated foreground application.
 pub fn dismiss_start_menu_hwnd(hwnd: HWND) -> bool {
+    use crate::core::win32_util::DESKPAD_MASK_TAG;
     use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
-    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_KEYDOWN, WM_KEYUP};
+    use windows::Win32::UI::WindowsAndMessaging::{WM_KEYDOWN, WM_KEYUP};
     if hwnd.is_invalid() {
         return false;
     }
     unsafe {
+        if !IsWindow(hwnd).as_bool() || GetForegroundWindow() != hwnd {
+            return false;
+        }
+        let inputs = [
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_ESCAPE,
+                        wScan: 0x01,
+                        dwExtraInfo: DESKPAD_MASK_TAG,
+                        ..Default::default()
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_ESCAPE,
+                        wScan: 0x01,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        dwExtraInfo: DESKPAD_MASK_TAG,
+                        ..Default::default()
+                    },
+                },
+            },
+        ];
+        if SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) == inputs.len() as u32 {
+            return true;
+        }
         let down_ok =
             PostMessageW(hwnd, WM_KEYDOWN, WPARAM(VK_ESCAPE.0 as usize), LPARAM(0x0001_0001))
                 .is_ok();
@@ -1547,14 +1645,15 @@ pub fn dismiss_start_menu_hwnd(hwnd: HWND) -> bool {
     }
 }
 
-/// Re-validates that `hwnd` is still a live, visible, uncloaked `StartMenuExperienceHost.exe`
-/// window immediately before posting `VK_ESCAPE`, avoiding stale/reused `HWND` hazards.
+/// Re-validates that `hwnd` is still a live, foreground `StartMenuExperienceHost.exe`
+/// window immediately before dismissing it with `VK_ESCAPE`, avoiding stale `HWND` or
+/// cross-app `Esc` leakage hazards.
 pub fn dismiss_start_menu_if_verified(hwnd: HWND) -> bool {
     if hwnd.is_invalid() {
         return false;
     }
     unsafe {
-        if !IsWindow(hwnd).as_bool() {
+        if !IsWindow(hwnd).as_bool() || GetForegroundWindow() != hwnd {
             return false;
         }
     }
@@ -1566,23 +1665,25 @@ pub fn dismiss_start_menu_if_verified(hwnd: HWND) -> bool {
 
 /// Dismisses an already-open Windows 11 Start Menu or Search popup (`SearchHost.exe` /
 /// `StartMenuExperienceHost.exe`) if it currently holds foreground focus, so DeskPad Launchpad
-/// is never trapped behind Windows' `ZBID_IMMERSIVE_START` band.
-pub fn dismiss_native_start_menu_if_foreground() {
+/// is never trapped behind Windows' `ZBID_IMMERSIVE_START` band. Returns `true` if a Start Menu
+/// or Search popup was foreground and dismissed.
+pub fn dismiss_native_start_menu_if_foreground() -> bool {
     unsafe {
         let fg = GetForegroundWindow();
         if fg.is_invalid() {
-            return;
+            return false;
         }
         let Some(exe_lower) = get_window_exe_path_lower(fg) else {
-            return;
+            return false;
         };
         let exe_file = std::path::Path::new(&exe_lower)
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("");
         if exe_file == "searchhost.exe" || exe_file == "startmenuexperiencehost.exe" {
-            dismiss_start_menu_hwnd(fg);
+            return dismiss_start_menu_hwnd(fg);
         }
+        false
     }
 }
 
