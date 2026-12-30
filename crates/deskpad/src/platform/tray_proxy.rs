@@ -179,7 +179,11 @@ impl BlinkTracker {
 }
 
 const MAX_PENDING_ALERTS: usize = 64;
-const MAX_REENTRANT_PROXY_DEPTH: u32 = 16;
+const MAX_REENTRANT_COPY_DATA_DEPTH: u32 = 6;
+const MAX_REENTRANT_FORWARD_DEPTH: u32 = 4;
+const MAX_SHELL_TRAY_PROBE_BYTES: usize = 4096;
+const EXPLORER_TIMEOUT_BACKOFF: Duration = Duration::from_millis(500);
+const EXPLORER_TIMEOUT_BACKOFF_THRESHOLD: u32 = 2;
 
 struct DepthGuard<'a>(&'a AtomicU32);
 
@@ -224,9 +228,73 @@ struct TrayStore {
     /// `Shell_TrayWnd` state) so DeskPad hosts their full `NIM_MODIFY` / `NIM_SETVERSION` /
     /// `NIM_DELETE` lifecycle locally and prevents apps like Wallpaper Engine from looping retries.
     locally_hosted: HashSet<TrayIconId>,
+    /// Monotonic mutation sequence recorded per `(hwnd, uid)` and `GUID` while `WM_COPYDATA`
+    /// frames are suspended inside outbound `SendMessageTimeoutW`, preventing stale outer
+    /// snapshots from overwriting newer updates or resurrecting icons deleted re-entrantly.
+    mutation_seq: u64,
+    key_mutation_seq: HashMap<TrayIconId, u64>,
+    guid_mutation_seq: HashMap<GUID, u64>,
     pending_alerts: Vec<TrayAlertEvent>,
     next_seq: u64,
     next_icon_ver: u64,
+}
+
+impl TrayStore {
+    fn record_mutation(&mut self, keys: &[TrayIconId], guids: &[Option<GUID>]) {
+        self.mutation_seq = self.mutation_seq.wrapping_add(1).max(1);
+        let seq = self.mutation_seq;
+        for &k in keys {
+            self.key_mutation_seq.insert(k, seq);
+        }
+        for g in guids.iter().flatten() {
+            self.guid_mutation_seq.insert(*g, seq);
+        }
+    }
+
+    fn has_conflicting_mutation_since(
+        &self,
+        since_seq: u64,
+        incoming_key: TrayIconId,
+        guid: Option<GUID>,
+        snapshot_key: Option<TrayIconId>,
+    ) -> bool {
+        if self
+            .key_mutation_seq
+            .get(&incoming_key)
+            .is_some_and(|&s| s > since_seq)
+        {
+            return true;
+        }
+        if let Some(sk) = snapshot_key {
+            if self
+                .key_mutation_seq
+                .get(&sk)
+                .is_some_and(|&s| s > since_seq)
+            {
+                return true;
+            }
+        }
+        if let Some(g) = guid {
+            if self
+                .guid_mutation_seq
+                .get(&g)
+                .is_some_and(|&s| s > since_seq)
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TrackedIconSnapshot {
+    already_tracked: bool,
+    was_locally_hosted: bool,
+    needs_full_add: bool,
+    guid_conflict: bool,
+    matched_key: Option<TrayIconId>,
+    mutation_seq: u64,
 }
 
 #[derive(Debug)]
@@ -278,11 +346,14 @@ struct TrayProxyInner {
     store: Arc<Mutex<TrayStore>>,
     pending_fallback_icons: Arc<Mutex<Vec<(TrayIconId, Option<IconPixels>)>>>,
     last_self_broadcast: Mutex<Option<Instant>>,
+    explorer_backoff_until: Mutex<Option<Instant>>,
+    consecutive_explorer_timeouts: AtomicU32,
     own_pid: u32,
     /// Bounded re-entrancy counters (NOT 1-bit booleans!): Win32 dispatches incoming cross-process
     /// `WM_COPYDATA` messages re-entrantly while our STA thread is blocked inside an outbound
     /// `SendMessageTimeoutW` to Explorer. Allowing bounded nesting ensures simultaneous `TaskbarCreated`
-    /// replies from WeChat, QQ, Wallpaper Engine, Clash, etc. are NEVER dropped!
+    /// replies from WeChat, QQ, Wallpaper Engine, Clash, etc. are NEVER dropped without risking
+    /// multi-second UI thread stalls if Explorer hangs.
     forward_depth: AtomicU32,
     copy_data_depth: AtomicU32,
     taskbar_created_msg: u32,
@@ -375,6 +446,8 @@ impl TrayProxy {
                 store: Arc::new(Mutex::new(TrayStore::default())),
                 pending_fallback_icons: Arc::new(Mutex::new(Vec::new())),
                 last_self_broadcast: Mutex::new(None),
+                explorer_backoff_until: Mutex::new(None),
+                consecutive_explorer_timeouts: AtomicU32::new(0),
                 own_pid,
                 forward_depth: AtomicU32::new(0),
                 copy_data_depth: AtomicU32::new(0),
@@ -605,7 +678,35 @@ impl TrayProxyInner {
         }
     }
 
+    fn is_explorer_backed_off(&self, now: Instant) -> bool {
+        self.explorer_backoff_until
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .is_some_and(|until| now < until)
+    }
+
+    fn record_explorer_timeout(&self, now: Instant) {
+        let count = self
+            .consecutive_explorer_timeouts
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
+        if count >= EXPLORER_TIMEOUT_BACKOFF_THRESHOLD {
+            if let Ok(mut g) = self.explorer_backoff_until.lock() {
+                *g = Some(now + EXPLORER_TIMEOUT_BACKOFF);
+            }
+        }
+    }
+
+    fn clear_explorer_timeout(&self) {
+        self.consecutive_explorer_timeouts.store(0, Ordering::Release);
+        if let Ok(mut g) = self.explorer_backoff_until.lock() {
+            *g = None;
+        }
+    }
+
     fn on_explorer_restarted(&self) {
+        self.clear_explorer_timeout();
         if let Some(h) = find_explorer_shell_tray(self.own_pid) {
             if h != self.proxy_hwnd {
                 self.set_explorer_tray_hwnd(h);
@@ -616,6 +717,33 @@ impl TrayProxyInner {
             self.clear_mirrored_props();
         }
         self.ensure_topmost();
+    }
+
+    fn clear_mutation_log_if_idle(&self) {
+        if let Ok(mut st) = self.store.lock() {
+            if self.copy_data_depth.load(Ordering::Acquire) == 0 {
+                st.key_mutation_seq.clear();
+                st.guid_mutation_seq.clear();
+            }
+        }
+    }
+
+    fn has_conflicting_mutation_since(
+        &self,
+        since_seq: u64,
+        target_hwnd: HWND,
+        uid: u32,
+        guid: Option<GUID>,
+        snapshot_key: Option<TrayIconId>,
+    ) -> bool {
+        let Ok(st) = self.store.lock() else {
+            return false;
+        };
+        let incoming_key = TrayIconId {
+            hwnd_raw: target_hwnd.0 as isize,
+            uid,
+        };
+        st.has_conflicting_mutation_since(since_seq, incoming_key, guid, snapshot_key)
     }
 
     fn prune_dead_icons(&self) -> bool {
@@ -643,6 +771,10 @@ impl TrayProxyInner {
             fallback_icon_in_flight.retain(|k| items.contains_key(k));
             locally_hosted.retain(|k| items.contains_key(k));
             replay_requested_at.retain(|&h, _| unsafe { IsWindow(HWND(h as *mut _)).as_bool() });
+        }
+        if self.copy_data_depth.load(Ordering::Acquire) == 0 {
+            st.key_mutation_seq.clear();
+            st.guid_mutation_seq.clear();
         }
         changed
     }
@@ -843,14 +975,30 @@ impl TrayProxyInner {
     }
 
     fn handle_copy_data(&self, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-        let Some(_guard) = DepthGuard::try_enter(&self.copy_data_depth, MAX_REENTRANT_PROXY_DEPTH)
+        let Some(guard) =
+            DepthGuard::try_enter(&self.copy_data_depth, MAX_REENTRANT_COPY_DATA_DEPTH)
         else {
             return LRESULT(0);
+        };
+        struct MutationLogCleanup<'a> {
+            guard: Option<DepthGuard<'a>>,
+            inner: &'a TrayProxyInner,
+        }
+        impl Drop for MutationLogCleanup<'_> {
+            fn drop(&mut self) {
+                drop(self.guard.take());
+                self.inner.clear_mutation_log_if_idle();
+            }
+        }
+        let _cleanup = MutationLogCleanup {
+            guard: Some(guard),
+            inner: self,
         };
 
         let mut handled_rect_reply: Option<LRESULT> = None;
         let mut parsed_pkt: Option<ParsedTrayPacket> = None;
-        let mut raw_bytes_copy: Option<Vec<u8>> = None;
+        let mut raw_bytes_len: usize = 0;
+        let mut raw_bytes_ptr: *const u8 = std::ptr::null();
 
         unsafe {
             let cds_ptr = lparam.0 as *const COPYDATASTRUCT;
@@ -864,8 +1012,9 @@ impl TrayProxyInner {
                     match cds.dwData {
                         1 => {
                             if let Some(pkt) = parse_shell_tray_data(bytes) {
-                                if pkt.nim == NIM_ADD {
-                                    raw_bytes_copy = Some(bytes.to_vec());
+                                if pkt.nim == NIM_ADD && bytes.len() <= MAX_SHELL_TRAY_PROBE_BYTES {
+                                    raw_bytes_ptr = bytes.as_ptr();
+                                    raw_bytes_len = bytes.len();
                                 }
                                 parsed_pkt = Some(pkt);
                             }
@@ -885,59 +1034,155 @@ impl TrayProxyInner {
                 return reply;
             }
 
-            // Synchronously capture `HICON` pixels and process metadata BEFORE forwarding /
-            // returning `WM_COPYDATA` (the sender may call `DestroyIcon` immediately on return!).
-            let pre_extracted = parsed_pkt.as_ref().and_then(|pkt| {
-                if (pkt.flags & NIF_ICON) != 0 && !pkt.hicon.is_invalid() {
-                    icon_loader::pixels_from_hicon(pkt.hicon)
-                } else {
-                    None
-                }
-            });
-            let (pre_proc_name, pre_exe_path, target_hwnd_live) = parsed_pkt
+            let has_valid_target = parsed_pkt
                 .as_ref()
-                .map(|pkt| {
-                    if !pkt.target_hwnd.is_invalid() {
-                        let live = IsWindow(pkt.target_hwnd).as_bool();
-                        let (pn, ep) = query_window_process_info(pkt.target_hwnd);
-                        (pn, ep, live)
+                .is_some_and(|pkt| !pkt.target_hwnd.is_invalid() || pkt.guid.is_some());
+
+            // Resolve process metadata and exclusion filtering BEFORE extracting `HICON` pixels
+            // or copying `WM_COPYDATA` payloads for `NIM_MODIFY` probes.
+            let (pre_proc_name, pre_exe_path, target_hwnd_live) = if has_valid_target {
+                parsed_pkt
+                    .as_ref()
+                    .map(|pkt| {
+                        if !pkt.target_hwnd.is_invalid() {
+                            let live = IsWindow(pkt.target_hwnd).as_bool();
+                            let (pn, ep) = query_window_process_info(pkt.target_hwnd);
+                            (pn, ep, live)
+                        } else {
+                            (String::new(), None, false)
+                        }
+                    })
+                    .unwrap_or((String::new(), None, false))
+            } else {
+                (String::new(), None, false)
+            };
+            let pre_proc_lower = pre_proc_name.to_lowercase();
+            let is_excluded = is_excluded_tray_process(&pre_proc_lower);
+
+            // Synchronously capture `HICON` pixels ONLY for non-excluded valid packets BEFORE
+            // forwarding / returning `WM_COPYDATA` (the sender may call `DestroyIcon` on return!).
+            let pre_extracted = if has_valid_target && !is_excluded {
+                parsed_pkt.as_ref().and_then(|pkt| {
+                    if (pkt.flags & NIF_ICON) != 0 && !pkt.hicon.is_invalid() {
+                        icon_loader::pixels_from_hicon(pkt.hicon)
                     } else {
-                        (String::new(), None, false)
+                        None
                     }
                 })
-                .unwrap_or((String::new(), None, false));
-            let pre_proc_lower = pre_proc_name.to_lowercase();
-            let (already_tracked, was_locally_hosted, needs_full_add) = parsed_pkt
-                .as_ref()
-                .map(|pkt| self.tracked_icon_state(pkt.target_hwnd, pkt.uid, pkt.guid))
-                .unwrap_or((false, false, false));
+            } else {
+                None
+            };
+            let snap = if has_valid_target && !is_excluded {
+                parsed_pkt
+                    .as_ref()
+                    .map(|pkt| {
+                        self.tracked_icon_snapshot(
+                            pkt.target_hwnd,
+                            pkt.uid,
+                            pkt.guid,
+                            pre_exe_path.as_deref(),
+                            &pre_proc_lower,
+                        )
+                    })
+                    .unwrap_or(TrackedIconSnapshot {
+                        already_tracked: false,
+                        was_locally_hosted: false,
+                        needs_full_add: false,
+                        guid_conflict: false,
+                        matched_key: None,
+                        mutation_seq: 0,
+                    })
+            } else {
+                TrackedIconSnapshot {
+                    already_tracked: false,
+                    was_locally_hosted: false,
+                    needs_full_add: false,
+                    guid_conflict: false,
+                    matched_key: None,
+                    mutation_seq: 0,
+                }
+            };
 
-            // Always forward transparently to verified real Explorer Shell_TrayWnd so native state stays synced!
+            // Copy at most `MAX_SHELL_TRAY_PROBE_BYTES` once when a `NIM_MODIFY` probe may be needed.
+            let mut raw_bytes_copy = if has_valid_target
+                && !is_excluded
+                && !snap.guid_conflict
+                && !raw_bytes_ptr.is_null()
+                && raw_bytes_len > 0
+                && raw_bytes_len <= MAX_SHELL_TRAY_PROBE_BYTES
+                && (!snap.already_tracked || (snap.needs_full_add && !snap.was_locally_hosted))
+            {
+                Some(std::slice::from_raw_parts(raw_bytes_ptr, raw_bytes_len).to_vec())
+            } else {
+                None
+            };
+
+            // Always forward transparently to verified real Explorer Shell_TrayWnd so native state stays synced,
+            // backing off briefly after repeated timeouts to avoid stacking UI freezes when Explorer hangs.
             let explorer_tray = self.resolve_explorer_tray();
             let mut fwd_res = 0usize;
             let mut fwd_sent = false;
             if let Some(tray) = explorer_tray {
-                fwd_sent = SendMessageTimeoutW(
-                    tray,
-                    WM_COPYDATA,
-                    wparam,
-                    lparam,
-                    SMTO_ABORTIFHUNG,
-                    80,
-                    Some(&mut fwd_res),
-                )
-                .0 != 0;
+                let now = Instant::now();
+                if !self.is_explorer_backed_off(now) {
+                    fwd_sent = SendMessageTimeoutW(
+                        tray,
+                        WM_COPYDATA,
+                        wparam,
+                        lparam,
+                        SMTO_ABORTIFHUNG,
+                        80,
+                        Some(&mut fwd_res),
+                    )
+                    .0 != 0;
+                    if fwd_sent {
+                        self.clear_explorer_timeout();
+                    } else if self.is_valid_explorer_tray(tray) {
+                        self.record_explorer_timeout(now);
+                    }
+                }
+            }
+
+            if !has_valid_target || is_excluded {
+                return LRESULT(fwd_res as isize);
+            }
+
+            let Some(pkt) = parsed_pkt else {
+                return LRESULT(fwd_res as isize);
+            };
+
+            // If a re-entrant packet mutated or deleted this exact `(hwnd, uid)` or `GUID` while
+            // we were waiting on Explorer, do NOT probe, adopt, or commit using our stale snapshot.
+            if self.has_conflicting_mutation_since(
+                snap.mutation_seq,
+                pkt.target_hwnd,
+                pkt.uid,
+                pkt.guid,
+                snap.matched_key,
+            ) {
+                return LRESULT(fwd_res as isize);
             }
 
             let mut explorer_accepted = fwd_sent && fwd_res != 0;
-            let parsed_nim = parsed_pkt.as_ref().map(|p| p.nim);
 
-            // If an untracked app replayed `NIM_ADD` and real Explorer returned 0 only because
-            // Explorer ALREADY holds that icon, probe real Explorer with `NIM_MODIFY` first so
-            // Explorer stays synced in place.
-            if !explorer_accepted && fwd_sent && parsed_nim == Some(NIM_ADD) && !already_tracked {
-                if let (Some(tray), Some(ref raw)) = (explorer_tray, raw_bytes_copy.as_ref()) {
-                    if let Some(mut patched) = patch_shell_tray_nim(raw, NIM_MODIFY) {
+            // If an untracked or half-tracked (`needs_full_add`) app replayed `NIM_ADD` and real
+            // Explorer returned 0 only because Explorer ALREADY holds that icon, probe real
+            // Explorer with `NIM_MODIFY` first so Explorer stays synced in place (reusing the
+            // single bounded probe buffer with an in-place opcode patch).
+            if should_probe_nim_modify(
+                explorer_accepted,
+                fwd_sent,
+                pkt.nim,
+                snap.already_tracked,
+                snap.was_locally_hosted,
+                snap.needs_full_add,
+                snap.guid_conflict,
+            ) {
+                if let (Some(tray), Some(patched)) = (explorer_tray, raw_bytes_copy.as_mut()) {
+                    let now = Instant::now();
+                    if !self.is_explorer_backed_off(now)
+                        && patch_shell_tray_nim_in_place(patched, NIM_MODIFY)
+                    {
                         let mod_cds = COPYDATASTRUCT {
                             dwData: 1,
                             cbData: patched.len() as u32,
@@ -954,81 +1199,104 @@ impl TrayProxyInner {
                             Some(&mut mod_res),
                         )
                         .0 != 0;
-                        if mod_sent && mod_res != 0 {
-                            fwd_res = mod_res;
-                            explorer_accepted = true;
+                        if mod_sent {
+                            self.clear_explorer_timeout();
+                            if mod_res != 0 {
+                                fwd_res = mod_res;
+                                explorer_accepted = true;
+                            }
+                        } else if self.is_valid_explorer_tray(tray) {
+                            self.record_explorer_timeout(now);
                         }
                     }
                 }
+            }
+
+            if self.has_conflicting_mutation_since(
+                snap.mutation_seq,
+                pkt.target_hwnd,
+                pkt.uid,
+                pkt.guid,
+                snap.matched_key,
+            ) {
+                return LRESULT(fwd_res as isize);
             }
 
             // Local-host fallback when real Explorer is broken / rejects valid third-party tray
             // icons (e.g. post-restart Windows 11 `Shell_TrayWnd` returning E_FAIL to Wallpaper
             // Engine or WeChat 4.0 after HWND/GUID recreation):
+            // - Never override a legitimate cross-EXE GUID conflict.
             // - Valid untracked `NIM_ADD`: DeskPad adopts & hosts the icon locally (`fwd_res = 1`)
             //   so apps like WeChat are never dropped and Wallpaper Engine stops its 1s retry loop!
             // - Subsequent `NIM_MODIFY` / `NIM_SETVERSION` / `NIM_DELETE` for a locally-hosted
             //   icon also return `1` so the app completes setup cleanly without tearing down.
             let mut adopted_locally = false;
-            if fwd_res == 0 {
-                if let Some(ref pkt) = parsed_pkt {
-                    match pkt.nim {
-                        NIM_ADD => {
-                            let can_adopt = is_adoptable_nim_add(
-                                pkt,
-                                target_hwnd_live,
-                                pre_extracted.is_some(),
-                                &pre_proc_lower,
-                            );
-                            if (!already_tracked && can_adopt)
-                                || (already_tracked
-                                    && (self.is_self_broadcast_active()
-                                        || !fwd_sent
-                                        || was_locally_hosted
-                                        || needs_full_add))
-                            {
-                                fwd_res = 1;
-                                adopted_locally = true;
-                            }
+            if fwd_res == 0 && !snap.guid_conflict {
+                match pkt.nim {
+                    NIM_ADD => {
+                        let can_adopt = is_adoptable_nim_add(
+                            &pkt,
+                            target_hwnd_live,
+                            pre_extracted.is_some(),
+                            &pre_proc_lower,
+                            snap.guid_conflict,
+                        );
+                        if (!snap.already_tracked && can_adopt)
+                            || (snap.already_tracked
+                                && (self.is_self_broadcast_active()
+                                    || !fwd_sent
+                                    || snap.was_locally_hosted
+                                    || (snap.needs_full_add && can_adopt)))
+                        {
+                            fwd_res = 1;
+                            adopted_locally = true;
                         }
-                        NIM_MODIFY | NIM_SETVERSION | NIM_DELETE => {
-                            if was_locally_hosted || (!fwd_sent && already_tracked) {
-                                fwd_res = 1;
-                                adopted_locally = pkt.nim != NIM_DELETE;
-                            }
-                        }
-                        _ => {}
                     }
+                    NIM_MODIFY | NIM_SETVERSION | NIM_DELETE => {
+                        if snap.was_locally_hosted || (!fwd_sent && snap.already_tracked) {
+                            fwd_res = 1;
+                            adopted_locally = pkt.nim != NIM_DELETE;
+                        }
+                    }
+                    _ => {}
                 }
             }
 
             // Never commit a rejected `NIM_ADD` (`fwd_res == 0`) into `TrayStore` (eliminates
             // ghost icon flash / resize jitter for dead/excluded/duplicate rejected additions).
-            if let Some(pkt) = parsed_pkt {
-                if should_commit_tray_packet(pkt.nim, fwd_res) {
-                    self.apply_tray_packet_with_context(
-                        pkt,
-                        pre_extracted,
-                        pre_proc_name,
-                        pre_exe_path,
-                        adopted_locally,
-                        explorer_accepted,
-                    );
-                }
+            if should_commit_tray_packet(pkt.nim, fwd_res) {
+                self.apply_tray_packet_with_context(
+                    pkt,
+                    pre_extracted,
+                    pre_proc_name,
+                    pre_exe_path,
+                    adopted_locally,
+                    explorer_accepted,
+                    Some((snap.mutation_seq, snap.matched_key)),
+                );
             }
 
             LRESULT(fwd_res as isize)
         }
     }
 
-    fn tracked_icon_state(
+    fn tracked_icon_snapshot(
         &self,
         target_hwnd: HWND,
         uid: u32,
         guid: Option<GUID>,
-    ) -> (bool, bool, bool) {
+        incoming_exe: Option<&Path>,
+        incoming_proc: &str,
+    ) -> TrackedIconSnapshot {
         let Ok(st) = self.store.lock() else {
-            return (false, false, false);
+            return TrackedIconSnapshot {
+                already_tracked: false,
+                was_locally_hosted: false,
+                needs_full_add: false,
+                guid_conflict: false,
+                matched_key: None,
+                mutation_seq: 0,
+            };
         };
         let key = TrayIconId {
             hwnd_raw: target_hwnd.0 as isize,
@@ -1036,15 +1304,44 @@ impl TrayProxyInner {
         };
         if let Some(it) = st.items.get(&key) {
             let needs_add = it.callback_msg == 0 || it.pixels.is_none();
-            return (true, st.locally_hosted.contains(&key), needs_add);
+            return TrackedIconSnapshot {
+                already_tracked: true,
+                was_locally_hosted: st.locally_hosted.contains(&key),
+                needs_full_add: needs_add,
+                guid_conflict: false,
+                matched_key: Some(key),
+                mutation_seq: st.mutation_seq,
+            };
         }
         if let Some(g) = guid {
             if let Some((&k, it)) = st.items.iter().find(|(_, it)| it.guid == Some(g)) {
+                let existing_live = unsafe { IsWindow(it.target_hwnd).as_bool() };
+                let conflict = is_guid_conflict_with_existing(
+                    it.exe_path.as_deref(),
+                    &it.proc_name,
+                    existing_live,
+                    incoming_exe,
+                    incoming_proc,
+                );
                 let needs_add = it.callback_msg == 0 || it.pixels.is_none();
-                return (true, st.locally_hosted.contains(&k), needs_add);
+                return TrackedIconSnapshot {
+                    already_tracked: !conflict,
+                    was_locally_hosted: !conflict && st.locally_hosted.contains(&k),
+                    needs_full_add: !conflict && needs_add,
+                    guid_conflict: conflict,
+                    matched_key: Some(k),
+                    mutation_seq: st.mutation_seq,
+                };
             }
         }
-        (false, false, false)
+        TrackedIconSnapshot {
+            already_tracked: false,
+            was_locally_hosted: false,
+            needs_full_add: false,
+            guid_conflict: false,
+            matched_key: None,
+            mutation_seq: st.mutation_seq,
+        }
     }
 
     fn try_answer_icon_rect(&self, bytes: &[u8]) -> Option<LRESULT> {
@@ -1084,9 +1381,18 @@ impl TrayProxyInner {
         } else {
             (String::new(), None)
         };
-        self.apply_tray_packet_with_context(pkt, extracted_pixels, proc_name, exe_path, false, true);
+        self.apply_tray_packet_with_context(
+            pkt,
+            extracted_pixels,
+            proc_name,
+            exe_path,
+            false,
+            true,
+            None,
+        );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_tray_packet_with_context(
         &self,
         pkt: ParsedTrayPacket,
@@ -1095,6 +1401,7 @@ impl TrayProxyInner {
         exe_path: Option<PathBuf>,
         adopted_locally: bool,
         explorer_accepted: bool,
+        expected_since_seq: Option<(u64, Option<TrayIconId>)>,
     ) {
         // MSDN allows `NIF_GUID` operations (`NIM_DELETE` / `NIM_MODIFY` / `NIM_SETVERSION`) to
         // identify an existing icon purely by `guidItem` even if `hWnd` is NULL.
@@ -1121,6 +1428,12 @@ impl TrayProxyInner {
                 hwnd_raw: pkt.target_hwnd.0 as isize,
                 uid: pkt.uid,
             };
+            if let Some((since_seq, snapshot_key)) = expected_since_seq {
+                if st.has_conflicting_mutation_since(since_seq, incoming_key, pkt.guid, snapshot_key)
+                {
+                    return;
+                }
+            }
             let guid_matched_key = if !st.items.contains_key(&incoming_key) {
                 pkt.guid.and_then(|g| {
                     st.items
@@ -1135,31 +1448,51 @@ impl TrayProxyInner {
             match pkt.nim {
                 NIM_DELETE => {
                     let del_key = guid_matched_key.unwrap_or(incoming_key);
-                    if st.items.remove(&del_key).is_some() {
+                    let removed_guid = if let Some(removed) = st.items.remove(&del_key) {
                         st.last_anchor_rects.remove(&del_key);
                         st.blink_trackers.remove(&del_key);
                         st.last_icon_hashes.remove(&del_key);
                         st.fallback_icon_in_flight.remove(&del_key);
                         st.locally_hosted.remove(&del_key);
                         changed = true;
-                    }
+                        removed.guid
+                    } else {
+                        None
+                    };
+                    st.record_mutation(&[del_key, incoming_key], &[pkt.guid, removed_guid]);
                 }
                 NIM_SETVERSION => {
                     let ver_key = guid_matched_key.unwrap_or(incoming_key);
+                    let mut existing_guid = None;
                     if let Some(item) = st.items.get_mut(&ver_key) {
                         item.version = pkt.version;
+                        existing_guid = item.guid;
                     }
                     if explorer_accepted {
                         st.locally_hosted.remove(&ver_key);
                     }
+                    st.record_mutation(&[ver_key, incoming_key], &[pkt.guid, existing_guid]);
                 }
                 NIM_ADD | NIM_MODIFY => {
                     // If an app using `NIF_GUID` (e.g. Electron / Codex / Outlook / TranslucentTB)
                     // recreated its tray HWND or restarted before `prune_dead_icons()` ran, migrate
-                    // the existing GUID entry to the NEW live `(target_hwnd, uid)` key instead of
-                    // leaving `entry.target_hwnd` pointing at the dead old HWND!
+                    // the existing GUID entry to the NEW live `(target_hwnd, uid)` key ONLY when
+                    // ownership matches (never let a different executable hijack a GUID!).
                     let key = if let Some(old_k) = guid_matched_key {
                         if !pkt.target_hwnd.is_invalid() && old_k != incoming_key {
+                            if let Some(existing) = st.items.get(&old_k) {
+                                let existing_live =
+                                    unsafe { IsWindow(existing.target_hwnd).as_bool() };
+                                if is_guid_conflict_with_existing(
+                                    existing.exe_path.as_deref(),
+                                    &existing.proc_name,
+                                    existing_live,
+                                    exe_path.as_deref(),
+                                    &proc_lower,
+                                ) {
+                                    return;
+                                }
+                            }
                             if let Some(mut migrated) = st.items.remove(&old_k) {
                                 migrated.id = incoming_key;
                                 migrated.target_hwnd = pkt.target_hwnd;
@@ -1408,6 +1741,15 @@ impl TrayProxyInner {
                         st.locally_hosted.remove(&key);
                     }
 
+                    let mut keys_to_bump = vec![key];
+                    if let Some(old_k) = guid_matched_key {
+                        if old_k != key {
+                            keys_to_bump.push(old_k);
+                        }
+                    }
+                    let entry_guid = st.items.get(&key).and_then(|it| it.guid);
+                    st.record_mutation(&keys_to_bump, &[pkt.guid, entry_guid]);
+
                     changed = true;
                 }
                 _ => {}
@@ -1495,17 +1837,22 @@ impl TrayProxyInner {
         if self.taskbar_created_msg != 0 && msg == self.taskbar_created_msg {
             return LRESULT(0);
         }
-        let Some(_guard) = DepthGuard::try_enter(&self.forward_depth, MAX_REENTRANT_PROXY_DEPTH)
+        let Some(_guard) = DepthGuard::try_enter(&self.forward_depth, MAX_REENTRANT_FORWARD_DEPTH)
         else {
             return LRESULT(0);
         };
+
+        let now = Instant::now();
+        if self.is_explorer_backed_off(now) {
+            return LRESULT(0);
+        }
 
         unsafe {
             let Some(tray) = self.resolve_explorer_tray() else {
                 return LRESULT(0);
             };
             let mut fwd_res = 0usize;
-            let _ = SendMessageTimeoutW(
+            let sent = SendMessageTimeoutW(
                 tray,
                 msg,
                 wparam,
@@ -1513,7 +1860,13 @@ impl TrayProxyInner {
                 SMTO_ABORTIFHUNG,
                 250,
                 Some(&mut fwd_res),
-            );
+            )
+            .0 != 0;
+            if sent {
+                self.clear_explorer_timeout();
+            } else if self.is_valid_explorer_tray(tray) {
+                self.record_explorer_timeout(now);
+            }
             LRESULT(fwd_res as isize)
         }
     }
@@ -1521,6 +1874,20 @@ impl TrayProxyInner {
 
 impl Drop for TrayProxy {
     fn drop(&mut self) {
+        let mut hosted_targets: Vec<isize> = Vec::new();
+        if let Ok(st) = self.inner.store.lock() {
+            for id in &st.locally_hosted {
+                if let Some(it) = st.items.get(id) {
+                    let raw = it.target_hwnd.0 as isize;
+                    if raw != 0
+                        && raw != self.proxy_hwnd.0 as isize
+                        && !hosted_targets.contains(&raw)
+                    {
+                        hosted_targets.push(raw);
+                    }
+                }
+            }
+        }
         unsafe {
             crate::core::win32_util::unbind_wnd_arc::<TrayProxyInner>(self.proxy_hwnd);
             if !self.inner.child_notify_hwnd.is_invalid() {
@@ -1536,6 +1903,27 @@ impl Drop for TrayProxy {
             if let Ok(hinst) = GetModuleHandleW(None) {
                 let _ = UnregisterClassW(w!("TrayNotifyWnd"), hinst);
                 let _ = UnregisterClassW(w!("Shell_TrayWnd"), hinst);
+            }
+            // Give any locally-hosted third-party icons an immediate targeted chance to re-register
+            // with native Explorer now that our proxy `Shell_TrayWnd` is gone. Skip in unit tests
+            // so test fixtures never poke live desktop apps.
+            if !cfg!(test)
+                && !hosted_targets.is_empty()
+                && find_explorer_shell_tray(self.inner.own_pid).is_some()
+            {
+                let tc = if self.inner.taskbar_created_msg != 0 {
+                    self.inner.taskbar_created_msg
+                } else {
+                    RegisterWindowMessageW(w!("TaskbarCreated"))
+                };
+                if tc != 0 {
+                    for raw in hosted_targets {
+                        let target = HWND(raw as *mut _);
+                        if IsWindow(target).as_bool() {
+                            let _ = SendNotifyMessageW(target, tc, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                }
             }
         }
     }
@@ -1568,16 +1956,70 @@ fn is_excluded_tray_process(proc_lower: &str) -> bool {
     )
 }
 
+/// Returns `true` when two tray registrations sharing a `guidItem` belong to incompatible
+/// executables (legitimate cross-EXE GUID collision — must never migrate or adopt locally!).
+fn is_guid_conflict_with_existing(
+    existing_exe: Option<&Path>,
+    existing_proc: &str,
+    existing_hwnd_live: bool,
+    incoming_exe: Option<&Path>,
+    incoming_proc: &str,
+) -> bool {
+    if let (Some(ex), Some(inc)) = (existing_exe, incoming_exe) {
+        let ex_s = ex.to_string_lossy().to_ascii_lowercase();
+        let inc_s = inc.to_string_lossy().to_ascii_lowercase();
+        if ex_s == inc_s {
+            return false;
+        }
+        let ex_name = ex.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let inc_name = inc.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !existing_hwnd_live && !ex_name.is_empty() && ex_name.eq_ignore_ascii_case(inc_name) {
+            return false;
+        }
+        return true;
+    }
+    let ex_p = existing_proc.trim();
+    let inc_p = incoming_proc.trim();
+    if !ex_p.is_empty() && !inc_p.is_empty() && !ex_p.eq_ignore_ascii_case(inc_p) {
+        return true;
+    }
+    false
+}
+
+/// Returns `true` when a rejected `NIM_ADD` should probe real Explorer with `NIM_MODIFY` first
+/// (covers both untracked icons and half-tracked `needs_full_add` icons that are not locally hosted).
+#[inline]
+fn should_probe_nim_modify(
+    explorer_accepted: bool,
+    fwd_sent: bool,
+    nim: u32,
+    already_tracked: bool,
+    was_locally_hosted: bool,
+    needs_full_add: bool,
+    guid_conflict: bool,
+) -> bool {
+    !explorer_accepted
+        && fwd_sent
+        && nim == NIM_ADD
+        && !guid_conflict
+        && (!already_tracked || (needs_full_add && !was_locally_hosted))
+}
+
 /// Returns `true` when an untracked `NIM_ADD` carries a live third-party window and valid icon
-/// metadata (pixels, callback message, tooltip, or GUID), making it safe for DeskPad to host
-/// locally even when Windows Explorer's `Shell_TrayWnd` temporarily returns `0 (E_FAIL)`.
+/// metadata (pixels, callback message, or tooltip) with no cross-EXE GUID conflict, making it safe
+/// for DeskPad to host locally even when Explorer's `Shell_TrayWnd` temporarily returns `0 (E_FAIL)`.
 fn is_adoptable_nim_add(
     pkt: &ParsedTrayPacket,
     target_hwnd_live: bool,
     has_icon_pixels: bool,
     proc_lower: &str,
+    guid_conflict: bool,
 ) -> bool {
-    if pkt.nim != NIM_ADD || !target_hwnd_live || is_excluded_tray_process(proc_lower) {
+    if pkt.nim != NIM_ADD
+        || !target_hwnd_live
+        || guid_conflict
+        || is_excluded_tray_process(proc_lower)
+    {
         return false;
     }
     let has_callback = (pkt.flags & NIF_MESSAGE) != 0 && pkt.callback_msg != 0;
@@ -1587,7 +2029,7 @@ fn is_adoptable_nim_add(
             .as_deref()
             .map(|t| !t.trim().is_empty())
             .unwrap_or(false);
-    has_icon_pixels || has_callback || has_tip || pkt.guid.is_some()
+    has_icon_pixels || has_callback || has_tip
 }
 
 /// Returns `true` when `TrayProxy` should commit a parsed `SHELLTRAYDATA` packet into its local
@@ -1598,14 +2040,30 @@ fn should_commit_tray_packet(nim: u32, final_res: usize) -> bool {
     nim != NIM_ADD || final_res != 0
 }
 
-/// Returns a copy of a valid `SHELLTRAYDATA` buffer with its `dwMessage` (`bytes[4..8]`) patched
-/// to `new_nim` (used to probe real Explorer with `NIM_MODIFY` when a `NIM_ADD` replay returned 0).
+/// Patches `dwMessage` (`bytes[4..8]`) of a bounded, valid `SHELLTRAYDATA` buffer in place.
+fn patch_shell_tray_nim_in_place(bytes: &mut [u8], new_nim: u32) -> bool {
+    if bytes.len() < 12
+        || bytes.len() > MAX_SHELL_TRAY_PROBE_BYTES
+        || read_u32_le(bytes, 0) != Some(SHELLTRAYDATA_SIGNATURE)
+    {
+        return false;
+    }
+    bytes[4..8].copy_from_slice(&new_nim.to_le_bytes());
+    true
+}
+
+/// Returns a copy of a valid, bounded `SHELLTRAYDATA` buffer with its `dwMessage` (`bytes[4..8]`)
+/// patched to `new_nim` (used to probe real Explorer with `NIM_MODIFY` when a `NIM_ADD` replay returned 0).
+#[cfg(test)]
 fn patch_shell_tray_nim(bytes: &[u8], new_nim: u32) -> Option<Vec<u8>> {
-    if bytes.len() < 12 || read_u32_le(bytes, 0)? != SHELLTRAYDATA_SIGNATURE {
+    if bytes.len() < 12
+        || bytes.len() > MAX_SHELL_TRAY_PROBE_BYTES
+        || read_u32_le(bytes, 0)? != SHELLTRAYDATA_SIGNATURE
+    {
         return None;
     }
     let mut patched = bytes.to_vec();
-    patched[4..8].copy_from_slice(&new_nim.to_le_bytes());
+    patch_shell_tray_nim_in_place(&mut patched, new_nim);
     Some(patched)
 }
 
@@ -2253,24 +2711,35 @@ mod tests {
         assert_eq!(parsed.tooltip.as_deref(), Some("Wallpaper Engine"));
         // Original buffer remains untouched
         assert_eq!(read_u32_le(&buf, 4), Some(NIM_ADD));
-        // Invalid signature or short buffer returns None
+        // Invalid signature, short buffer, or oversized payload (> MAX_SHELL_TRAY_PROBE_BYTES) returns None
         assert!(patch_shell_tray_nim(&[0u8; 8], NIM_MODIFY).is_none());
         assert!(patch_shell_tray_nim(&[0u8; 32], NIM_MODIFY).is_none());
+        let mut oversized = vec![0u8; MAX_SHELL_TRAY_PROBE_BYTES + 1];
+        oversized[0..4].copy_from_slice(&SHELLTRAYDATA_SIGNATURE.to_le_bytes());
+        assert!(patch_shell_tray_nim(&oversized, NIM_MODIFY).is_none());
+        assert!(!patch_shell_tray_nim_in_place(&mut oversized, NIM_MODIFY));
 
-        // 3. Local-host adoption rules: valid third-party `NIM_ADD` (Wallpaper Engine / WeChat)
+        // 3. Local-host adoption & probe rules: valid third-party `NIM_ADD` (Wallpaper Engine / WeChat)
         //    is adopted cleanly when Explorer returns E_FAIL, while dead HWNDs, empty packets,
-        //    and excluded Windows shell processes are never adopted.
+        //    bare GUID-only packets, cross-EXE GUID conflicts, and excluded shell processes are rejected.
         let wp_pkt = parse_shell_tray_data(&buf).unwrap();
-        assert!(is_adoptable_nim_add(&wp_pkt, true, false, "wallpaper64"));
-        assert!(is_adoptable_nim_add(&wp_pkt, true, true, "weixin"));
-        assert!(!is_adoptable_nim_add(&wp_pkt, false, true, "wallpaper64"));
-        assert!(!is_adoptable_nim_add(&wp_pkt, true, true, "explorer"));
-        assert!(!is_adoptable_nim_add(&wp_pkt, true, true, "locationnotificationwindows"));
+        assert!(is_adoptable_nim_add(&wp_pkt, true, false, "wallpaper64", false));
+        assert!(is_adoptable_nim_add(&wp_pkt, true, true, "weixin", false));
+        assert!(!is_adoptable_nim_add(&wp_pkt, true, true, "weixin", true));
+        assert!(!is_adoptable_nim_add(&wp_pkt, false, true, "wallpaper64", false));
+        assert!(!is_adoptable_nim_add(&wp_pkt, true, true, "explorer", false));
+        assert!(!is_adoptable_nim_add(
+            &wp_pkt,
+            true,
+            true,
+            "locationnotificationwindows",
+            false
+        ));
         let empty_pkt = ParsedTrayPacket {
             nim: NIM_ADD,
             target_hwnd: HWND(0x1234usize as *mut _),
             uid: 1,
-            flags: 0,
+            flags: NIF_GUID,
             callback_msg: 0,
             hicon: HICON::default(),
             tooltip: None,
@@ -2278,13 +2747,58 @@ mod tests {
             state: 0,
             state_mask: 0,
             version: 0,
-            guid: None,
+            guid: Some(GUID::from_u128(0x11112222_3333_4444_5555_666677778888)),
         };
-        assert!(!is_adoptable_nim_add(&empty_pkt, true, false, "unknown"));
+        assert!(!is_adoptable_nim_add(&empty_pkt, true, false, "unknown", false));
+
+        // Half-tracked (`already_tracked && needs_full_add && !was_locally_hosted`) MUST still probe NIM_MODIFY.
+        assert!(should_probe_nim_modify(false, true, NIM_ADD, false, false, false, false));
+        assert!(should_probe_nim_modify(false, true, NIM_ADD, true, false, true, false));
+        assert!(!should_probe_nim_modify(false, true, NIM_ADD, true, true, true, false));
+        assert!(!should_probe_nim_modify(false, true, NIM_ADD, true, false, false, false));
+        assert!(!should_probe_nim_modify(false, true, NIM_ADD, false, false, false, true));
+        assert!(!should_probe_nim_modify(true, true, NIM_ADD, false, false, false, false));
+        assert!(!should_probe_nim_modify(false, false, NIM_ADD, false, false, false, false));
+
+        // Cross-EXE GUID ownership verification
+        assert!(!is_guid_conflict_with_existing(
+            Some(Path::new(r"C:\Apps\Weixin.exe")),
+            "weixin",
+            true,
+            Some(Path::new(r"c:\apps\weixin.exe")),
+            "weixin",
+        ));
+        assert!(is_guid_conflict_with_existing(
+            Some(Path::new(r"C:\Apps\AppA.exe")),
+            "appa",
+            true,
+            Some(Path::new(r"C:\Apps\AppB.exe")),
+            "appb",
+        ));
+        assert!(is_guid_conflict_with_existing(
+            Some(Path::new(r"C:\Apps\AppA.exe")),
+            "appa",
+            false,
+            Some(Path::new(r"C:\Apps\AppB.exe")),
+            "appb",
+        ));
+        assert!(!is_guid_conflict_with_existing(
+            Some(Path::new(r"C:\Discord\app-1.0\Discord.exe")),
+            "discord",
+            false,
+            Some(Path::new(r"C:\Discord\app-2.0\Discord.exe")),
+            "discord",
+        ));
+        assert!(is_guid_conflict_with_existing(
+            Some(Path::new(r"C:\Discord\app-1.0\Discord.exe")),
+            "discord",
+            true,
+            Some(Path::new(r"C:\Discord\app-2.0\Discord.exe")),
+            "discord",
+        ));
 
         // 4. Re-entrant `DepthGuard` allows concurrent `WM_COPYDATA` replies during
-        //    `TaskbarCreated` storms (e.g. QQ arriving while WeChat/Wallpaper Engine is waiting on
-        //    Explorer `SendMessageTimeoutW`) while still strictly bounding runaway recursion!
+        //    `TaskbarCreated` storms while strictly bounding runaway recursion!
         let depth = AtomicU32::new(0);
         {
             let _g1 = DepthGuard::try_enter(&depth, 3).expect("depth 0 -> 1");
@@ -2293,5 +2807,290 @@ mod tests {
             assert!(DepthGuard::try_enter(&depth, 3).is_none(), "must bound at max_depth");
         }
         assert_eq!(depth.load(Ordering::Acquire), 0, "depth must unwind cleanly on drop");
+    }
+
+    #[test]
+    fn locally_hosted_lifecycle_and_reentrant_seq_guard_and_backoff() {
+        let proxy = TrayProxy::start(HWND::default()).expect("TrayProxy::start failed");
+        let live_hwnd = proxy.proxy_hwnd;
+        let dead_hwnd = HWND(0x0011_4455usize as *mut _);
+        let guid = GUID::from_u128(0xaaaa_bbbb_cccc_dddd_eeee_0000_1111_2222);
+        let make_pkt = |nim: u32, hwnd: HWND, uid: u32, tip: Option<&str>, g: Option<GUID>, ver: u32| {
+            ParsedTrayPacket {
+                nim,
+                target_hwnd: hwnd,
+                uid,
+                flags: (if tip.is_some() { NIF_TIP } else { 0 })
+                    | (if g.is_some() { NIF_GUID } else { 0 })
+                    | if nim == NIM_ADD || nim == NIM_MODIFY {
+                        NIF_MESSAGE
+                    } else {
+                        0
+                    },
+                callback_msg: 0x8002,
+                hicon: HICON::default(),
+                tooltip: tip.map(str::to_string),
+                has_balloon_info: false,
+                state: 0,
+                state_mask: 0,
+                version: ver,
+                guid: g,
+            }
+        };
+
+        // 1. NIM_ADD (locally adopted) -> NIM_MODIFY (still locally hosted) -> NIM_MODIFY (Explorer accepted clears flag)
+        let id_old = TrayIconId {
+            hwnd_raw: dead_hwnd.0 as isize,
+            uid: 10,
+        };
+        proxy.inner.apply_tray_packet_with_context(
+            make_pkt(NIM_ADD, dead_hwnd, 10, Some("WE1"), Some(guid), 0),
+            None,
+            "wallpaper64".into(),
+            Some(PathBuf::from(r"C:\WP\wallpaper64.exe")),
+            true,
+            false,
+            None,
+        );
+        {
+            let st = proxy.inner.store.lock().unwrap();
+            assert!(st.items.contains_key(&id_old));
+            assert!(st.locally_hosted.contains(&id_old));
+        }
+
+        proxy.inner.apply_tray_packet_with_context(
+            make_pkt(NIM_MODIFY, dead_hwnd, 10, Some("WE2"), Some(guid), 0),
+            None,
+            "wallpaper64".into(),
+            Some(PathBuf::from(r"C:\WP\wallpaper64.exe")),
+            true,
+            false,
+            None,
+        );
+        assert!(proxy.inner.store.lock().unwrap().locally_hosted.contains(&id_old));
+
+        proxy.inner.apply_tray_packet_with_context(
+            make_pkt(NIM_MODIFY, dead_hwnd, 10, Some("WE3"), Some(guid), 0),
+            None,
+            "wallpaper64".into(),
+            Some(PathBuf::from(r"C:\WP\wallpaper64.exe")),
+            false,
+            true,
+            None,
+        );
+        {
+            let st = proxy.inner.store.lock().unwrap();
+            assert!(!st.locally_hosted.contains(&id_old));
+            assert_eq!(st.items.get(&id_old).unwrap().tooltip, "WE3");
+        }
+
+        // 2. Re-adopt, then NIM_SETVERSION (local keeps flag; Explorer accepted clears flag & sets version)
+        proxy.inner.apply_tray_packet_with_context(
+            make_pkt(NIM_MODIFY, dead_hwnd, 10, Some("WE4"), Some(guid), 0),
+            None,
+            "wallpaper64".into(),
+            Some(PathBuf::from(r"C:\WP\wallpaper64.exe")),
+            true,
+            false,
+            None,
+        );
+        proxy.inner.apply_tray_packet_with_context(
+            make_pkt(NIM_SETVERSION, dead_hwnd, 10, None, Some(guid), 4),
+            None,
+            "wallpaper64".into(),
+            Some(PathBuf::from(r"C:\WP\wallpaper64.exe")),
+            false,
+            true,
+            None,
+        );
+        {
+            let st = proxy.inner.store.lock().unwrap();
+            assert!(!st.locally_hosted.contains(&id_old));
+            assert_eq!(st.items.get(&id_old).unwrap().version, 4);
+        }
+
+        // 3. Re-adopt + GUID migration (same EXE moves key & locally_hosted; different EXE is blocked!)
+        proxy.inner.apply_tray_packet_with_context(
+            make_pkt(NIM_MODIFY, dead_hwnd, 10, Some("WE5"), Some(guid), 0),
+            None,
+            "wallpaper64".into(),
+            Some(PathBuf::from(r"C:\WP\wallpaper64.exe")),
+            true,
+            false,
+            None,
+        );
+        let id_new = TrayIconId {
+            hwnd_raw: live_hwnd.0 as isize,
+            uid: 10,
+        };
+        // Cross-EXE hijack must be blocked
+        proxy.inner.apply_tray_packet_with_context(
+            make_pkt(NIM_ADD, live_hwnd, 10, Some("Evil"), Some(guid), 0),
+            None,
+            "otherapp".into(),
+            Some(PathBuf::from(r"C:\Other\otherapp.exe")),
+            true,
+            false,
+            None,
+        );
+        {
+            let st = proxy.inner.store.lock().unwrap();
+            assert!(st.items.contains_key(&id_old));
+            assert!(!st.items.contains_key(&id_new));
+            assert!(st.locally_hosted.contains(&id_old));
+        }
+        // Same-EXE migration moves both `items` and `locally_hosted`
+        proxy.inner.apply_tray_packet_with_context(
+            make_pkt(NIM_ADD, live_hwnd, 10, Some("WE6"), Some(guid), 0),
+            None,
+            "wallpaper64".into(),
+            Some(PathBuf::from(r"C:\WP\wallpaper64.exe")),
+            true,
+            false,
+            None,
+        );
+        {
+            let st = proxy.inner.store.lock().unwrap();
+            assert!(!st.items.contains_key(&id_old));
+            assert!(!st.locally_hosted.contains(&id_old));
+            assert!(st.items.contains_key(&id_new));
+            assert!(st.locally_hosted.contains(&id_new));
+        }
+
+        // 4. Stale re-entrant snapshot guard:
+        //    - Unrelated key mutation MUST NOT block outer commit.
+        //    - Same key / GUID update MUST block stale overwrite.
+        //    - Re-entrant NIM_DELETE MUST block stale outer NIM_ADD resurrection.
+        let seq_before_unrelated = proxy.inner.store.lock().unwrap().mutation_seq;
+        let other_hwnd = HWND(0x0022_3344usize as *mut _);
+        proxy.inner.apply_tray_packet_with_context(
+            make_pkt(NIM_ADD, other_hwnd, 99, Some("QQ"), None, 0),
+            None,
+            "qq".into(),
+            Some(PathBuf::from(r"C:\QQ\qq.exe")),
+            true,
+            false,
+            None,
+        );
+        proxy.inner.apply_tray_packet_with_context(
+            make_pkt(NIM_MODIFY, live_hwnd, 10, Some("WE7"), Some(guid), 0),
+            None,
+            "wallpaper64".into(),
+            Some(PathBuf::from(r"C:\WP\wallpaper64.exe")),
+            true,
+            false,
+            Some((seq_before_unrelated, Some(id_new))),
+        );
+        assert_eq!(
+            proxy.inner.store.lock().unwrap().items.get(&id_new).unwrap().tooltip,
+            "WE7"
+        );
+
+        let seq_before_update = proxy.inner.store.lock().unwrap().mutation_seq;
+        proxy.inner.apply_tray_packet_with_context(
+            make_pkt(NIM_MODIFY, live_hwnd, 10, Some("WE-NEW"), Some(guid), 0),
+            None,
+            "wallpaper64".into(),
+            Some(PathBuf::from(r"C:\WP\wallpaper64.exe")),
+            true,
+            false,
+            None,
+        );
+        proxy.inner.apply_tray_packet_with_context(
+            make_pkt(NIM_MODIFY, live_hwnd, 10, Some("WE-STALE"), Some(guid), 0),
+            None,
+            "wallpaper64".into(),
+            Some(PathBuf::from(r"C:\WP\wallpaper64.exe")),
+            true,
+            false,
+            Some((seq_before_update, Some(id_new))),
+        );
+        assert_eq!(
+            proxy.inner.store.lock().unwrap().items.get(&id_new).unwrap().tooltip,
+            "WE-NEW"
+        );
+
+        let seq_before_del = proxy.inner.store.lock().unwrap().mutation_seq;
+        proxy.inner.apply_tray_packet_with_context(
+            make_pkt(NIM_DELETE, HWND::default(), 0, None, Some(guid), 0),
+            None,
+            String::new(),
+            None,
+            false,
+            true,
+            None,
+        );
+        proxy.inner.apply_tray_packet_with_context(
+            make_pkt(NIM_ADD, live_hwnd, 10, Some("WE-ZOMBIE"), Some(guid), 0),
+            None,
+            "wallpaper64".into(),
+            Some(PathBuf::from(r"C:\WP\wallpaper64.exe")),
+            true,
+            false,
+            Some((seq_before_del, Some(id_new))),
+        );
+        {
+            let st = proxy.inner.store.lock().unwrap();
+            assert!(!st.items.contains_key(&id_new), "deleted GUID icon must not resurrect");
+            assert!(!st.locally_hosted.contains(&id_new));
+        }
+
+        // Absent-key re-entrant NIM_DELETE must also prevent an in-flight outer NIM_ADD from inserting.
+        let seq_before_absent_del = proxy.inner.store.lock().unwrap().mutation_seq;
+        let fresh_hwnd = HWND(0x0033_4455usize as *mut _);
+        let id_fresh = TrayIconId {
+            hwnd_raw: fresh_hwnd.0 as isize,
+            uid: 7,
+        };
+        proxy.inner.apply_tray_packet_with_context(
+            make_pkt(NIM_DELETE, fresh_hwnd, 7, None, None, 0),
+            None,
+            "fresh".into(),
+            Some(PathBuf::from(r"C:\Fresh\fresh.exe")),
+            false,
+            true,
+            None,
+        );
+        proxy.inner.apply_tray_packet_with_context(
+            make_pkt(NIM_ADD, fresh_hwnd, 7, Some("Ghost"), None, 0),
+            None,
+            "fresh".into(),
+            Some(PathBuf::from(r"C:\Fresh\fresh.exe")),
+            true,
+            false,
+            Some((seq_before_absent_del, None)),
+        );
+        assert!(
+            !proxy.inner.store.lock().unwrap().items.contains_key(&id_fresh),
+            "re-entrant NIM_DELETE before outer NIM_ADD commit must prevent creation"
+        );
+
+        // 5. `prune_dead_icons` removes dead entries from both `items` and `locally_hosted`
+        //    and clears mutation log when idle.
+        let id_other = TrayIconId {
+            hwnd_raw: other_hwnd.0 as isize,
+            uid: 99,
+        };
+        assert!(proxy.inner.store.lock().unwrap().locally_hosted.contains(&id_other));
+        assert!(proxy.inner.prune_dead_icons());
+        {
+            let st = proxy.inner.store.lock().unwrap();
+            assert!(!st.items.contains_key(&id_other));
+            assert!(!st.locally_hosted.contains(&id_other));
+            assert!(st.key_mutation_seq.is_empty());
+            assert!(st.guid_mutation_seq.is_empty());
+        }
+
+        // 6. Explorer timeout backoff: 1st timeout keeps forwarding; 2nd consecutive timeout backs off;
+        //    success or Explorer restart clears immediately.
+        let t0 = Instant::now();
+        assert!(!proxy.inner.is_explorer_backed_off(t0));
+        proxy.inner.record_explorer_timeout(t0);
+        assert!(!proxy.inner.is_explorer_backed_off(t0));
+        proxy.inner.record_explorer_timeout(t0);
+        assert!(proxy.inner.is_explorer_backed_off(t0 + Duration::from_millis(100)));
+        assert!(!proxy.inner.is_explorer_backed_off(t0 + EXPLORER_TIMEOUT_BACKOFF));
+        proxy.inner.clear_explorer_timeout();
+        assert!(!proxy.inner.is_explorer_backed_off(t0));
     }
 }

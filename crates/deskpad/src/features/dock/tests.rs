@@ -1097,3 +1097,21 @@ fn fs1_dock_evicts_closed_unpinned_icons_immediately_and_dedups_cpu_cache() {
         "TDR recovery must restore sys:launchpad from lightweight fallback pixels"
     );
 }
+
+#[test]
+fn tray_sync_debounce_falls_back_immediately_when_set_timer_fails() {
+    let mut pending = false;
+    // SetTimer failure must NOT latch `tray_sync_pending = true` and must request immediate flush.
+    assert!(begin_tray_sync_debounce(&mut pending, || false));
+    assert!(!pending);
+    // Subsequent update after failure must still be allowed to schedule normally.
+    assert!(!begin_tray_sync_debounce(&mut pending, || true));
+    assert!(pending);
+    // While armed, burst updates coalesce without starting a second timer or flushing early.
+    let mut called = false;
+    assert!(!begin_tray_sync_debounce(&mut pending, || {
+        called = true;
+        true
+    }));
+    assert!(!called);
+}

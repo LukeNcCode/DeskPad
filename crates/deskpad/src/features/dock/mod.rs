@@ -3086,6 +3086,19 @@ unsafe extern "system" fn sentinel_wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
+#[inline]
+fn begin_tray_sync_debounce(pending: &mut bool, start_timer: impl FnOnce() -> bool) -> bool {
+    if *pending {
+        return false;
+    }
+    if start_timer() {
+        *pending = true;
+        false
+    } else {
+        true
+    }
+}
+
 unsafe extern "system" fn dock_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -3225,10 +3238,14 @@ unsafe extern "system" fn dock_wnd_proc(
                 WM_TRAY_ICONS_CHANGED => {
                     // Coalesce bursty tray updates (`NIM_DELETE -> NIM_ADD` icon recreates or
                     // multi-packet `NIM_ADD + NIM_MODIFY` sequences) within 45ms so the Tray Flyout
-                    // never suffers single-frame window resize jitter!
-                    if !dock.tray_sync_pending {
-                        dock.tray_sync_pending = true;
-                        let _ = SetTimer(hwnd, DOCK_TRAY_SYNC_DEBOUNCE_TIMER, 45, None);
+                    // never suffers single-frame window resize jitter! If `SetTimer` fails, flush
+                    // immediately so subsequent tray updates are never stuck suppressed.
+                    let flush_now = begin_tray_sync_debounce(&mut dock.tray_sync_pending, || {
+                        SetTimer(hwnd, DOCK_TRAY_SYNC_DEBOUNCE_TIMER, 45, None) != 0
+                    });
+                    if flush_now {
+                        dock.refresh_tray_icons();
+                        dock.clear_foreground_and_stale_alerts();
                     }
                     return LRESULT(0);
                 }
