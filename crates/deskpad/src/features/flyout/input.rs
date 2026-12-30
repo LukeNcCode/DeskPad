@@ -149,6 +149,11 @@ impl StatusFlyoutInner {
                                 return Some(FlyoutHit::SettingsTheme(mode));
                             }
                         }
+                        for (sr, mode, _) in self.settings_dock_theme_rects(p) {
+                            if point_in_rect(x, sy, sr) {
+                                return Some(FlyoutHit::SettingsDockTheme(mode));
+                            }
+                        }
                         let isr = self.settings_icon_slider_rect(p);
                         if point_in_rect(
                             x,
@@ -695,6 +700,11 @@ impl StatusFlyoutInner {
             FlyoutHit::SettingsTheme(mode) => {
                 self.settings_cfg.theme_mode = mode;
                 self.push_settings_action(SettingsAction::SetThemeMode(mode));
+                self.render_frame();
+            }
+            FlyoutHit::SettingsDockTheme(mode) => {
+                self.settings_cfg.dock_theme_mode = mode;
+                self.push_settings_action(SettingsAction::SetDockThemeMode(mode));
                 self.render_frame();
             }
             FlyoutHit::SettingsIconSlider => {

@@ -50,12 +50,15 @@ impl LiquidGlassDockInner {
         let layout = self.compute_layout(0.0);
 
         // Pass 1: Real-time HLSL Liquid Glass Refraction + Dispersion + Specular capsule
-        self.renderer.begin_liquid_glass_frame_with_glow(
+        // (Smoothly blends between Crystal Clear and Obsidian Smoked Dark Glass via `dock_dark_t`)
+        let dark_t = self.dock_dark_t.pos.clamp(0.0, 1.0);
+        self.renderer.begin_liquid_glass_frame_with_glow_and_dark(
             layout.pill,
             self.pill_radius_dip(),
             alpha,
             self.mouse_glow_pos,
             self.mouse_glow,
+            dark_t,
         );
 
         // Pass 2: Direct2D foreground icons, indicators & minimalist status zone
@@ -466,14 +469,24 @@ impl LiquidGlassDockInner {
         // Scale icon cleanly to fit compressed slots when Dock is crowded so adjacent icons NEVER overlap!
         let base_s = self.slot_icon_size_dip(slot_w);
 
+        let dark_t = self.dock_dark_t.pos.clamp(0.0, 1.0);
+
         // Subtle glass highlight halo on hover ("轻微上浮高亮" — no neighbor magnification)
         if hover_t > 0.01 && scale_mul >= 0.99 {
             let halo_half = base_s * 0.58;
             let hr = rect(cx - halo_half, cy - halo_half, cx + halo_half, cy + halo_half);
-            self.renderer
-                .fill_rr(hr, 11.0, rgba(1.0, 1.0, 1.0, 0.16 * hover_t * alpha));
-            self.renderer
-                .stroke_rr(hr, 11.0, 1.0, rgba(1.0, 1.0, 1.0, 0.26 * hover_t * alpha));
+            let halo_fill = theme::lerp_rgba(
+                rgba(1.0, 1.0, 1.0, 0.16 * hover_t * alpha),
+                rgba(0.84, 0.91, 1.0, 0.13 * hover_t * alpha),
+                dark_t,
+            );
+            let halo_rim = theme::lerp_rgba(
+                rgba(1.0, 1.0, 1.0, 0.26 * hover_t * alpha),
+                rgba(0.88, 0.94, 1.0, 0.24 * hover_t * alpha),
+                dark_t,
+            );
+            self.renderer.fill_rr(hr, 11.0, halo_fill);
+            self.renderer.stroke_rr(hr, 11.0, 1.0, halo_rim);
         }
 
         let bounce_y = if bounce_t > 0.0 {
@@ -513,60 +526,108 @@ impl LiquidGlassDockInner {
         if is_running {
             let dot_y = slot.bottom - 1.0;
             if is_foreground {
+                if dark_t > 0.02 {
+                    self.renderer.fill_rr(
+                        rect(cx - 8.2, dot_y - 2.3, cx + 8.2, dot_y + 2.3),
+                        2.3,
+                        rgba(0.66, 0.84, 1.0, 0.20 * dark_t * alpha),
+                    );
+                }
+                let fg_col = theme::lerp_rgba(
+                    rgba(1.0, 1.0, 1.0, 0.96 * alpha),
+                    rgba(0.92, 0.96, 1.0, 0.96 * alpha),
+                    dark_t,
+                );
                 self.renderer.fill_rr(
                     rect(cx - 7.0, dot_y - 1.5, cx + 7.0, dot_y + 1.5),
                     1.5,
-                    rgba(1.0, 1.0, 1.0, 0.96 * alpha),
+                    fg_col,
                 );
             } else {
-                self.renderer
-                    .fill_circle(cx, dot_y, 2.0, rgba(1.0, 1.0, 1.0, 0.68 * alpha));
+                let bg_col = theme::lerp_rgba(
+                    rgba(1.0, 1.0, 1.0, 0.68 * alpha),
+                    rgba(0.84, 0.90, 0.98, 0.72 * alpha),
+                    dark_t,
+                );
+                self.renderer.fill_circle(cx, dot_y, 2.0, bg_col);
             }
         }
     }
 
     pub(super) fn draw_divider(&self, x: f32, pill: D2D_RECT_F, alpha: f32) {
-        self.renderer.draw_line(
-            x,
-            pill.top + 14.0,
-            x,
-            pill.bottom - 14.0,
-            1.0,
+        let dark_t = self.dock_dark_t.pos.clamp(0.0, 1.0);
+        let col = theme::lerp_rgba(
             rgba(1.0, 1.0, 1.0, 0.24 * alpha),
+            rgba(0.86, 0.92, 1.0, 0.20 * alpha),
+            dark_t,
         );
+        self.renderer
+            .draw_line(x, pill.top + 14.0, x, pill.bottom - 14.0, 1.0, col);
     }
 
     pub(super) fn draw_custom_divider(&self, slot: D2D_RECT_F, pill: D2D_RECT_F, hover_t: f32, alpha: f32) {
+        let dark_t = self.dock_dark_t.pos.clamp(0.0, 1.0);
         let cx = (slot.left + slot.right) * 0.5;
         let top = (slot.top + 10.0).min(pill.top + 14.0);
         let bot = (slot.bottom - 10.0).max(top + 12.0);
         if hover_t > 0.01 {
             let hr = rect(cx - 5.5, top - 3.0, cx + 5.5, bot + 3.0);
-            self.renderer
-                .fill_rr(hr, 5.5, rgba(1.0, 1.0, 1.0, 0.14 * hover_t * alpha));
-            self.renderer
-                .stroke_rr(hr, 5.5, 0.9, rgba(1.0, 1.0, 1.0, 0.24 * hover_t * alpha));
+            self.renderer.fill_rr(
+                hr,
+                5.5,
+                theme::lerp_rgba(
+                    rgba(1.0, 1.0, 1.0, 0.14 * hover_t * alpha),
+                    rgba(0.84, 0.91, 1.0, 0.12 * hover_t * alpha),
+                    dark_t,
+                ),
+            );
+            self.renderer.stroke_rr(
+                hr,
+                5.5,
+                0.9,
+                theme::lerp_rgba(
+                    rgba(1.0, 1.0, 1.0, 0.24 * hover_t * alpha),
+                    rgba(0.86, 0.92, 1.0, 0.22 * hover_t * alpha),
+                    dark_t,
+                ),
+            );
         }
         let line_w = 1.2 + 0.6 * hover_t;
         let line_a = (0.30 + 0.55 * hover_t).min(0.92) * alpha;
-        self.renderer
-            .draw_line(cx, top, cx, bot, line_w, rgba(1.0, 1.0, 1.0, line_a));
+        let line_col = theme::lerp_rgba(
+            rgba(1.0, 1.0, 1.0, line_a),
+            rgba(0.86, 0.92, 1.0, line_a * 0.86),
+            dark_t,
+        );
+        self.renderer.draw_line(cx, top, cx, bot, line_w, line_col);
     }
 
     /// Subtle auto-appearing divider between permanent pinned groups and transient unpinned running apps:
     /// a refined glass hairline paired with a tiny centered indicator dot at the baseline.
     pub(super) fn draw_running_divider(&self, slot: D2D_RECT_F, pill: D2D_RECT_F, hover_t: f32, alpha: f32) {
+        let dark_t = self.dock_dark_t.pos.clamp(0.0, 1.0);
         let cx = (slot.left + slot.right) * 0.5;
         let top = (slot.top + 10.0).min(pill.top + 14.0);
         let bot = (slot.bottom - 13.0).max(top + 10.0);
         if hover_t > 0.01 {
             let hr = rect(cx - 5.5, top - 3.0, cx + 5.5, slot.bottom - 5.0);
-            self.renderer
-                .fill_rr(hr, 5.5, rgba(1.0, 1.0, 1.0, 0.12 * hover_t * alpha));
+            self.renderer.fill_rr(
+                hr,
+                5.5,
+                theme::lerp_rgba(
+                    rgba(1.0, 1.0, 1.0, 0.12 * hover_t * alpha),
+                    rgba(0.84, 0.91, 1.0, 0.11 * hover_t * alpha),
+                    dark_t,
+                ),
+            );
         }
         let line_a = (0.24 + 0.36 * hover_t).min(0.75) * alpha;
-        self.renderer
-            .draw_line(cx, top, cx, bot, 1.1, rgba(1.0, 1.0, 1.0, line_a));
+        let line_col = theme::lerp_rgba(
+            rgba(1.0, 1.0, 1.0, line_a),
+            rgba(0.86, 0.92, 1.0, line_a * 0.86),
+            dark_t,
+        );
+        self.renderer.draw_line(cx, top, cx, bot, 1.1, line_col);
         // Subtle baseline micro-dot hinting "transient running apps to the right"
         let dot_y = (slot.bottom - 5.5).max(bot + 3.5);
         self.renderer.fill_circle(
@@ -718,6 +779,7 @@ impl LiquidGlassDockInner {
     }
 
     pub(super) fn draw_tooltip_pill(&self, cx: f32, bottom: f32, text: &str, alpha: f32) {
+        let dark_t = self.dock_dark_t.pos.clamp(0.0, 1.0);
         let char_w = text
             .chars()
             .map(|c| if c.is_ascii() { 7.4 } else { 12.6 })
@@ -726,10 +788,18 @@ impl LiquidGlassDockInner {
         let cw = self.renderer.width_dip();
         let left = (cx - w * 0.5).clamp(6.0, (cw - w - 6.0).max(6.0));
         let r = rect(left, bottom - 26.0, left + w, bottom);
-        self.renderer
-            .fill_rr(r, 9.0, rgba(0.09, 0.11, 0.16, 0.88 * alpha));
-        self.renderer
-            .stroke_rr(r, 9.0, 1.0, rgba(1.0, 1.0, 1.0, 0.22 * alpha));
+        let bg = theme::lerp_rgba(
+            rgba(0.09, 0.11, 0.16, 0.88 * alpha),
+            rgba(0.055, 0.068, 0.095, 0.93 * alpha),
+            dark_t,
+        );
+        let rim = theme::lerp_rgba(
+            rgba(1.0, 1.0, 1.0, 0.22 * alpha),
+            rgba(0.84, 0.91, 1.0, 0.24 * alpha),
+            dark_t,
+        );
+        self.renderer.fill_rr(r, 9.0, bg);
+        self.renderer.stroke_rr(r, 9.0, 1.0, rim);
         self.renderer.draw_text(
             text,
             &self.renderer.fmt_tip,

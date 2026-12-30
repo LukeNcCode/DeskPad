@@ -213,3 +213,47 @@ fn qa17_game_blacklist_beyond_6_items_all_reachable_and_removable() {
         "all 10 game blacklist entries must have removable chip rects (not capped at 6)"
     );
 }
+
+#[test]
+fn settings_appearance_tab_exposes_non_overlapping_dock_theme_controls() {
+    let gpu = SharedGpuContext::new().expect("SharedGpuContext");
+    let flyout = StatusFlyout::create(&gpu, HWND::default(), 96.0, SystemStatus::default())
+        .expect("StatusFlyout::create");
+    let mut inner = flyout.inner.borrow_mut();
+    inner.kind = FlyoutKind::Settings;
+    inner.settings_tab = SettingsTab::AppearanceDock;
+    let (pw, ph) = inner.compute_panel_size_dip();
+    inner.panel_w_dip = pw;
+    inner.panel_h_dip = ph;
+    let _ = inner.renderer.resize((pw + 32.0) as u32, (ph + 32.0) as u32, 96.0);
+
+    let p = inner.panel_rect_dip();
+    let global_rects = inner.settings_theme_rects(p);
+    let dock_rects = inner.settings_dock_theme_rects(p);
+    let slider_r = inner.settings_icon_slider_rect(p);
+
+    // Strictly ordered vertically with zero overlap: global theme -> dock theme -> icon slider
+    assert!(
+        global_rects[0].0.bottom < dock_rects[0].0.top,
+        "global theme row must sit cleanly above dock theme row"
+    );
+    assert!(
+        dock_rects[0].0.bottom < slider_r.top,
+        "dock theme row must sit cleanly above icon size slider"
+    );
+
+    // Clicking each Dock theme segment hits SettingsDockTheme and emits SetDockThemeMode
+    for (r, mode, _) in dock_rects {
+        let cx = (r.left + r.right) * 0.5;
+        let cy = (r.top + r.bottom) * 0.5;
+        assert_eq!(inner.hit_test(cx, cy), Some(FlyoutHit::SettingsDockTheme(mode)));
+        inner.on_lbutton_up(cx, cy);
+        assert_eq!(inner.settings_cfg.dock_theme_mode, mode);
+    }
+
+    let emitted = inner.pending_settings_actions.lock().unwrap().clone();
+    assert_eq!(emitted.len(), 3);
+    assert!(matches!(emitted[0], SettingsAction::SetDockThemeMode(DockThemeMode::Auto)));
+    assert!(matches!(emitted[1], SettingsAction::SetDockThemeMode(DockThemeMode::Light)));
+    assert!(matches!(emitted[2], SettingsAction::SetDockThemeMode(DockThemeMode::Dark)));
+}

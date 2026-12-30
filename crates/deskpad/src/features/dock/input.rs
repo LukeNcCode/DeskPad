@@ -1300,6 +1300,11 @@ impl LiquidGlassDockInner {
         if DockConfig::has_pre_clone_backup() {
             items.push(MenuItem::action(221, "还原克隆前的软件坞备份"));
         }
+        items.push(MenuItem::action_with_trailing(
+            225,
+            "软件坞主题",
+            self.config.dock_theme_mode.label(),
+        ));
         items.push(MenuItem::action_with_trailing(215, "偏好设置...", "›"));
         if from_top_bar {
             items.push(MenuItem::toggle(
@@ -1590,6 +1595,14 @@ impl LiquidGlassDockInner {
                             f.set_settings_config(self.config.clone());
                         }
                     }
+                    225 => {
+                        self.config.dock_theme_mode = self.config.dock_theme_mode.next();
+                        self.config.save();
+                        self.sync_adaptive_theme();
+                        if let Some(ref mut f) = self.flyout {
+                            f.set_settings_config(self.config.clone());
+                        }
+                    }
                     215 => {
                         let (ctx_mon, ctx_dpi) = anchor_mon.unwrap_or((self.mon_rect, self.dpi));
                         let bar_y = self.top_bar_bottom_for_monitor(ctx_mon, ctx_dpi);
@@ -1673,6 +1686,11 @@ impl LiquidGlassDockInner {
             match act {
                 SettingsAction::SetThemeMode(mode) => {
                     self.config.theme_mode = mode;
+                    self.config.save();
+                    self.sync_adaptive_theme();
+                }
+                SettingsAction::SetDockThemeMode(mode) => {
+                    self.config.dock_theme_mode = mode;
                     self.config.save();
                     self.sync_adaptive_theme();
                 }

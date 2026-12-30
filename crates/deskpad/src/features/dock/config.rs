@@ -321,6 +321,42 @@ impl Default for ThemeMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DockThemeMode {
+    /// Always renders the bottom Dock in obsidian smoked Dark Liquid Glass.
+    Dark,
+    /// Always renders the bottom Dock in crystal-clear Liquid Glass.
+    Light,
+    /// Follows global `ThemeMode` (and Windows dark/light setting when `ThemeMode::Auto`).
+    #[serde(other)]
+    Auto,
+}
+
+impl Default for DockThemeMode {
+    fn default() -> Self {
+        DockThemeMode::Auto
+    }
+}
+
+impl DockThemeMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            DockThemeMode::Auto => "跟随外观",
+            DockThemeMode::Light => "晶透原色",
+            DockThemeMode::Dark => "暗色玻璃",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            DockThemeMode::Auto => DockThemeMode::Dark,
+            DockThemeMode::Dark => DockThemeMode::Light,
+            DockThemeMode::Light => DockThemeMode::Auto,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DockConfig {
     #[serde(default = "default_true")]
@@ -356,6 +392,10 @@ pub struct DockConfig {
     /// Visual appearance mode for Top Menu Bar, Status Flyouts, and Acrylic Context Menus.
     #[serde(default)]
     pub theme_mode: ThemeMode,
+    /// Visual appearance mode for the bottom Liquid Glass Dock (`Auto` follows global `theme_mode` /
+    /// Windows theme, `Light` locks crystal-clear glass, `Dark` locks obsidian smoked dark glass).
+    #[serde(default)]
+    pub dock_theme_mode: DockThemeMode,
     /// User-configurable Dock app icon size in DIPs (`30.0..=50.0`, default `36.0`).
     #[serde(default = "default_dock_icon_size")]
     pub dock_icon_size_dip: f32,
@@ -468,6 +508,7 @@ impl Default for DockConfig {
             top_bar_auto_hide_in_fullscreen: true,
             top_bar_show_perf_monitor: true,
             theme_mode: ThemeMode::Auto,
+            dock_theme_mode: DockThemeMode::Auto,
             dock_icon_size_dip: 36.0,
             battery_saver_dock_fps: true,
             game_fullscreen_blacklist: Vec::new(),
@@ -2375,6 +2416,7 @@ mod tests {
         // Future/unknown enum variants in dock_config.json must fall back cleanly instead of failing load!
         let json = r#"{
             "theme_mode": "future_neon_theme",
+            "dock_theme_mode": "future_dock_theme",
             "hot_corners": {
                 "top_left": "future_ai_agent",
                 "top_right": "launchpad",
@@ -2384,9 +2426,38 @@ mod tests {
         }"#;
         let cfg: DockConfig = serde_json::from_str(json).expect("unknown variants should fall back cleanly");
         assert_eq!(cfg.theme_mode, ThemeMode::Auto);
+        assert_eq!(cfg.dock_theme_mode, DockThemeMode::Auto);
         assert_eq!(cfg.hot_corners.top_left, HotCornerAction::Off);
         assert_eq!(cfg.hot_corners.top_right, HotCornerAction::Launchpad);
         assert_eq!(cfg.hot_corners.bottom_right, HotCornerAction::Off);
+    }
+
+    #[test]
+    fn dock_theme_mode_roundtrips_json_and_cycles_labels() {
+        assert_eq!(DockThemeMode::default(), DockThemeMode::Auto);
+        assert_eq!(DockThemeMode::Auto.label(), "跟随外观");
+        assert_eq!(DockThemeMode::Light.label(), "晶透原色");
+        assert_eq!(DockThemeMode::Dark.label(), "暗色玻璃");
+
+        // Cycle order: Auto -> Dark -> Light -> Auto
+        assert_eq!(DockThemeMode::Auto.next(), DockThemeMode::Dark);
+        assert_eq!(DockThemeMode::Dark.next(), DockThemeMode::Light);
+        assert_eq!(DockThemeMode::Light.next(), DockThemeMode::Auto);
+
+        for (mode, expected_json) in [
+            (DockThemeMode::Auto, "\"auto\""),
+            (DockThemeMode::Light, "\"light\""),
+            (DockThemeMode::Dark, "\"dark\""),
+        ] {
+            let serialized = serde_json::to_string(&mode).expect("serialize DockThemeMode");
+            assert_eq!(serialized, expected_json);
+            let parsed: DockThemeMode = serde_json::from_str(&serialized).expect("deserialize DockThemeMode");
+            assert_eq!(parsed, mode);
+        }
+
+        // Legacy configs missing `dock_theme_mode` default cleanly to `Auto`
+        let legacy: DockConfig = serde_json::from_str("{}").expect("legacy DockConfig");
+        assert_eq!(legacy.dock_theme_mode, DockThemeMode::Auto);
     }
 
     #[test]

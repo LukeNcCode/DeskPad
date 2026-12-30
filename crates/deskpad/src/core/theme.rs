@@ -1,6 +1,6 @@
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 
-use crate::features::dock::config::ThemeMode;
+use crate::features::dock::config::{DockThemeMode, ThemeMode};
 use crate::graphics::renderer::rgba;
 
 /// Hysteresis thresholds so bright/dark wallpaper transitions never flicker the Top Menu Bar.
@@ -98,6 +98,22 @@ pub fn resolve_panel_is_light(mode: ThemeMode, system_uses_light: bool) -> bool 
     }
 }
 
+/// Resolves whether the bottom Liquid Glass Dock should render in Obsidian Smoked Dark Glass.
+/// - `DockThemeMode::Dark`: always dark obsidian smoked glass.
+/// - `DockThemeMode::Light`: always crystal-clear transparent glass.
+/// - `DockThemeMode::Auto`: follows global `ThemeMode` (and Windows dark mode when `ThemeMode::Auto`).
+pub fn resolve_dock_is_dark(
+    dock_mode: DockThemeMode,
+    global_mode: ThemeMode,
+    system_uses_light: bool,
+) -> bool {
+    match dock_mode {
+        DockThemeMode::Dark => true,
+        DockThemeMode::Light => false,
+        DockThemeMode::Auto => !resolve_panel_is_light(global_mode, system_uses_light),
+    }
+}
+
 /// Resolves whether the Top Menu Bar should use Light Glass + Dark Ink based on user mode,
 /// live top-edge luminance (`0.0..=1.0`), and hysteresis to prevent oscillation on mid-tone wallpapers.
 pub fn resolve_topbar_is_light(
@@ -159,5 +175,19 @@ mod tests {
         assert!(resolve_panel_is_light(ThemeMode::Auto, true));
         assert!(!resolve_panel_is_light(ThemeMode::Dark, true));
         assert!(resolve_panel_is_light(ThemeMode::Light, false));
+    }
+
+    #[test]
+    fn dock_theme_follows_global_appearance_and_supports_explicit_overrides() {
+        // Auto Dock mode follows global ThemeMode + Windows dark/light setting
+        assert!(resolve_dock_is_dark(DockThemeMode::Auto, ThemeMode::Auto, false));
+        assert!(!resolve_dock_is_dark(DockThemeMode::Auto, ThemeMode::Auto, true));
+        assert!(resolve_dock_is_dark(DockThemeMode::Auto, ThemeMode::Dark, true));
+        assert!(!resolve_dock_is_dark(DockThemeMode::Auto, ThemeMode::Light, false));
+        // Explicit Dock overrides ignore global ThemeMode and Windows setting
+        assert!(resolve_dock_is_dark(DockThemeMode::Dark, ThemeMode::Light, true));
+        assert!(resolve_dock_is_dark(DockThemeMode::Dark, ThemeMode::Auto, true));
+        assert!(!resolve_dock_is_dark(DockThemeMode::Light, ThemeMode::Dark, false));
+        assert!(!resolve_dock_is_dark(DockThemeMode::Light, ThemeMode::Auto, false));
     }
 }

@@ -363,6 +363,8 @@ struct LiquidGlassDockInner {
     menu_open: bool,
     pending_menu_ctx: PendingContextMenu,
     panel_light_theme: bool,
+    dock_dark_theme: bool,
+    dock_dark_t: Spring1D,
 
     apps: Vec<DockAppEntry>,
     unpinned_order: Vec<String>,
@@ -666,6 +668,11 @@ impl LiquidGlassDock {
                 None
             };
 
+            let init_dock_dark = theme::resolve_dock_is_dark(
+                config.dock_theme_mode,
+                config.theme_mode,
+                system_status::is_system_light_theme(),
+            );
             let inner = Rc::new_cyclic(|weak| {
                 RefCell::new(LiquidGlassDockInner {
                     self_weak: weak.clone(),
@@ -708,6 +715,8 @@ impl LiquidGlassDock {
                     menu_open: false,
                     pending_menu_ctx: PendingContextMenu::None,
                     panel_light_theme: false,
+                    dock_dark_theme: init_dock_dark,
+                    dock_dark_t: Spring1D::new(if init_dock_dark { 1.0 } else { 0.0 }),
                     apps: Vec::new(),
                     unpinned_order: Vec::new(),
                     loaded_icon_keys,
@@ -2225,6 +2234,20 @@ impl LiquidGlassDockInner {
         let sys_light = system_status::is_system_light_theme();
         let panel_light = theme::resolve_panel_is_light(self.config.theme_mode, sys_light);
         self.panel_light_theme = panel_light;
+        let dock_dark = theme::resolve_dock_is_dark(
+            self.config.dock_theme_mode,
+            self.config.theme_mode,
+            sys_light,
+        );
+        if self.dock_dark_theme != dock_dark {
+            self.dock_dark_theme = dock_dark;
+            if self.vis == DockVisibility::Shown {
+                self.needs_render = true;
+                self.start_anim_timer();
+            } else {
+                self.dock_dark_t = Spring1D::new(if dock_dark { 1.0 } else { 0.0 });
+            }
+        }
         if let Some(ref mut f) = self.flyout {
             f.set_light_theme(panel_light);
         }
@@ -2928,6 +2951,14 @@ impl LiquidGlassDockInner {
             .unwrap_or(false);
         if !sweep_keep_fast {
             self.mouse_sweep_active_until = None;
+        }
+
+        let target_dark = if self.dock_dark_theme { 1.0 } else { 0.0 };
+        if self
+            .dock_dark_t
+            .step(target_dark, dt, 180.0, 24.0, 0.002, 0.01)
+        {
+            content_dirty = true;
         }
 
         let target_lp = if self.hover == Some(HitZone::Launchpad) {

@@ -106,6 +106,8 @@ cbuffer GlassParams : register(b0) {
     float  has_bg;
     float  mouse_glow;
     float  tint_boost;
+    float  dark_mix;
+    float3 _pad_dark;
 };
 
 Texture2D    bg_rim_tex  : register(t0);
@@ -145,13 +147,15 @@ float2 gradRoundedBox(float2 p, float2 b, float r) {
 
 float4 ps_main(VSOut inp) : SV_TARGET {
     float s = max(dpi_scale, 0.5);
+    float dark = saturate(dark_mix);
     float2 p = inp.uv * canvas_size;
     float2 rel = p - pill_center;
     float d = sdRoundedBox(rel, pill_half, pill_radius);
 
-    // 1. Clean tight floating ambient drop shadow
-    float d_sh = sdRoundedBox(rel - float2(0.0, 5.0 * s), pill_half, pill_radius);
-    float shadow_a = exp(-max(d_sh, 0.0) / (9.0 * s)) * 0.30 * glass_alpha;
+    // 1. Clean tight floating ambient drop shadow (slightly deeper & broader in obsidian dark mode)
+    float d_sh = sdRoundedBox(rel - float2(0.0, lerp(5.0, 6.0, dark) * s), pill_half, pill_radius);
+    float shadow_spread = lerp(9.0, 11.5, dark) * s;
+    float shadow_a = exp(-max(d_sh, 0.0) / shadow_spread) * lerp(0.30, 0.46, dark) * glass_alpha;
     float4 out_col = float4(0.0, 0.0, 0.0, shadow_a);
 
     // Anti-aliased capsule coverage
@@ -193,24 +197,29 @@ float4 ps_main(VSOut inp) : SV_TARGET {
             glass_rgb = lerp(body_rgb, rim_rgb, smoothstep(0.02, 0.88, rim_t));
         }
     } else {
-        glass_rgb = float3(0.09, 0.12, 0.18);
+        glass_rgb = lerp(float3(0.09, 0.12, 0.18), float3(0.045, 0.055, 0.080), dark);
     }
 
     // 3. Crystal optical vibrancy — richer jewel-like clarity right on the refractive bevel
     float g_avg = dot(glass_rgb, float3(0.333, 0.333, 0.333));
-    float vib = lerp(1.20, 1.34, rim_t);
+    float vib = lerp(lerp(1.20, 1.34, rim_t), lerp(1.16, 1.28, rim_t), dark);
     glass_rgb = saturate(lerp(g_avg.xxx, glass_rgb, vib));
 
     float luma = dot(glass_rgb, float3(0.299, 0.587, 0.114));
-    // Over dark/rich wallpapers: keep near-100% pure crystal transparency!
-    // Over pure white pages/windows: apply sleek cool smoked-glass tint so white icons stay crisp.
-    float3 dark_crystal = float3(0.05, 0.07, 0.11);
+    // Clear mode (dark=0): near-100% pure crystal transparency, sleek smoked contrast on bright pages.
+    // Obsidian dark mode (dark=1): ~56%-68% smoked charcoal-obsidian liquid glass preserving live refraction.
+    float3 clear_dark = float3(0.05, 0.07, 0.11);
+    float3 obsidian_dark = float3(0.052, 0.064, 0.090);
+    float3 dark_crystal = lerp(clear_dark, obsidian_dark, dark);
     float bright_contrast = smoothstep(0.52, 0.96, luma) * 0.24;
-    float total_darken = saturate(bright_contrast + tint_boost);
+    float obsidian_contrast = 0.56 + smoothstep(0.45, 0.95, luma) * 0.12;
+    float total_darken = saturate(lerp(bright_contrast, obsidian_contrast, dark) + tint_boost);
     glass_rgb = lerp(glass_rgb, dark_crystal, total_darken);
 
-    // Subtle cool water-glass optical refraction depth (tiny crystal tint, zero milkiness)
-    glass_rgb = saturate(glass_rgb + float3(0.012, 0.020, 0.032) * (1.0 - luma) * (0.45 + 0.55 * rim_t));
+    // Subtle cool water-glass optical refraction depth + delicate top-to-bottom sculptural sheen in dark mode
+    glass_rgb = saturate(glass_rgb + float3(0.012, 0.020, 0.032) * (1.0 - luma) * (0.45 + 0.55 * rim_t) * lerp(1.0, 0.65, dark));
+    float vert_grad = saturate(0.5 - rel.y / max(pill_half.y * 2.0, 1.0));
+    glass_rgb = saturate(glass_rgb + float3(0.022, 0.028, 0.042) * vert_grad * dark);
 
     // 4. Razor-sharp thin Fresnel glass specular rim + smooth continuous chromatic bevel dispersion
     float inner_rim = smoothstep(2.0 * s, 0.0, edge);
@@ -227,12 +236,15 @@ float4 ps_main(VSOut inp) : SV_TARGET {
     float g_core = exp(-m_dist2 / (68.0 * 68.0)) * mouse_glow;
 
     // Vivid Fresnel rim specular + hot-core cursor sweep tracking along the curved glass lip
+    // (Restrained precision cool-silver rim highlight in obsidian dark mode)
+    float rim_static_mul = lerp(1.0, 0.62, dark);
+    float rim_cursor_mul = lerp(1.0, 0.72, dark);
     float rim_spec = inner_rim * (
-        0.12 + 0.54 * pow(top_light, 1.4) + 0.22 * pow(bot_bounce, 1.8)
-        + 0.60 * g_halo + 0.56 * g_core
+        (0.12 + 0.54 * pow(top_light, 1.4) + 0.22 * pow(bot_bounce, 1.8)) * rim_static_mul
+        + (0.60 * g_halo + 0.56 * g_core) * rim_cursor_mul
     );
     float bevel_glint = micro_bevel * (
-        0.045 * top_light + 0.24 * g_halo + 0.22 * g_core
+        0.045 * top_light * rim_static_mul + (0.24 * g_halo + 0.22 * g_core) * rim_cursor_mul
     );
 
     // Luminous Liquid Glass surface sweep across the capsule body (Gaussian caustic pool + angled sheen)
@@ -241,7 +253,7 @@ float4 ps_main(VSOut inp) : SV_TARGET {
     float diag_d = m_delta.x * 0.55 + m_delta.y * 0.84;
     float diag_sweep = exp(-(diag_d * diag_d) / (34.0 * 34.0)) * g_halo;
     float sheen_adapt = lerp(1.0, 0.56, smoothstep(0.66, 0.96, luma));
-    float cursor_sheen = (0.17 * body_glow + 0.16 * diag_sweep) * sheen_adapt;
+    float cursor_sheen = (0.17 * body_glow + 0.16 * diag_sweep) * sheen_adapt * lerp(1.0, 0.68, dark);
 
     // Continuous smooth thin-film optical spectrum flowing gently along the curved glass edge
     float prism_phase = n.x * 1.65 - n.y * 0.95 + (rel.x / max(pill_half.x, 1.0)) * 1.1 + m_delta.x * 0.006 * g_halo;
@@ -250,6 +262,7 @@ float4 ps_main(VSOut inp) : SV_TARGET {
         0.97 + 0.05 * cos(prism_phase),
         1.00 - 0.13 * sin(prism_phase + 0.4)
     );
+    prism_tint = lerp(prism_tint, float3(0.84, 0.90, 0.98), 0.35 * dark);
     float3 bevel_spectrum = float3(
         0.55 + 0.45 * sin(prism_phase),
         0.55 + 0.45 * sin(prism_phase + 2.094),
@@ -257,7 +270,7 @@ float4 ps_main(VSOut inp) : SV_TARGET {
     );
     float bevel_prism_str = micro_bevel * (
         0.085 + 0.075 * top_light + 0.055 * bot_bounce + 0.22 * g_halo + 0.14 * g_core
-    );
+    ) * lerp(1.0, 0.58, dark);
     float3 sheen_col = lerp(prism_tint, float3(0.95, 0.98, 1.0), 0.52);
     glass_rgb = saturate(
         glass_rgb
@@ -266,9 +279,9 @@ float4 ps_main(VSOut inp) : SV_TARGET {
         + sheen_col * cursor_sheen
     );
 
-    // Crisp 1px outer glass refraction edge so the capsule separates cleanly on white backgrounds
+    // Crisp 1px outer glass refraction edge so the capsule separates cleanly on white & dark backgrounds
     float outer_line = smoothstep(1.15 * s, 0.0, edge);
-    glass_rgb *= (1.0 - outer_line * 0.16);
+    glass_rgb *= (1.0 - outer_line * lerp(0.16, 0.40, dark));
 
     float pill_a = mask * glass_alpha;
     float3 final_rgb = glass_rgb * pill_a + out_col.rgb * (1.0 - pill_a);
@@ -298,6 +311,8 @@ struct GlassParamsCBuffer {
     has_bg: f32,
     mouse_glow: f32,
     tint_boost: f32,
+    dark_mix: f32,
+    _pad_dark: [f32; 3],
 }
 
 /// Process-wide shared D3D11 + Direct2D + DirectComposition + DirectWrite context.
@@ -1648,9 +1663,11 @@ impl LiquidGlassRenderer {
             1.0,
             1.0,
             0.0,
+            0.0,
         );
     }
 
+    #[allow(dead_code)]
     pub fn begin_liquid_glass_frame_with_glow(
         &mut self,
         pill_rect_dip: D2D_RECT_F,
@@ -1667,6 +1684,28 @@ impl LiquidGlassRenderer {
             mouse_glow,
             1.0,
             0.0,
+            0.0,
+        );
+    }
+
+    pub fn begin_liquid_glass_frame_with_glow_and_dark(
+        &mut self,
+        pill_rect_dip: D2D_RECT_F,
+        pill_radius_dip: f32,
+        glass_alpha: f32,
+        mouse_dip: (f32, f32),
+        mouse_glow: f32,
+        dark_mix: f32,
+    ) {
+        self.begin_liquid_glass_frame_styled(
+            pill_rect_dip,
+            pill_radius_dip,
+            glass_alpha,
+            mouse_dip,
+            mouse_glow,
+            1.0,
+            0.0,
+            dark_mix,
         );
     }
 
@@ -1680,6 +1719,7 @@ impl LiquidGlassRenderer {
         mouse_glow: f32,
         blur_scale: f32,
         tint_boost: f32,
+        dark_mix: f32,
     ) {
         // Re-blur the tiny 1/2 & 1/4 res cached pyramid ONLY if `bg_tex` actually updated!
         let blur_scale = sanitize_f32(blur_scale, 1.0).clamp(0.5, 4.0);
@@ -1713,6 +1753,8 @@ impl LiquidGlassRenderer {
             has_bg: if have_blurred { 1.0 } else { 0.0 },
             mouse_glow: sanitize_f32(mouse_glow, 0.0).clamp(0.0, 1.0),
             tint_boost: sanitize_f32(tint_boost, 0.0).clamp(-0.5, 1.0),
+            dark_mix: sanitize_f32(dark_mix, 0.0).clamp(0.0, 1.0),
+            _pad_dark: [0.0; 3],
         };
 
         unsafe {
@@ -2367,5 +2409,25 @@ mod tests {
         assert!(!classify_integrated_gpu(0x1002, 16 * GIB, 16 * GIB));
         // Intel Arc A770 dGPU (16 GiB dedicated) -> discrete
         assert!(!classify_integrated_gpu(0x8086, 16 * GIB, 16 * GIB));
+    }
+
+    #[test]
+    fn liquid_glass_dark_theme_shader_compiles_and_cbuffer_is_16_byte_aligned() {
+        assert_eq!(
+            std::mem::size_of::<GlassParamsCBuffer>() % 16,
+            0,
+            "D3D11 constant buffers MUST be 16-byte aligned"
+        );
+        let vs = compile_hlsl(LIQUID_GLASS_HLSL, s!("vs_main"), s!("vs_5_0"))
+            .expect("LIQUID_GLASS_HLSL vs_main must compile");
+        let ps = compile_hlsl(LIQUID_GLASS_HLSL, s!("ps_main"), s!("ps_5_0"))
+            .expect("LIQUID_GLASS_HLSL ps_main with obsidian dark_mix must compile");
+        let blur = compile_hlsl(SEPARABLE_BLUR_HLSL, s!("ps_blur"), s!("ps_5_0"))
+            .expect("SEPARABLE_BLUR_HLSL ps_blur must compile");
+        unsafe {
+            assert!(vs.GetBufferSize() > 0);
+            assert!(ps.GetBufferSize() > 0);
+            assert!(blur.GetBufferSize() > 0);
+        }
     }
 }
