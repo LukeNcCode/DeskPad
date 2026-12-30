@@ -1021,7 +1021,11 @@ pub fn enumerate_apps_folder() -> Vec<AppsFolderEntry> {
                         get_shell_item_prop_string(&item2, &PKEY_LINK_TARGET_PARSING_PATH)
                     {
                         let trimmed = tp.trim();
-                        if !trimmed.is_empty() && !trimmed.starts_with("\\\\") {
+                        let b = trimmed.as_bytes();
+                        let is_unc = b.len() >= 2
+                            && matches!(b[0], b'\\' | b'/')
+                            && matches!(b[1], b'\\' | b'/');
+                        if !trimmed.is_empty() && !is_unc {
                             let p = PathBuf::from(trimmed);
                             if p.exists() {
                                 target_path = Some(p);

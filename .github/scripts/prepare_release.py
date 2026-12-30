@@ -18,6 +18,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -85,7 +86,11 @@ def _write_text_preserving_format(path: Path, text: str, *, with_bom: bool, newl
 def sanitize_untrusted_text(raw: str, redact_hashes: bool = False) -> str:
     """Strips control/BiDi chars, Feishu `<at>`/mass-mention tags, and optionally redacts SHA256/installer spoofs."""
     s = _CTRL_CHARS_RE.sub("", str(raw or ""))
-    s = _FEISHU_AT_RE.sub("", s)
+    for _ in range(5):
+        updated = _FEISHU_AT_RE.sub("", s)
+        if updated == s:
+            break
+        s = updated
     s = _MASS_MENTION_RE.sub("[mention]", s)
     if redact_hashes:
         s = _HEX64_RE.sub("[redacted-hash]", s)
@@ -875,8 +880,9 @@ def open_sync_pr_via_hub(
     `action_required` suppression so CI runs automatically on version-sync PRs.
     """
     endpoint = f"{str(hub_url or '').strip().rstrip('/')}/api/release/sync-pr"
-    if not endpoint.startswith("https://"):
-        raise ValueError(f"Invalid Hub URL for sync PR: {hub_url!r}")
+    parsed_ep = urllib.parse.urlparse(endpoint)
+    if parsed_ep.scheme != "https" or (parsed_ep.hostname or "").lower() != "feishu.2014288.xyz":
+        raise ValueError(f"Invalid or untrusted Hub URL for sync PR: {hub_url!r}")
     ts = int(time.time()) if timestamp is None else int(timestamp)
     payload = {
         "repo": str(repo or "").strip(),

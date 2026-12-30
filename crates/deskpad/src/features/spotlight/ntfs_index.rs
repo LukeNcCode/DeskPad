@@ -207,6 +207,13 @@ fn is_safe_path_segment(seg: &str) -> bool {
         && seg != "."
         && seg != ".."
         && !seg.bytes().any(|b| matches!(b, b'\\' | b'/' | b':' | b'"' | 0))
+        && !seg.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+                )
+        })
 }
 
 fn atomic_replace_file(src: &Path, dst: &Path) -> bool {

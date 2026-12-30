@@ -69,6 +69,8 @@ impl Drop for SingleInstanceGuard {
 
 /// Allows lower/normal integrity processes (and Explorer shell extensions) to deliver IPC
 /// messages even if DeskPad was ever launched elevated.
+/// Internal-only messages (`WM_DESKPAD_PIN_IMAGE`, `WM_DESKPAD_SYNC_CLIPBOARD_CFG`) are
+/// deliberately excluded so external processes cannot tamper with clipboard retention or pin state.
 pub fn allow_uipi_messages(hwnd: HWND) {
     unsafe {
         for msg in [
@@ -81,8 +83,6 @@ pub fn allow_uipi_messages(hwnd: HWND) {
             WM_DESKPAD_TOGGLE_SPOTLIGHT,
             WM_DESKPAD_START_SCREENSHOT,
             WM_DESKPAD_TOGGLE_CLIPBOARD,
-            WM_DESKPAD_PIN_IMAGE,
-            WM_DESKPAD_SYNC_CLIPBOARD_CFG,
         ] {
             let _ = ChangeWindowMessageFilterEx(hwnd, msg, MSGFLT_ALLOW, None);
         }

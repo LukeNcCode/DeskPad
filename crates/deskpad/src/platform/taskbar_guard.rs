@@ -316,50 +316,95 @@ fn set_native_taskbar_autohide(enable: bool) {
     }
 }
 
+const SHELL_TRAY_WND_UTF16: &[u16] = &[
+    b'S' as u16, b'h' as u16, b'e' as u16, b'l' as u16, b'l' as u16, b'_' as u16, b'T' as u16,
+    b'r' as u16, b'a' as u16, b'y' as u16, b'W' as u16, b'n' as u16, b'd' as u16,
+];
+const SHELL_SECONDARY_TRAY_WND_UTF16: &[u16] = &[
+    b'S' as u16, b'h' as u16, b'e' as u16, b'l' as u16, b'l' as u16, b'_' as u16, b'S' as u16,
+    b'e' as u16, b'c' as u16, b'o' as u16, b'n' as u16, b'd' as u16, b'a' as u16, b'r' as u16,
+    b'y' as u16, b'T' as u16, b'r' as u16, b'a' as u16, b'y' as u16, b'W' as u16, b'n' as u16,
+    b'd' as u16,
+];
+
+fn hwnd_class_equals_utf16(hwnd: HWND, expected: &[u16]) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
+    let mut buf = [0u16; 96];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
+    len == expected.len() && &buf[..len] == expected
+}
+
+/// Zero-allocation, lock-free primary Explorer `Shell_TrayWnd` lookup safe inside SEH crash filters.
 fn find_primary_explorer_taskbar() -> Option<HWND> {
-    let own_pid = unsafe { GetCurrentProcessId() };
-    for h in find_all_native_taskbars() {
-        let mut pid = 0u32;
-        unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
-        if pid != 0 && pid != own_pid && window_class_name(h) == "Shell_TrayWnd" {
-            return Some(h);
-        }
+    struct SearchCtx {
+        own_pid: u32,
+        found: HWND,
     }
-    None
-}
-
-fn hide_all_native_taskbars() {
-    for h in find_all_native_taskbars() {
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindowAsync(h, SW_HIDE);
-        }
-    }
-}
-
-fn show_all_native_taskbars() {
-    for h in find_all_native_taskbars() {
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindowAsync(h, SW_SHOW);
-        }
-    }
-}
-
-fn find_all_native_taskbars() -> Vec<HWND> {
-    let mut list: Vec<HWND> = Vec::new();
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let vec = &mut *(lparam.0 as *mut Vec<HWND>);
-        if is_native_taskbar_hwnd(hwnd) {
-            vec.push(hwnd);
+        let ctx = &mut *(lparam.0 as *mut SearchCtx);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != 0 && pid != ctx.own_pid && hwnd_class_equals_utf16(hwnd, SHELL_TRAY_WND_UTF16) {
+            ctx.found = hwnd;
+            return BOOL(0);
         }
         BOOL(1)
     }
+    let mut ctx = SearchCtx {
+        own_pid: unsafe { GetCurrentProcessId() },
+        found: HWND::default(),
+    };
     unsafe {
         let _ = EnumWindows(
             Some(enum_proc),
-            LPARAM(&mut list as *mut Vec<HWND> as isize),
+            LPARAM(&mut ctx as *mut SearchCtx as isize),
         );
     }
-    list
+    if ctx.found.is_invalid() {
+        None
+    } else {
+        Some(ctx.found)
+    }
+}
+
+fn set_all_native_taskbars_visibility_lock_free(cmd: windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD) {
+    struct ShowCtx {
+        own_pid: u32,
+        cmd: windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD,
+    }
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &*(lparam.0 as *const ShowCtx);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != 0
+            && pid != ctx.own_pid
+            && (hwnd_class_equals_utf16(hwnd, SHELL_TRAY_WND_UTF16)
+                || hwnd_class_equals_utf16(hwnd, SHELL_SECONDARY_TRAY_WND_UTF16))
+        {
+            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindowAsync(hwnd, ctx.cmd);
+        }
+        BOOL(1)
+    }
+    let ctx = ShowCtx {
+        own_pid: unsafe { GetCurrentProcessId() },
+        cmd,
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_proc),
+            LPARAM(&ctx as *const ShowCtx as isize),
+        );
+    }
+}
+
+fn hide_all_native_taskbars() {
+    set_all_native_taskbars_visibility_lock_free(SW_HIDE);
+}
+
+fn show_all_native_taskbars() {
+    set_all_native_taskbars_visibility_lock_free(SW_SHOW);
 }
 
 fn window_class_name(hwnd: HWND) -> String {
@@ -377,8 +422,8 @@ fn is_native_taskbar_hwnd(hwnd: HWND) -> bool {
     if pid == 0 || pid == unsafe { GetCurrentProcessId() } {
         return false;
     }
-    let cls = window_class_name(hwnd);
-    cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd"
+    hwnd_class_equals_utf16(hwnd, SHELL_TRAY_WND_UTF16)
+        || hwnd_class_equals_utf16(hwnd, SHELL_SECONDARY_TRAY_WND_UTF16)
 }
 
 fn is_native_taskbar_or_tray_popup(hwnd: HWND) -> bool {

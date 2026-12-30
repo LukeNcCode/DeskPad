@@ -129,7 +129,7 @@ pub fn set_autostart_enabled(enabled: bool) -> bool {
         if let Ok(exe_path) = env::current_exe() {
             if let Some(dir) = exe_path.parent() {
                 let script = dir.join("register_autostart.ps1");
-                if script.exists() && !win32_util::is_reparse_point(&script) {
+                if script.exists() && !win32_util::has_reparse_point_in_ancestors(&script) {
                     let ok = Command::new(win32_util::system_powershell_exe())
                         .args([
                             "-NoProfile",

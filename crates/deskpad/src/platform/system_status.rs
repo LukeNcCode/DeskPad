@@ -424,7 +424,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Restores the native Windows 11 taskbar safely first, then triggers a clean system restart.
 pub fn restart_pc() {
     crate::platform::taskbar_guard::restore_native_taskbar_from_saved_config();
-    let _ = Command::new("shutdown.exe")
+    let _ = Command::new(crate::core::win32_util::system32_exe("shutdown.exe"))
         .args(["/r", "/t", "0"])
         .creation_flags(CREATE_NO_WINDOW)
         .spawn();
@@ -433,7 +433,7 @@ pub fn restart_pc() {
 /// Restores the native Windows 11 taskbar safely first, then triggers a clean system shutdown.
 pub fn shutdown_pc() {
     crate::platform::taskbar_guard::restore_native_taskbar_from_saved_config();
-    let _ = Command::new("shutdown.exe")
+    let _ = Command::new(crate::core::win32_util::system32_exe("shutdown.exe"))
         .args(["/s", "/t", "0"])
         .creation_flags(CREATE_NO_WINDOW)
         .spawn();

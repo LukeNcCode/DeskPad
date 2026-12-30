@@ -72,7 +72,7 @@ if (-not $inProgramFiles) {
     if ($LASTEXITCODE -ne 0) {
         exit 1
     }
-    & $icacls "$normDir\*" /reset /T /C /Q | Out-Null
+    & $icacls "$normDir\*" /reset /T /L /C /Q | Out-Null
     if ($LASTEXITCODE -ne 0) {
         exit 1
     }

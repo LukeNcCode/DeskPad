@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from issue_sanitizer import evaluate_issue_risk  # noqa: E402
+from issue_sanitizer import evaluate_issue_risk, sanitize_untrusted_text  # noqa: E402
 from issue_to_feishu import _send_via_feishu_app  # noqa: E402
 from pr_to_feishu import _fetch_pr_and_files  # noqa: E402
 from prepare_release import (  # noqa: E402
@@ -78,6 +78,11 @@ def _should_skip_release_sync_green_card(
         changed_files=changed_files,
         expected_file_count=expected_count,
     )
+
+
+def _sanitize_inline_meta(raw: str, max_chars: int = 160) -> str:
+    clean, _ = sanitize_untrusted_text(raw, max_chars=max_chars)
+    return clean.replace("`", "'").replace("\n", " ").replace("\r", " ").strip()
 
 _OUTCOME_ICONS = {
     "success": "✅",
@@ -217,12 +222,16 @@ def build_ci_completion_card(
             }
         )
 
+    safe_title = _sanitize_inline_meta(title, max_chars=240)
+    safe_head_ref = _sanitize_inline_meta(head_ref, max_chars=120)
+    safe_base_ref = _sanitize_inline_meta(base_ref, max_chars=120)
+    safe_author = _sanitize_inline_meta(author, max_chars=80) or "unknown"
     elements: list[dict[str, Any]] = [
         {
             "tag": "markdown",
             "content": (
-                f"**PR #{pr_number}**：{title}\n"
-                f"**分支**：{head_ref} → {base_ref}（{sha_short}） · **作者**：@{author}\n\n"
+                f"**PR #{pr_number}**：{safe_title}\n"
+                f"**分支**：`{safe_head_ref}` → `{safe_base_ref}`（`{sha_short}`） · **作者**：`@{safe_author}`\n\n"
                 f"**Build & Test (Windows) 检查明细**：\n{steps_md}"
             ),
         }

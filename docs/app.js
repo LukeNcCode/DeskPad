@@ -42,6 +42,26 @@
     });
   }
 
+  function isTrustedReleaseUrl(raw) {
+    try {
+      const u = new URL(String(raw || ""));
+      return (
+        u.protocol === "https:" &&
+        u.hostname === "github.com" &&
+        u.pathname.startsWith(`/${REPO}/releases/`)
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  function isSafeLocalMediaSrc(raw) {
+    const s = String(raw || "").trim();
+    if (!s || s.startsWith("/") || s.includes("\\") || s.includes("..")) return false;
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) return false;
+    return /^media\/[A-Za-z0-9._/-]+\.(png|jpe?g|webp|gif|mp4|webm)$/i.test(s);
+  }
+
   /* ==================== 2. Live GitHub Release Auto-Sync ==================== */
   async function syncLatestRelease() {
     try {
@@ -59,12 +79,12 @@
           el.textContent = tag;
         });
       }
-      if (rel?.html_url) {
+      if (isTrustedReleaseUrl(rel?.html_url)) {
         document.querySelectorAll(".js-release-link").forEach((el) => {
           el.setAttribute("href", rel.html_url);
         });
       }
-      if (exe?.browser_download_url) {
+      if (isTrustedReleaseUrl(exe?.browser_download_url)) {
         document.querySelectorAll(".js-download-link").forEach((el) => {
           el.setAttribute("href", exe.browser_download_url);
         });
@@ -94,14 +114,14 @@
       if (!resp.ok) return;
       const cfg = await resp.json();
       const items = Array.isArray(cfg?.items)
-        ? cfg.items.filter((it) => it && typeof it.src === "string" && it.src.trim())
+        ? cfg.items.filter((it) => it && typeof it.src === "string" && isSafeLocalMediaSrc(it.src))
         : [];
       if (!items.length) return;
 
       const renderItem = (idx) => {
         const item = items[idx] || items[0];
         const src = item.src.trim();
-        mediaViewport.innerHTML = "";
+        mediaViewport.replaceChildren();
         if (/\.(mp4|webm)$/i.test(src)) {
           const video = document.createElement("video");
           video.src = src;
@@ -127,7 +147,7 @@
         });
       };
 
-      mediaTabs.innerHTML = "";
+      mediaTabs.replaceChildren();
       if (items.length > 1) {
         items.forEach((it, idx) => {
           const btn = document.createElement("button");
