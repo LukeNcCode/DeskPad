@@ -19,7 +19,65 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from issue_sanitizer import evaluate_issue_risk  # noqa: E402
 from issue_to_feishu import _send_via_feishu_app  # noqa: E402
-from prepare_release import is_pure_release_sync_pr  # noqa: E402
+from pr_to_feishu import _fetch_pr_and_files  # noqa: E402
+from prepare_release import (  # noqa: E402
+    is_pure_release_sync_pr,
+    is_release_sync_pr_candidate,
+)
+
+
+def _should_skip_release_sync_green_card(
+    *,
+    repo: str,
+    pr_number: int,
+    author: str,
+    head_ref: str,
+    base_ref: str,
+    head_sha: str,
+    token: str,
+) -> bool:
+    if not is_release_sync_pr_candidate(
+        author=author,
+        head_ref=head_ref,
+        base_ref=base_ref,
+    ):
+        return False
+    if not token:
+        print(
+            f"Warning: GITHUB_TOKEN unavailable for PR #{pr_number}; "
+            "sending Feishu green card instead of skipping."
+        )
+        return False
+    try:
+        pr_full, changed_files = _fetch_pr_and_files(repo, pr_number, token)
+    except Exception as exc:
+        print(
+            f"Warning: failed verifying changed files for PR #{pr_number} ({exc}); "
+            "sending Feishu green card instead of skipping."
+        )
+        return False
+    eff_user = (pr_full.get("user") or {}) if isinstance(pr_full, dict) else {}
+    eff_head = (pr_full.get("head") or {}) if isinstance(pr_full, dict) else {}
+    eff_base = (pr_full.get("base") or {}) if isinstance(pr_full, dict) else {}
+    eff_head_sha = str(eff_head.get("sha") or "")
+    if head_sha and eff_head_sha and eff_head_sha.lower() != head_sha.lower():
+        print(
+            f"Warning: PR #{pr_number} head SHA moved ({head_sha[:7]} -> {eff_head_sha[:7]}); "
+            "sending Feishu green card instead of skipping."
+        )
+        return False
+    expected_count = (
+        pr_full.get("changed_files")
+        if isinstance(pr_full, dict) and "changed_files" in pr_full
+        else -1
+    )
+    return is_pure_release_sync_pr(
+        author=str(eff_user.get("login") or author),
+        head_ref=str(eff_head.get("ref") or head_ref),
+        base_ref=str(eff_base.get("ref") or base_ref),
+        changed_files=changed_files,
+        expected_file_count=expected_count,
+    )
 
 _OUTCOME_ICONS = {
     "success": "✅",
@@ -243,11 +301,15 @@ def main() -> int:
 
     head_ref = str(head.get("ref", ""))
     base_ref = str(base.get("ref", "main"))
-    if overall_ok and is_pure_release_sync_pr(
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    if overall_ok and _should_skip_release_sync_green_card(
+        repo=repo,
+        pr_number=pr_number,
         author=author,
         head_ref=head_ref,
         base_ref=base_ref,
-        changed_files=None,
+        head_sha=head_sha,
+        token=token,
     ):
         print(
             f"PR #{pr_number} is a pure release version-sync PR with green CI (auto-merging); "

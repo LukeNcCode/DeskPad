@@ -46,7 +46,7 @@ def _fetch_pr_and_files(repo: str, pr_number: int, token: str) -> tuple[dict[str
     if token:
         headers["Authorization"] = f"Bearer {token}"
     pr = _http_get_json(f"https://api.github.com/repos/{repo}/pulls/{pr_number}", headers)
-    files = _http_get_json(f"https://api.github.com/repos/{repo}/pulls/{pr_number}/files?per_page=30", headers)
+    files = _http_get_json(f"https://api.github.com/repos/{repo}/pulls/{pr_number}/files?per_page=100", headers)
     return pr, (files if isinstance(files, list) else [])
 
 
@@ -252,16 +252,13 @@ def main() -> int:
     base = pr.get("base") or {}
     head_ref = str(head.get("ref", ""))
     base_ref = str(base.get("ref", "main"))
-    changed_file_paths = [
-        str(f.get("filename", "")).strip()
-        for f in changed_files
-        if isinstance(f, dict) and str(f.get("filename", "")).strip()
-    ]
+    expected_file_count = pr.get("changed_files") if "changed_files" in pr else -1
     if not dispatch_pr and is_pure_release_sync_pr(
         author=author,
         head_ref=head_ref,
         base_ref=base_ref,
-        changed_files=changed_file_paths,
+        changed_files=changed_files,
+        expected_file_count=expected_file_count,
     ):
         print(
             f"PR #{pr_number} is a pure release version-sync PR (auto-merges after CI); "
