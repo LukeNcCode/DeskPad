@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -179,6 +179,35 @@ impl BlinkTracker {
 }
 
 const MAX_PENDING_ALERTS: usize = 64;
+const MAX_REENTRANT_PROXY_DEPTH: u32 = 16;
+
+struct DepthGuard<'a>(&'a AtomicU32);
+
+impl<'a> DepthGuard<'a> {
+    fn try_enter(counter: &'a AtomicU32, max_depth: u32) -> Option<Self> {
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            if cur >= max_depth {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(counter)),
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+
+impl Drop for DepthGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
 
 #[derive(Default)]
 struct TrayStore {
@@ -250,8 +279,12 @@ struct TrayProxyInner {
     pending_fallback_icons: Arc<Mutex<Vec<(TrayIconId, Option<IconPixels>)>>>,
     last_self_broadcast: Mutex<Option<Instant>>,
     own_pid: u32,
-    in_forward: AtomicBool,
-    in_copy_data: AtomicBool,
+    /// Bounded re-entrancy counters (NOT 1-bit booleans!): Win32 dispatches incoming cross-process
+    /// `WM_COPYDATA` messages re-entrantly while our STA thread is blocked inside an outbound
+    /// `SendMessageTimeoutW` to Explorer. Allowing bounded nesting ensures simultaneous `TaskbarCreated`
+    /// replies from WeChat, QQ, Wallpaper Engine, Clash, etc. are NEVER dropped!
+    forward_depth: AtomicU32,
+    copy_data_depth: AtomicU32,
     taskbar_created_msg: u32,
 }
 
@@ -343,8 +376,8 @@ impl TrayProxy {
                 pending_fallback_icons: Arc::new(Mutex::new(Vec::new())),
                 last_self_broadcast: Mutex::new(None),
                 own_pid,
-                in_forward: AtomicBool::new(false),
-                in_copy_data: AtomicBool::new(false),
+                forward_depth: AtomicU32::new(0),
+                copy_data_depth: AtomicU32::new(0),
                 taskbar_created_msg,
             });
 
@@ -810,20 +843,10 @@ impl TrayProxyInner {
     }
 
     fn handle_copy_data(&self, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-        if self
-            .in_copy_data
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
+        let Some(_guard) = DepthGuard::try_enter(&self.copy_data_depth, MAX_REENTRANT_PROXY_DEPTH)
+        else {
             return LRESULT(0);
-        }
-        struct CopyDataGuard<'a>(&'a AtomicBool);
-        impl Drop for CopyDataGuard<'_> {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
-            }
-        }
-        let _guard = CopyDataGuard(&self.in_copy_data);
+        };
 
         let mut handled_rect_reply: Option<LRESULT> = None;
         let mut parsed_pkt: Option<ParsedTrayPacket> = None;
@@ -1472,20 +1495,10 @@ impl TrayProxyInner {
         if self.taskbar_created_msg != 0 && msg == self.taskbar_created_msg {
             return LRESULT(0);
         }
-        if self
-            .in_forward
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
+        let Some(_guard) = DepthGuard::try_enter(&self.forward_depth, MAX_REENTRANT_PROXY_DEPTH)
+        else {
             return LRESULT(0);
-        }
-        struct ForwardGuard<'a>(&'a AtomicBool);
-        impl Drop for ForwardGuard<'_> {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
-            }
-        }
-        let _guard = ForwardGuard(&self.in_forward);
+        };
 
         unsafe {
             let Some(tray) = self.resolve_explorer_tray() else {
@@ -2268,5 +2281,17 @@ mod tests {
             guid: None,
         };
         assert!(!is_adoptable_nim_add(&empty_pkt, true, false, "unknown"));
+
+        // 4. Re-entrant `DepthGuard` allows concurrent `WM_COPYDATA` replies during
+        //    `TaskbarCreated` storms (e.g. QQ arriving while WeChat/Wallpaper Engine is waiting on
+        //    Explorer `SendMessageTimeoutW`) while still strictly bounding runaway recursion!
+        let depth = AtomicU32::new(0);
+        {
+            let _g1 = DepthGuard::try_enter(&depth, 3).expect("depth 0 -> 1");
+            let _g2 = DepthGuard::try_enter(&depth, 3).expect("depth 1 -> 2");
+            let _g3 = DepthGuard::try_enter(&depth, 3).expect("depth 2 -> 3");
+            assert!(DepthGuard::try_enter(&depth, 3).is_none(), "must bound at max_depth");
+        }
+        assert_eq!(depth.load(Ordering::Acquire), 0, "depth must unwind cleanly on drop");
     }
 }
