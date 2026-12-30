@@ -4,7 +4,7 @@ DeskPad 是一个基于 Rust + Win32 / Direct3D11 / Direct2D / DirectComposition
 
 | Crate | 版本 | 目标类型与产物 | 入口文件 | 构建资源与清单 |
 | --- | --- | --- | --- | --- |
-| [`deskpad`](../crates/deskpad/Cargo.toml) | `4.10.1` | `bin`（`deskpad.exe`） | [`crates/deskpad/src/main.rs`](../crates/deskpad/src/main.rs) | [`build.rs`](../crates/deskpad/build.rs) 编译 [`deskpad.rc`](../crates/deskpad/deskpad.rc) 中的图标资源。[`app.manifest`](../crates/deskpad/app.manifest) 声明 PerMonitorV2 DPI 感知和长路径支持。 |
+| [`deskpad`](../crates/deskpad/Cargo.toml) | `4.11.0` | `bin`（`deskpad.exe`） | [`crates/deskpad/src/main.rs`](../crates/deskpad/src/main.rs) | [`build.rs`](../crates/deskpad/build.rs) 编译 [`deskpad.rc`](../crates/deskpad/deskpad.rc) 中的图标资源。[`app.manifest`](../crates/deskpad/app.manifest) 声明 PerMonitorV2 DPI 感知和长路径支持。 |
 | [`deskpad_shell`](../crates/deskpad_shell/Cargo.toml) | `0.1.0` | `cdylib`（`deskpad_shell.dll`） | [`crates/deskpad_shell/src/lib.rs`](../crates/deskpad_shell/src/lib.rs) | [`packaging/AppxManifest.xml`](../packaging/AppxManifest.xml) 声明桌面右键菜单命令及其 COM 类，CLSID 必须与 `lib.rs` 中的 `CLSID_DESKPAD_COMMAND` 一致。 |
 
 [`packaging/`](../packaging/) 存放安装与部署脚本。Inno Setup 脚本 [`DeskPad.iss`](../packaging/DeskPad.iss) 必须保留 UTF-8 BOM。
