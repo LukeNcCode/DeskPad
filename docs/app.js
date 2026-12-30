@@ -15,7 +15,7 @@
       themeToggle.textContent = next === "dark" ? "浅色" : "深色";
     }
     if (metaTheme) {
-      metaTheme.setAttribute("content", next === "dark" ? "#09090b" : "#fafafa");
+      metaTheme.setAttribute("content", next === "dark" ? "#0a0b0f" : "#f5f5f7");
     }
   }
 
