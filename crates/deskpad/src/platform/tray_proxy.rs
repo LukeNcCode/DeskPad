@@ -191,6 +191,10 @@ struct TrayStore {
     /// Rate-limits targeted single-HWND `TaskbarCreated` replay requests when we catch an
     /// icon via `NIM_MODIFY` whose initial `NIM_ADD` (and `callback_msg`) happened before DeskPad.
     replay_requested_at: HashMap<isize, Instant>,
+    /// Tracks icons whose valid `NIM_ADD` was rejected by real Explorer (e.g. broken post-restart
+    /// `Shell_TrayWnd` state) so DeskPad hosts their full `NIM_MODIFY` / `NIM_SETVERSION` /
+    /// `NIM_DELETE` lifecycle locally and prevents apps like Wallpaper Engine from looping retries.
+    locally_hosted: HashSet<TrayIconId>,
     pending_alerts: Vec<TrayAlertEvent>,
     next_seq: u64,
     next_icon_ver: u64,
@@ -597,12 +601,14 @@ impl TrayProxyInner {
                 ref mut last_icon_hashes,
                 ref mut fallback_icon_in_flight,
                 ref mut replay_requested_at,
+                ref mut locally_hosted,
                 ..
             } = *st;
             last_anchor_rects.retain(|k, _| items.contains_key(k));
             blink_trackers.retain(|k, _| items.contains_key(k));
             last_icon_hashes.retain(|k, _| items.contains_key(k));
             fallback_icon_in_flight.retain(|k| items.contains_key(k));
+            locally_hosted.retain(|k| items.contains_key(k));
             replay_requested_at.retain(|&h, _| unsafe { IsWindow(HWND(h as *mut _)).as_bool() });
         }
         changed
@@ -856,8 +862,8 @@ impl TrayProxyInner {
                 return reply;
             }
 
-            // Synchronously capture `HICON` pixels BEFORE forwarding / returning `WM_COPYDATA`
-            // (the sender may call `DestroyIcon` immediately after `Shell_NotifyIconW` returns!).
+            // Synchronously capture `HICON` pixels and process metadata BEFORE forwarding /
+            // returning `WM_COPYDATA` (the sender may call `DestroyIcon` immediately on return!).
             let pre_extracted = parsed_pkt.as_ref().and_then(|pkt| {
                 if (pkt.flags & NIF_ICON) != 0 && !pkt.hicon.is_invalid() {
                     icon_loader::pixels_from_hicon(pkt.hicon)
@@ -865,10 +871,23 @@ impl TrayProxyInner {
                     None
                 }
             });
-            let already_tracked = parsed_pkt
+            let (pre_proc_name, pre_exe_path, target_hwnd_live) = parsed_pkt
                 .as_ref()
-                .map(|pkt| self.has_tracked_icon(pkt.target_hwnd, pkt.uid, pkt.guid))
-                .unwrap_or(false);
+                .map(|pkt| {
+                    if !pkt.target_hwnd.is_invalid() {
+                        let live = IsWindow(pkt.target_hwnd).as_bool();
+                        let (pn, ep) = query_window_process_info(pkt.target_hwnd);
+                        (pn, ep, live)
+                    } else {
+                        (String::new(), None, false)
+                    }
+                })
+                .unwrap_or((String::new(), None, false));
+            let pre_proc_lower = pre_proc_name.to_lowercase();
+            let (already_tracked, was_locally_hosted, needs_full_add) = parsed_pkt
+                .as_ref()
+                .map(|pkt| self.tracked_icon_state(pkt.target_hwnd, pkt.uid, pkt.guid))
+                .unwrap_or((false, false, false));
 
             // Always forward transparently to verified real Explorer Shell_TrayWnd so native state stays synced!
             let explorer_tray = self.resolve_explorer_tray();
@@ -887,14 +906,13 @@ impl TrayProxyInner {
                 .0 != 0;
             }
 
+            let mut explorer_accepted = fwd_sent && fwd_res != 0;
             let parsed_nim = parsed_pkt.as_ref().map(|p| p.nim);
 
-            // If an app DeskPad isn't tracking yet replayed `NIM_ADD` (e.g. Wallpaper Engine / Qt /
-            // Electron retrying after `TaskbarCreated` once our 2s broadcast window elapsed) and real
-            // Explorer returned 0 only because Explorer ALREADY has that icon registered, probe real
-            // Explorer with `NIM_MODIFY`. If Explorer accepts `NIM_MODIFY`, adopt the icon cleanly
-            // and return 1 (TRUE) to break the app's retry loop!
-            if fwd_res == 0 && fwd_sent && parsed_nim == Some(NIM_ADD) && !already_tracked {
+            // If an untracked app replayed `NIM_ADD` and real Explorer returned 0 only because
+            // Explorer ALREADY holds that icon, probe real Explorer with `NIM_MODIFY` first so
+            // Explorer stays synced in place.
+            if !explorer_accepted && fwd_sent && parsed_nim == Some(NIM_ADD) && !already_tracked {
                 if let (Some(tray), Some(ref raw)) = (explorer_tray, raw_bytes_copy.as_ref()) {
                     if let Some(mut patched) = patch_shell_tray_nim(raw, NIM_MODIFY) {
                         let mod_cds = COPYDATASTRUCT {
@@ -915,32 +933,64 @@ impl TrayProxyInner {
                         .0 != 0;
                         if mod_sent && mod_res != 0 {
                             fwd_res = mod_res;
+                            explorer_accepted = true;
                         }
                     }
                 }
             }
 
-            // During DeskPad's own discovery `TaskbarCreated` broadcast, real Explorer never crashed
-            // so Explorer still holds already-registered icons and returns 0 (FALSE) for a direct
-            // `NIM_ADD` replay (apps that don't `NIM_DELETE` first). Return 1 (TRUE) so those apps
-            // don't treat DeskPad's discovery refresh as a fatal `Shell_NotifyIcon(NIM_ADD)` error!
-            // Also return 1 if Explorer temporarily timed out on a valid tray packet we captured.
-            if fwd_res == 0
-                && parsed_nim == Some(NIM_ADD)
-                && (self.is_self_broadcast_active() || !fwd_sent)
-            {
-                fwd_res = 1;
+            // Local-host fallback when real Explorer is broken / rejects valid third-party tray
+            // icons (e.g. post-restart Windows 11 `Shell_TrayWnd` returning E_FAIL to Wallpaper
+            // Engine or WeChat 4.0 after HWND/GUID recreation):
+            // - Valid untracked `NIM_ADD`: DeskPad adopts & hosts the icon locally (`fwd_res = 1`)
+            //   so apps like WeChat are never dropped and Wallpaper Engine stops its 1s retry loop!
+            // - Subsequent `NIM_MODIFY` / `NIM_SETVERSION` / `NIM_DELETE` for a locally-hosted
+            //   icon also return `1` so the app completes setup cleanly without tearing down.
+            let mut adopted_locally = false;
+            if fwd_res == 0 {
+                if let Some(ref pkt) = parsed_pkt {
+                    match pkt.nim {
+                        NIM_ADD => {
+                            let can_adopt = is_adoptable_nim_add(
+                                pkt,
+                                target_hwnd_live,
+                                pre_extracted.is_some(),
+                                &pre_proc_lower,
+                            );
+                            if (!already_tracked && can_adopt)
+                                || (already_tracked
+                                    && (self.is_self_broadcast_active()
+                                        || !fwd_sent
+                                        || was_locally_hosted
+                                        || needs_full_add))
+                            {
+                                fwd_res = 1;
+                                adopted_locally = true;
+                            }
+                        }
+                        NIM_MODIFY | NIM_SETVERSION | NIM_DELETE => {
+                            if was_locally_hosted || (!fwd_sent && already_tracked) {
+                                fwd_res = 1;
+                                adopted_locally = pkt.nim != NIM_DELETE;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
 
-            // CRITICAL ANTI-JITTER INVARIANT:
-            // NEVER commit a `NIM_ADD` packet into `TrayStore` (nor post `WM_TRAY_ICONS_CHANGED`)
-            // when we are returning `0 (FALSE)` to the caller! Apps like Wallpaper Engine retry
-            // failed `NIM_ADD` calls every 1.0s and immediately tear down the failed attempt ~30ms
-            // later — committing a rejected `NIM_ADD` caused the Tray Flyout to violently bounce
-            // 4 -> 5 -> 4 icons every single second!
+            // Never commit a rejected `NIM_ADD` (`fwd_res == 0`) into `TrayStore` (eliminates
+            // ghost icon flash / resize jitter for dead/excluded/duplicate rejected additions).
             if let Some(pkt) = parsed_pkt {
                 if should_commit_tray_packet(pkt.nim, fwd_res) {
-                    self.apply_tray_packet_with_pixels(pkt, pre_extracted);
+                    self.apply_tray_packet_with_context(
+                        pkt,
+                        pre_extracted,
+                        pre_proc_name,
+                        pre_exe_path,
+                        adopted_locally,
+                        explorer_accepted,
+                    );
                 }
             }
 
@@ -948,21 +998,30 @@ impl TrayProxyInner {
         }
     }
 
-    fn has_tracked_icon(&self, target_hwnd: HWND, uid: u32, guid: Option<GUID>) -> bool {
+    fn tracked_icon_state(
+        &self,
+        target_hwnd: HWND,
+        uid: u32,
+        guid: Option<GUID>,
+    ) -> (bool, bool, bool) {
         let Ok(st) = self.store.lock() else {
-            return false;
+            return (false, false, false);
         };
         let key = TrayIconId {
             hwnd_raw: target_hwnd.0 as isize,
             uid,
         };
-        if st.items.contains_key(&key) {
-            return true;
+        if let Some(it) = st.items.get(&key) {
+            let needs_add = it.callback_msg == 0 || it.pixels.is_none();
+            return (true, st.locally_hosted.contains(&key), needs_add);
         }
         if let Some(g) = guid {
-            return st.items.values().any(|it| it.guid == Some(g));
+            if let Some((&k, it)) = st.items.iter().find(|(_, it)| it.guid == Some(g)) {
+                let needs_add = it.callback_msg == 0 || it.pixels.is_none();
+                return (true, st.locally_hosted.contains(&k), needs_add);
+            }
         }
-        false
+        (false, false, false)
     }
 
     fn try_answer_icon_rect(&self, bytes: &[u8]) -> Option<LRESULT> {
@@ -997,36 +1056,32 @@ impl TrayProxyInner {
         } else {
             None
         };
-        self.apply_tray_packet_with_pixels(pkt, extracted_pixels);
+        let (proc_name, exe_path) = if !pkt.target_hwnd.is_invalid() {
+            query_window_process_info(pkt.target_hwnd)
+        } else {
+            (String::new(), None)
+        };
+        self.apply_tray_packet_with_context(pkt, extracted_pixels, proc_name, exe_path, false, true);
     }
 
-    fn apply_tray_packet_with_pixels(
+    fn apply_tray_packet_with_context(
         &self,
         pkt: ParsedTrayPacket,
         extracted_pixels: Option<IconPixels>,
+        proc_name: String,
+        exe_path: Option<PathBuf>,
+        adopted_locally: bool,
+        explorer_accepted: bool,
     ) {
         // MSDN allows `NIF_GUID` operations (`NIM_DELETE` / `NIM_MODIFY` / `NIM_SETVERSION`) to
         // identify an existing icon purely by `guidItem` even if `hWnd` is NULL.
         if pkt.target_hwnd.is_invalid() && pkt.guid.is_none() {
             return;
         }
-        let (proc_name, exe_path) = if !pkt.target_hwnd.is_invalid() {
-            query_window_process_info(pkt.target_hwnd)
-        } else {
-            (String::new(), None)
-        };
 
         // Exclude Windows Explorer built-in status icons (Speaker/Battery/Clock/Network/Location) & DeskPad itself
         let proc_lower = proc_name.to_lowercase();
-        if matches!(
-            proc_lower.as_str(),
-            "explorer"
-                | "shellexperiencehost"
-                | "locationnotificationwindows"
-                | "deskpad"
-                | "sihost"
-                | "textinputhost"
-        ) {
+        if is_excluded_tray_process(&proc_lower) {
             return;
         }
 
@@ -1062,6 +1117,7 @@ impl TrayProxyInner {
                         st.blink_trackers.remove(&del_key);
                         st.last_icon_hashes.remove(&del_key);
                         st.fallback_icon_in_flight.remove(&del_key);
+                        st.locally_hosted.remove(&del_key);
                         changed = true;
                     }
                 }
@@ -1069,6 +1125,9 @@ impl TrayProxyInner {
                     let ver_key = guid_matched_key.unwrap_or(incoming_key);
                     if let Some(item) = st.items.get_mut(&ver_key) {
                         item.version = pkt.version;
+                    }
+                    if explorer_accepted {
+                        st.locally_hosted.remove(&ver_key);
                     }
                 }
                 NIM_ADD | NIM_MODIFY => {
@@ -1098,6 +1157,9 @@ impl TrayProxyInner {
                             }
                             if let Some(lh) = st.last_icon_hashes.remove(&old_k) {
                                 st.last_icon_hashes.insert(incoming_key, lh);
+                            }
+                            if st.locally_hosted.remove(&old_k) {
+                                st.locally_hosted.insert(incoming_key);
                             }
                             incoming_key
                         } else {
@@ -1317,6 +1379,12 @@ impl TrayProxyInner {
                         fired_alert = true;
                     }
 
+                    if adopted_locally {
+                        st.locally_hosted.insert(key);
+                    } else if explorer_accepted {
+                        st.locally_hosted.remove(&key);
+                    }
+
                     changed = true;
                 }
                 _ => {}
@@ -1472,6 +1540,41 @@ unsafe extern "system" fn child_def_wnd_proc(
 #[inline]
 fn is_forwardable_shell_msg(msg: u32) -> bool {
     msg == WM_COMMAND || (msg >= WM_USER && msg < WM_APP)
+}
+
+#[inline]
+fn is_excluded_tray_process(proc_lower: &str) -> bool {
+    matches!(
+        proc_lower,
+        "explorer"
+            | "shellexperiencehost"
+            | "locationnotificationwindows"
+            | "deskpad"
+            | "sihost"
+            | "textinputhost"
+    )
+}
+
+/// Returns `true` when an untracked `NIM_ADD` carries a live third-party window and valid icon
+/// metadata (pixels, callback message, tooltip, or GUID), making it safe for DeskPad to host
+/// locally even when Windows Explorer's `Shell_TrayWnd` temporarily returns `0 (E_FAIL)`.
+fn is_adoptable_nim_add(
+    pkt: &ParsedTrayPacket,
+    target_hwnd_live: bool,
+    has_icon_pixels: bool,
+    proc_lower: &str,
+) -> bool {
+    if pkt.nim != NIM_ADD || !target_hwnd_live || is_excluded_tray_process(proc_lower) {
+        return false;
+    }
+    let has_callback = (pkt.flags & NIF_MESSAGE) != 0 && pkt.callback_msg != 0;
+    let has_tip = (pkt.flags & NIF_TIP) != 0
+        && pkt
+            .tooltip
+            .as_deref()
+            .map(|t| !t.trim().is_empty())
+            .unwrap_or(false);
+    has_icon_pixels || has_callback || has_tip || pkt.guid.is_some()
 }
 
 /// Returns `true` when `TrayProxy` should commit a parsed `SHELLTRAYDATA` packet into its local
@@ -2140,5 +2243,30 @@ mod tests {
         // Invalid signature or short buffer returns None
         assert!(patch_shell_tray_nim(&[0u8; 8], NIM_MODIFY).is_none());
         assert!(patch_shell_tray_nim(&[0u8; 32], NIM_MODIFY).is_none());
+
+        // 3. Local-host adoption rules: valid third-party `NIM_ADD` (Wallpaper Engine / WeChat)
+        //    is adopted cleanly when Explorer returns E_FAIL, while dead HWNDs, empty packets,
+        //    and excluded Windows shell processes are never adopted.
+        let wp_pkt = parse_shell_tray_data(&buf).unwrap();
+        assert!(is_adoptable_nim_add(&wp_pkt, true, false, "wallpaper64"));
+        assert!(is_adoptable_nim_add(&wp_pkt, true, true, "weixin"));
+        assert!(!is_adoptable_nim_add(&wp_pkt, false, true, "wallpaper64"));
+        assert!(!is_adoptable_nim_add(&wp_pkt, true, true, "explorer"));
+        assert!(!is_adoptable_nim_add(&wp_pkt, true, true, "locationnotificationwindows"));
+        let empty_pkt = ParsedTrayPacket {
+            nim: NIM_ADD,
+            target_hwnd: HWND(0x1234usize as *mut _),
+            uid: 1,
+            flags: 0,
+            callback_msg: 0,
+            hicon: HICON::default(),
+            tooltip: None,
+            has_balloon_info: false,
+            state: 0,
+            state_mask: 0,
+            version: 0,
+            guid: None,
+        };
+        assert!(!is_adoptable_nim_add(&empty_pkt, true, false, "unknown"));
     }
 }
