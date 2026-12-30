@@ -1530,6 +1530,14 @@ impl LaunchpadAppInner {
             .map(|d| d.panel_light_theme())
             .unwrap_or_else(system_status::is_system_light_theme);
 
+        // Refresh SharedGpuContext if a GPU driver reset (TDR) occurred before lazy creation
+        if self.shared_gpu.is_device_lost() {
+            if let Ok(fresh) = crate::graphics::liquid_glass::SharedGpuContext::acquire_recovered(
+                &self.shared_gpu.d3d_device,
+            ) {
+                self.shared_gpu = fresh;
+            }
+        }
         // Lazy-create SpotlightBar strictly on first summon (0ms startup overhead!)
         if self.spotlight.is_none() {
             self.spotlight = SpotlightBar::create(&self.shared_gpu, self.ipc_hwnd, is_light).ok();
@@ -1612,6 +1620,13 @@ impl LaunchpadAppInner {
             .map(|d| d.panel_light_theme())
             .unwrap_or(false);
         if self.clipboard_panel.is_none() {
+            if self.shared_gpu.is_device_lost() {
+                if let Ok(fresh) = crate::graphics::liquid_glass::SharedGpuContext::acquire_recovered(
+                    &self.shared_gpu.d3d_device,
+                ) {
+                    self.shared_gpu = fresh;
+                }
+            }
             if let Ok(panel) = ClipboardPanel::create(
                 &self.shared_gpu,
                 self.ipc_hwnd,

@@ -7,7 +7,7 @@ use serde_json::Value;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Networking::WinHttp::{
-    WINHTTP_ACCESS_TYPE, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY,
+    WINHTTP_ACCESS_TYPE, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
     WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
     WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
     WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
@@ -623,15 +623,11 @@ enum HttpFetchOutcome {
 }
 
 fn winhttp_get_text(host: &str, path: &str, referer: &str) -> Option<String> {
+    // Strictly honor Windows system proxy policy (never silently bypass corporate/privacy proxies
+    // with `WINHTTP_ACCESS_TYPE_NO_PROXY` when the proxy rejects or blocks a host).
     match winhttp_get_text_with_access(host, path, referer, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY) {
         HttpFetchOutcome::Ok(s) => Some(s),
-        HttpFetchOutcome::HttpStatus => None,
-        HttpFetchOutcome::TransportError => {
-            match winhttp_get_text_with_access(host, path, referer, WINHTTP_ACCESS_TYPE_NO_PROXY) {
-                HttpFetchOutcome::Ok(s) => Some(s),
-                _ => None,
-            }
-        }
+        HttpFetchOutcome::HttpStatus | HttpFetchOutcome::TransportError => None,
     }
 }
 
@@ -679,6 +675,14 @@ fn winhttp_get_text_with_access(
             return HttpFetchOutcome::TransportError;
         }
 
+        // Disable cross-host HTTP redirects so `Referer` and requests never leave the target host.
+        let no_redir: u32 = windows::Win32::Networking::WinHttp::WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        let _ = windows::Win32::Networking::WinHttp::WinHttpSetOption(
+            Some(h_req),
+            windows::Win32::Networking::WinHttp::WINHTTP_OPTION_REDIRECT_POLICY,
+            Some(&no_redir.to_ne_bytes()),
+        );
+
         let headers = to_wide(&format!(
             "Referer: {}\r\nAccept: application/json, text/plain, */*\r\n",
             referer
@@ -703,12 +707,14 @@ fn winhttp_get_text_with_access(
 
             if st_ok && (200..300).contains(&status) {
                 let mut body = Vec::with_capacity(8192);
+                let mut exceeded = false;
                 loop {
                     let mut avail: u32 = 0;
                     if WinHttpQueryDataAvailable(h_req, &mut avail).is_err() || avail == 0 {
                         break;
                     }
-                    if body.len() + avail as usize > 1024 * 1024 {
+                    if body.len().saturating_add(avail as usize) > 1024 * 1024 {
+                        exceeded = true;
                         break;
                     }
                     let start = body.len();
@@ -723,6 +729,7 @@ fn winhttp_get_text_with_access(
                     .is_err()
                     {
                         body.truncate(start);
+                        exceeded = true;
                         break;
                     }
                     body.truncate(start + read_n as usize);
@@ -730,7 +737,9 @@ fn winhttp_get_text_with_access(
                         break;
                     }
                 }
-                if let Ok(text) = String::from_utf8(body) {
+                if exceeded {
+                    outcome = HttpFetchOutcome::HttpStatus;
+                } else if let Ok(text) = String::from_utf8(body) {
                     outcome = HttpFetchOutcome::Ok(text);
                 } else {
                     outcome = HttpFetchOutcome::HttpStatus;

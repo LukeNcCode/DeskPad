@@ -288,18 +288,26 @@ unsafe fn clipboard_has_privacy_exclusion() -> bool {
     }
     let fmt_hist = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
     if fmt_hist != 0 && IsClipboardFormatAvailable(fmt_hist).is_ok() {
-        if let Ok(h) = GetClipboardData(fmt_hist) {
-            let hg = HGLOBAL(h.0);
-            if GlobalSize(hg) >= std::mem::size_of::<u32>() {
-                let ptr = GlobalLock(hg) as *const u32;
-                if !ptr.is_null() {
-                    let allow = std::ptr::read_unaligned(ptr);
-                    let _ = GlobalUnlock(hg);
-                    if allow == 0 {
-                        return true;
-                    }
-                }
-            }
+        // Fail closed if `CanIncludeInClipboardHistory` is present and unreadable or false (0).
+        let Ok(h) = GetClipboardData(fmt_hist) else {
+            return true;
+        };
+        let hg = HGLOBAL(h.0);
+        let sz = GlobalSize(hg);
+        let ptr = GlobalLock(hg) as *const u8;
+        if ptr.is_null() {
+            return true;
+        }
+        let allow = if sz >= std::mem::size_of::<u32>() {
+            std::ptr::read_unaligned(ptr as *const u32)
+        } else if sz >= 1 {
+            *ptr as u32
+        } else {
+            0
+        };
+        let _ = GlobalUnlock(hg);
+        if allow == 0 {
+            return true;
         }
     }
     false
@@ -720,18 +728,22 @@ pub fn encode_bgra_to_dib(width: u32, height: u32, bgra: &[u8]) -> Option<Vec<u8
     if width == 0 || height == 0 || bgra.len() < px_bytes {
         return None;
     }
+    let bi_width = i32::try_from(width).ok()?;
+    let bi_height = i32::try_from(height).ok()?;
+    let bi_size_image = u32::try_from(px_bytes).ok()?;
+    let hdr_size = std::mem::size_of::<BITMAPINFOHEADER>();
+    let total_bytes = hdr_size.checked_add(px_bytes)?;
     let hdr = BITMAPINFOHEADER {
-        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: width as i32,
-        biHeight: height as i32, // bottom-up for universal legacy + modern app compatibility
+        biSize: hdr_size as u32,
+        biWidth: bi_width,
+        biHeight: bi_height, // bottom-up for universal legacy + modern app compatibility
         biPlanes: 1,
         biBitCount: 32,
         biCompression: BI_RGB.0,
-        biSizeImage: px_bytes as u32,
+        biSizeImage: bi_size_image,
         ..Default::default()
     };
-    let hdr_size = std::mem::size_of::<BITMAPINFOHEADER>();
-    let mut out = vec![0u8; hdr_size + px_bytes];
+    let mut out = vec![0u8; total_bytes];
     unsafe {
         std::ptr::copy_nonoverlapping(
             &hdr as *const BITMAPINFOHEADER as *const u8,

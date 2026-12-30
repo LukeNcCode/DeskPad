@@ -18,19 +18,25 @@ jobs:
   build-and-test:
     name: Build & Test (Windows)
     runs-on: windows-latest
+    outputs:
+      step_bom_outcome: ${{ steps.bom.outcome }}
+      step_scripts_outcome: ${{ steps.scripts.outcome }}
+      step_check_outcome: ${{ steps.check.outcome }}
+      step_shell_outcome: ${{ steps.shell_test.outcome }}
+      step_deskpad_outcome: ${{ steps.deskpad_test.outcome }}
     env:
       CARGO_TERM_COLOR: always
       RUSTFLAGS: "-D warnings"
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Verify Inno Setup script UTF-8 BOM
         id: bom
@@ -72,17 +78,35 @@ jobs:
             --skip enumerates_live_apps_folder_quickly_and_filters_noise `
             --skip resolves_explorer_shell_dispatch_for_unelevated_app_launch
 
+  # Isolated notification job: runs trusted base-branch scripts only (never executes PR code
+  # in the same job/workspace that holds FEISHU_APP_SECRET).
+  notify-feishu-ci:
+    name: Notify Feishu on PR CI completion
+    runs-on: ubuntu-latest
+    needs: [build-and-test]
+    if: always() && github.event_name == 'pull_request'
+    steps:
+      - name: Checkout trusted base-branch scripts only
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.base.ref }}
+          sparse-checkout: |
+            .github/scripts
+
+      - name: Setup Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
       - name: Notify Feishu on PR CI completion
-        if: always() && github.event_name == 'pull_request'
         continue-on-error: true
-        shell: pwsh
         env:
           FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
           FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
           FEISHU_CHAT_ID: ${{ secrets.FEISHU_CHAT_ID }}
-          STEP_BOM_OUTCOME: ${{ steps.bom.outcome }}
-          STEP_SCRIPTS_OUTCOME: ${{ steps.scripts.outcome }}
-          STEP_CHECK_OUTCOME: ${{ steps.check.outcome }}
-          STEP_SHELL_OUTCOME: ${{ steps.shell_test.outcome }}
-          STEP_DESKPAD_OUTCOME: ${{ steps.deskpad_test.outcome }}
-        run: python .github/scripts/ci_status_to_feishu.py
+          STEP_BOM_OUTCOME: ${{ needs.build-and-test.outputs.step_bom_outcome }}
+          STEP_SCRIPTS_OUTCOME: ${{ needs.build-and-test.outputs.step_scripts_outcome }}
+          STEP_CHECK_OUTCOME: ${{ needs.build-and-test.outputs.step_check_outcome }}
+          STEP_SHELL_OUTCOME: ${{ needs.build-and-test.outputs.step_shell_outcome }}
+          STEP_DESKPAD_OUTCOME: ${{ needs.build-and-test.outputs.step_deskpad_outcome }}
+        run: python3 .github/scripts/ci_status_to_feishu.py

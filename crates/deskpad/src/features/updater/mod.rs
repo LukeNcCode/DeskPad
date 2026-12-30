@@ -185,6 +185,15 @@ pub fn sha256_hex(data: &[u8]) -> String {
     h.finalize_hex()
 }
 
+/// Computes lowercase hex FIPS 180-4 SHA-256 digest across multiple slices without cloning buffers.
+pub fn sha256_hex_slices(chunks: &[&[u8]]) -> String {
+    let mut h = Sha256::new();
+    for c in chunks {
+        h.update(c);
+    }
+    h.finalize_hex()
+}
+
 fn state_cell() -> &'static Mutex<UpdateSnapshot> {
     STATE.get_or_init(|| Mutex::new(UpdateSnapshot::default()))
 }
@@ -273,6 +282,14 @@ pub fn cleanup_old_installers() {
 }
 
 fn updates_dir() -> PathBuf {
+    // When running elevated (`DeskPadAutoStart` / RunLevel Highest), stage and verify downloaded
+    // installers under Admin-protected `%ProgramData%\DeskPad\Updates` rather than Medium-IL
+    // user-writable `%LOCALAPPDATA%\DeskPad\Updates` to close DLL-planting and rename-swap races.
+    if crate::platform::shortcuts::is_current_process_elevated() {
+        if let Some(pd) = std::env::var_os("ProgramData") {
+            return PathBuf::from(pd).join("DeskPad").join("Updates");
+        }
+    }
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
@@ -965,6 +982,25 @@ fn parse_releases_atom(xml: &str) -> Result<ReleaseInfo, String> {
 /// 3. If a higher version was reported by only ONE mirror while other mirrors are reachable, we
 ///    set `exclude_download_prefix = Some(claiming_mirror)` so the `.exe` MUST be fetched from an
 ///    independent node and verified against that SHA-256 — defeating single-mirror forgery too!
+/// Extracts the registrable root operator domain (eTLD+1) from a mirror prefix so subdomains of
+/// the same operator (`gh-proxy.com`, `hk.gh-proxy.com`, `edgeone.gh-proxy.com`) collapse to a
+/// single trust entity and can never form a fake multi-mirror quorum with themselves.
+fn mirror_operator_domain(prefix: &str) -> String {
+    let trimmed = prefix.trim();
+    if trimmed.is_empty() {
+        return "github.com".to_string();
+    }
+    let host = parse_http_url(trimmed)
+        .map(|(_, h, _, _)| h.to_ascii_lowercase())
+        .unwrap_or_else(|| trimmed.to_ascii_lowercase());
+    let labels: Vec<&str> = host.split('.').filter(|s| !s.is_empty()).collect();
+    if labels.len() >= 2 {
+        format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1])
+    } else {
+        host
+    }
+}
+
 fn select_highest_release(
     candidates: Vec<(ReleaseInfo, String, String, usize)>,
 ) -> Option<(ReleaseInfo, String, String, Option<String>)> {
@@ -1010,29 +1046,30 @@ fn select_highest_release(
         return Some((chosen_info, direct_node.to_string(), String::new(), None));
     }
 
-    // 2. GitHub Direct unreachable: require valid 64-hex SHA-256 ALWAYS; jump straight to the
-    //    strictly highest semver. Multi-mirror quorum requires exact (version, download_url, sha256)
-    //    agreement; any single-mirror release ALWAYS excludes the claiming mirror from `.exe`
-    //    download so an independent node MUST cryptographically corroborate that exact SHA-256!
+    // 2. GitHub Direct unreachable: require valid 64-hex SHA-256 ALWAYS.
+    //    Count quorum by DISTINCT root operator domains (so `gh-proxy.com`, `hk.gh-proxy.com`,
+    //    and `edgeone.gh-proxy.com` count as ONE operator and cannot self-quorum!), and NEVER
+    //    allow an uncorroborated single operator to override a verified multi-operator quorum.
     let mut best_verified: Option<((u32, u32, u32), bool, usize, &ReleaseInfo)> = None;
     for (info, _, _, idx) in &valid {
         let Some(sv) = parse_semver(&info.version) else {
             continue;
         };
-        let agree_count = valid
-            .iter()
-            .filter(|(other, _, _, _)| {
-                other.version == info.version
-                    && other.download_url == info.download_url
-                    && other.sha256 == info.sha256
-            })
-            .count();
-        let has_quorum = agree_count >= 2;
+        let mut agreeing_ops = std::collections::HashSet::new();
+        for (other, _, other_pref, _) in &valid {
+            if other.version == info.version
+                && other.download_url == info.download_url
+                && other.sha256 == info.sha256
+            {
+                agreeing_ops.insert(mirror_operator_domain(other_pref));
+            }
+        }
+        let has_quorum = agreeing_ops.len() >= 2;
         let take = match best_verified {
             None => true,
             Some((bsv, bq, bidx, _)) => {
-                sv > bsv
-                    || (sv == bsv && ((has_quorum && !bq) || (has_quorum == bq && *idx < bidx)))
+                (has_quorum && !bq)
+                    || (has_quorum == bq && (sv > bsv || (sv == bsv && *idx < bidx)))
             }
         };
         if take {
@@ -1057,18 +1094,19 @@ fn select_highest_release(
         }
     }
     let (node, pref, _) = best_mirror?;
-    // Cross-mirror cryptographic corroboration: ANY uncorroborated single-mirror claim (even if
-    // `valid.len() == 1`) MUST download the `.exe` from a DIFFERENT node so a single rogue mirror
-    // can NEVER supply both the forged metadata/SHA-256 and a matching malicious `.exe`!
+    // Cross-operator cryptographic corroboration: ANY uncorroborated single-operator claim MUST
+    // exclude the entire claiming operator domain from `.exe` download so an independent operator
+    // (or GitHub Direct) MUST cryptographically corroborate that exact SHA-256!
     let exclude_dl = if !has_quorum {
         Some(pref.to_string())
     } else {
         None
     };
-    let dl_pref = if let Some(ref excluded) = exclude_dl {
+    let excluded_op = exclude_dl.as_deref().map(mirror_operator_domain);
+    let dl_pref = if let Some(ref ex_op) = excluded_op {
         valid
             .iter()
-            .filter(|(_, _, p, _)| !p.is_empty() && p != excluded)
+            .filter(|(_, _, p, _)| !p.is_empty() && mirror_operator_domain(p) != *ex_op)
             .min_by_key(|(_, _, _, idx)| *idx)
             .map(|(_, _, p, _)| p.clone())
             .unwrap_or_default()
@@ -1224,10 +1262,18 @@ fn build_download_node_order(
     preferred_prefix: Option<&str>,
     exclude_prefix: Option<&str>,
 ) -> Vec<(&'static str, &'static str)> {
+    let excluded_op = exclude_prefix
+        .filter(|ex| !ex.is_empty())
+        .map(mirror_operator_domain);
     let mut nodes: Vec<(&'static str, &'static str)> = DOWNLOAD_MIRROR_NODES
         .iter()
         .copied()
-        .filter(|&(_, p)| exclude_prefix.map(|ex| ex.is_empty() || p != ex).unwrap_or(true))
+        .filter(|&(_, p)| {
+            excluded_op
+                .as_ref()
+                .map(|ex_op| p.is_empty() || mirror_operator_domain(p) != *ex_op)
+                .unwrap_or(true)
+        })
         .collect();
     // Never promote GitHub Direct ("") ahead of China acceleration mirrors: in China,
     // `api.github.com` Direct often answers while `github.com/.../*.exe` Direct times out!
@@ -2130,27 +2176,38 @@ mod tests {
             (stale_497.clone(), "GH-Proxy 备用".into(), "https://gh-proxy.org/".into(), 1),
             (fresh_498.clone(), "GH-Proxy 香港".into(), "https://hk.gh-proxy.com/".into(), 2),
         ])
-        .expect("fresh SHA-256 release must beat stale cached mirrors");
-        assert_eq!(jump.0.version, "4.9.8");
-        assert_eq!(jump.1, "GH-Proxy 香港");
-        // Single-mirror jump MUST require downloading the .exe from a DIFFERENT mirror (anti-forgery)!
-        assert_eq!(jump.3.as_deref(), Some("https://hk.gh-proxy.com/"));
-        assert_eq!(jump.2, "https://gh-proxy.com/");
-        let cross_dl = build_download_node_order(Some(jump.2.as_str()), jump.3.as_deref());
-        assert_eq!(cross_dl[0].1, "https://gh-proxy.com/");
-        assert!(!cross_dl.iter().any(|(_, p)| *p == "https://hk.gh-proxy.com/"));
+        .expect("multi-operator quorum must win over uncorroborated single mirror");
+        assert_eq!(jump.1, "GH-Proxy 加速");
+        // Multi-operator quorum (`gh-proxy.com` + `gh-proxy.org`) on 4.9.7 MUST NOT be overridden
+        // by a single uncorroborated subdomain (`hk.gh-proxy.com`) claiming 4.9.8!
+        assert_eq!(jump.0.version, "4.9.7");
+        assert_eq!(jump.3, None);
 
-        // Even when ONLY 1 mirror responds, it STILL excludes itself from `.exe` download!
+        // When only same-operator subdomains (`gh-proxy.com` + `hk.gh-proxy.com`) agree,
+        // they count as ONE operator (`has_quorum == false`) and exclude ALL `gh-proxy.com`
+        // subdomains from `.exe` download so `gh-proxy.org` or GitHub Direct must corroborate!
+        let same_op = select_highest_release(vec![
+            (fresh_498.clone(), "GH-Proxy 加速".into(), "https://gh-proxy.com/".into(), 0),
+            (fresh_498.clone(), "GH-Proxy 香港".into(), "https://hk.gh-proxy.com/".into(), 2),
+        ])
+        .expect("same-operator subdomains must require cross-operator download");
+        assert_eq!(same_op.0.version, "4.9.8");
+        assert_eq!(same_op.3.as_deref(), Some("https://gh-proxy.com/"));
+        let cross_dl = build_download_node_order(Some(same_op.2.as_str()), same_op.3.as_deref());
+        assert_eq!(cross_dl[0].1, "https://gh-proxy.org/");
+        assert!(!cross_dl.iter().any(|(_, p)| *p == "https://gh-proxy.com/" || *p == "https://hk.gh-proxy.com/" || *p == "https://edgeone.gh-proxy.com/"));
+
+        // Even when ONLY 1 mirror responds, it STILL excludes its operator domain from `.exe` download!
         let lone = select_highest_release(vec![(
             fresh_498.clone(),
             "GH-Proxy 香港".into(),
             "https://hk.gh-proxy.com/".into(),
             2,
         )])
-        .expect("lone verified mirror must cross-download from another node");
+        .expect("lone verified mirror must cross-download from another operator");
         assert_eq!(lone.3.as_deref(), Some("https://hk.gh-proxy.com/"));
 
-        // Even with only 2 disagreeing mirrors (1 stale + 1 fresh), NEVER return None!
+        // Even with only 2 disagreeing operators (1 stale + 1 fresh), pick highest verified & cross-download!
         let two_disagree = select_highest_release(vec![
             (stale_497, "GH-Proxy 加速".into(), "https://gh-proxy.com/".into(), 0),
             (fresh_498, "GH-Proxy 备用".into(), "https://gh-proxy.org/".into(), 1),
