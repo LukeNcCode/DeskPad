@@ -121,6 +121,7 @@ const DOCK_TRAY_WAKE_TIMER: usize = 112;
 const DOCK_WIN_DEBOUNCE_TIMER: usize = 113;
 const DOCK_THEME_DEBOUNCE_TIMER: usize = 114;
 const DOCK_HOOK_PROMOTE_TIMER: usize = 115;
+const DOCK_TRAY_SYNC_DEBOUNCE_TIMER: usize = 116;
 
 const WM_TRASH_UPDATED: u32 = WM_APP + 55;
 const WM_FOLDER_PICKED: u32 = WM_APP + 56;
@@ -425,6 +426,7 @@ struct LiquidGlassDockInner {
     pinned_tray_icons: Vec<TrayIconItem>,
     dock_tray_icon_versions: HashMap<String, u64>,
     last_dock_tray_click: Option<(TrayIconId, Instant)>,
+    tray_sync_pending: bool,
     message_alerts: Vec<AppMessageAlert>,
     /// When set, the auto-hidden Dock is briefly peeking up to show a new-message icon bounce &
     /// red badge, then auto-retracts cleanly at this deadline (cancelled immediately on hover).
@@ -768,6 +770,7 @@ impl LiquidGlassDock {
                     pinned_tray_icons: Vec::new(),
                     dock_tray_icon_versions: HashMap::new(),
                     last_dock_tray_click: None,
+                    tray_sync_pending: false,
                     message_alerts: Vec::new(),
                     alert_peek_until: None,
                     last_alert_peek_at: None,
@@ -1043,6 +1046,7 @@ impl Drop for LiquidGlassDock {
                 let _ = KillTimer(d.dock_hwnd, DOCK_TRAY_WAKE_TIMER);
                 let _ = KillTimer(d.dock_hwnd, DOCK_WIN_DEBOUNCE_TIMER);
                 let _ = KillTimer(d.dock_hwnd, DOCK_THEME_DEBOUNCE_TIMER);
+                let _ = KillTimer(d.dock_hwnd, DOCK_TRAY_SYNC_DEBOUNCE_TIMER);
                 if d.wts_registered && !d.dock_hwnd.is_invalid() {
                     let _ = WTSUnRegisterSessionNotification(d.dock_hwnd);
                     d.wts_registered = false;
@@ -3113,6 +3117,19 @@ unsafe extern "system" fn sentinel_wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
+#[inline]
+fn begin_tray_sync_debounce(pending: &mut bool, start_timer: impl FnOnce() -> bool) -> bool {
+    if *pending {
+        return false;
+    }
+    if start_timer() {
+        *pending = true;
+        false
+    } else {
+        true
+    }
+}
+
 unsafe extern "system" fn dock_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -3250,8 +3267,17 @@ unsafe extern "system" fn dock_wnd_proc(
                     return LRESULT(0);
                 }
                 WM_TRAY_ICONS_CHANGED => {
-                    dock.refresh_tray_icons();
-                    dock.clear_foreground_and_stale_alerts();
+                    // Coalesce bursty tray updates (`NIM_DELETE -> NIM_ADD` icon recreates or
+                    // multi-packet `NIM_ADD + NIM_MODIFY` sequences) within 45ms so the Tray Flyout
+                    // never suffers single-frame window resize jitter! If `SetTimer` fails, flush
+                    // immediately so subsequent tray updates are never stuck suppressed.
+                    let flush_now = begin_tray_sync_debounce(&mut dock.tray_sync_pending, || {
+                        SetTimer(hwnd, DOCK_TRAY_SYNC_DEBOUNCE_TIMER, 45, None) != 0
+                    });
+                    if flush_now {
+                        dock.refresh_tray_icons();
+                        dock.clear_foreground_and_stale_alerts();
+                    }
                     return LRESULT(0);
                 }
                 WM_TRAY_ALERT => {
@@ -3408,6 +3434,11 @@ unsafe extern "system" fn dock_wnd_proc(
                         dock.check_pending_launch_focus();
                     } else if wparam.0 == DOCK_TRAY_WAKE_TIMER {
                         dock.tick_pending_tray_wake();
+                    } else if wparam.0 == DOCK_TRAY_SYNC_DEBOUNCE_TIMER {
+                        let _ = KillTimer(hwnd, DOCK_TRAY_SYNC_DEBOUNCE_TIMER);
+                        dock.tray_sync_pending = false;
+                        dock.refresh_tray_icons();
+                        dock.clear_foreground_and_stale_alerts();
                     } else if wparam.0 == DOCK_WIN_DEBOUNCE_TIMER {
                         dock.handle_windows_changed();
                     } else if wparam.0 == DOCK_HOOK_PROMOTE_TIMER {
