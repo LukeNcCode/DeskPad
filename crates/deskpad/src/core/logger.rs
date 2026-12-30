@@ -72,13 +72,24 @@ impl RotatingFileLogger {
         if cur_len >= self.max_bytes && self.can_attempt_rotate() {
             self.rotate_closed();
         }
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const FILE_FLAG_OPEN_REPARSE_POINT_RAW: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT_RAW: u32 = 0x0400;
         match OpenOptions::new()
             .create(true)
             .append(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT_RAW)
             .open(&self.path)
         {
             Ok(f) => {
-                self.cur_bytes = f.metadata().map(|m| m.len()).unwrap_or(0);
+                if let Ok(meta) = f.metadata() {
+                    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT_RAW) != 0 {
+                        return false;
+                    }
+                    self.cur_bytes = meta.len();
+                } else {
+                    self.cur_bytes = 0;
+                }
                 self.file = Some(f);
                 true
             }

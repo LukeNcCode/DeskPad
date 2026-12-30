@@ -181,11 +181,17 @@ impl NeteaseElogTracker {
         let Some(path) = Self::elog_path() else {
             return false;
         };
-        let Ok(meta) = std::fs::metadata(&path) else {
+        if crate::core::win32_util::has_reparse_point_in_ancestors(&path) {
+            return false;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
             self.offset = None;
             self.reset_state();
             return false;
         };
+        if !meta.is_file() {
+            return false;
+        }
         let size = meta.len();
 
         if self.active_pid != live_pid {
@@ -1297,6 +1303,12 @@ fn decode_image_bytes_to_pbgra(bytes: &[u8], target_size: u32) -> Option<IconPix
             .CreateDecoderFromStream(&wic_stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
             .ok()?;
         let frame = decoder.GetFrame(0).ok()?;
+        let mut src_w = 0u32;
+        let mut src_h = 0u32;
+        frame.GetSize(&mut src_w, &mut src_h).ok()?;
+        if src_w == 0 || src_h == 0 || src_w > 8192 || src_h > 8192 {
+            return None;
+        }
 
         let scaler = factory.CreateBitmapScaler().ok()?;
         scaler

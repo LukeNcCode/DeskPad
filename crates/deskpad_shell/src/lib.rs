@@ -278,12 +278,23 @@ fn parse_json_bool_flag(content: &str, key: &str) -> bool {
 }
 
 fn read_vault_flags() -> (bool, bool) {
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    const MAX_VAULT_STATE_BYTES: u64 = 64 * 1024;
     let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") else {
         return (false, false);
     };
     let state_file = PathBuf::from(local_app_data)
         .join("DeskPad")
         .join("vault_state.json");
+    let Ok(meta) = std::fs::symlink_metadata(&state_file) else {
+        return (false, false);
+    };
+    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || !meta.is_file()
+        || meta.len() > MAX_VAULT_STATE_BYTES
+    {
+        return (false, false);
+    }
     if let Ok(content) = std::fs::read_to_string(state_file) {
         let collected = parse_json_bool_flag(&content, "collected");
         let restore_pending = parse_json_bool_flag(&content, "restore_pending");
@@ -293,18 +304,25 @@ fn read_vault_flags() -> (bool, bool) {
 }
 
 fn lnk_points_to_directory(lnk_path: &std::path::Path) -> bool {
-    // Skip offline / cloud placeholder shortcuts (e.g. OneDrive Files On-Demand) so Explorer's
-    // right-click context menu NEVER blocks hydrating cloud files over the network!
+    // Skip symlinks/reparse points, hidden/system files, and offline/cloud placeholder shortcuts
+    // so Explorer's right-click context menu NEVER traverses reparse points or hydrates cloud files!
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0000_0002;
+    const FILE_ATTRIBUTE_SYSTEM: u32 = 0x0000_0004;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
     const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
     const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
     const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
-    const CLOUD_MASK: u32 =
-        FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+    const SKIP_MASK: u32 = FILE_ATTRIBUTE_HIDDEN
+        | FILE_ATTRIBUTE_SYSTEM
+        | FILE_ATTRIBUTE_REPARSE_POINT
+        | FILE_ATTRIBUTE_OFFLINE
+        | FILE_ATTRIBUTE_RECALL_ON_OPEN
+        | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
 
     let Ok(meta) = std::fs::symlink_metadata(lnk_path) else {
         return false;
     };
-    if (meta.file_attributes() & CLOUD_MASK) != 0 {
+    if (meta.file_attributes() & SKIP_MASK) != 0 || !meta.is_file() {
         return false;
     }
 
@@ -325,6 +343,10 @@ fn lnk_points_to_directory(lnk_path: &std::path::Path) -> bool {
 }
 
 fn has_uncollected_desktop_apps() -> bool {
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0000_0002;
+    const FILE_ATTRIBUTE_SYSTEM: u32 = 0x0000_0004;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    const SKIP_MASK: u32 = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_REPARSE_POINT;
     for folder_id in [&FOLDERID_Desktop, &FOLDERID_PublicDesktop] {
         let Some(dir) = known_folder_string(folder_id) else {
             continue;
@@ -334,7 +356,10 @@ fn has_uncollected_desktop_apps() -> bool {
         };
         for entry in rd.flatten() {
             let p = entry.path();
-            if p.is_dir() {
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.is_dir() || (meta.file_attributes() & SKIP_MASK) != 0 {
                 continue;
             }
             let ext = p
@@ -377,7 +402,7 @@ fn deskpad_exe_path() -> Option<PathBuf> {
     let hmod = HMODULE(raw_hmod as *mut _);
     let mut buf = vec![0u16; MAX_PATH as usize * 2];
     let len = unsafe { GetModuleFileNameW(hmod, &mut buf) } as usize;
-    if len > 0 {
+    if len > 0 && len < buf.len() {
         let dll_path = PathBuf::from(String::from_utf16_lossy(&buf[..len]));
         if let Some(dir) = dll_path.parent() {
             let candidate = dir.join("deskpad.exe");

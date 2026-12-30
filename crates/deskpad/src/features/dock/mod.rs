@@ -1154,6 +1154,11 @@ impl LiquidGlassDockInner {
         let perf = perf_monitor::get_cached_snapshot();
         let update_snap = updater::get_snapshot();
 
+        if self.shared_gpu.is_device_lost() {
+            if let Ok(fresh) = SharedGpuContext::acquire_recovered(&self.shared_gpu.d3d_device) {
+                self.shared_gpu = fresh;
+            }
+        }
         for m in target_mons {
             if let Some(pos) = existing.iter().position(|tb| tb.mon_rect() == m.rect) {
                 let mut tb = existing.remove(pos);

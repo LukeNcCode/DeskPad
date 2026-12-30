@@ -207,6 +207,13 @@ fn is_safe_path_segment(seg: &str) -> bool {
         && seg != "."
         && seg != ".."
         && !seg.bytes().any(|b| matches!(b, b'\\' | b'/' | b':' | b'"' | 0))
+        && !seg.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+                )
+        })
 }
 
 fn atomic_replace_file(src: &Path, dst: &Path) -> bool {
@@ -250,17 +257,28 @@ impl MappedNtfsIndex {
             .chain(std::iter::once(0))
             .collect();
         unsafe {
+            use windows::Win32::Storage::FileSystem::{
+                BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
+                FILE_FLAG_OPEN_REPARSE_POINT, GetFileInformationByHandle,
+            };
             let file_handle = CreateFileW(
                 PCWSTR(wide.as_ptr()),
                 GENERIC_READ.0,
                 FILE_SHARE_READ | FILE_SHARE_DELETE,
                 None,
                 OPEN_EXISTING,
-                Default::default(),
+                FILE_FLAG_OPEN_REPARSE_POINT,
                 None,
             )
             .ok()?;
             if file_handle.is_invalid() {
+                return None;
+            }
+            let mut bhfi = BY_HANDLE_FILE_INFORMATION::default();
+            if GetFileInformationByHandle(file_handle, &mut bhfi).is_err()
+                || (bhfi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+            {
+                let _ = CloseHandle(file_handle);
                 return None;
             }
             // Query exact size on the opened handle (eliminates metadata -> CreateFileW TOCTOU!)

@@ -18,9 +18,14 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from issue_sanitizer import RiskReport, evaluate_issue_risk  # noqa: E402
+from issue_sanitizer import RiskReport, evaluate_issue_risk, sanitize_untrusted_text  # noqa: E402
 from issue_to_feishu import _send_via_feishu_app, _send_via_webhook  # noqa: E402
 from prepare_release import is_pure_release_sync_pr  # noqa: E402
+
+
+def _sanitize_inline_meta(raw: str, max_chars: int = 160) -> str:
+    clean, _ = sanitize_untrusted_text(raw, max_chars=max_chars)
+    return clean.replace("`", "'").replace("\n", " ").replace("\r", " ").strip()
 
 
 def _preview_pr_body(clean_body: str, max_chars: int = 1800) -> str:
@@ -81,10 +86,10 @@ def build_feishu_pr_incoming_card(
     total_files = changed_files_count or len(changed_files)
     file_lines: list[str] = []
     for f in changed_files[:8]:
-        fname = str(f.get("filename", "")).strip()
+        fname = _sanitize_inline_meta(str(f.get("filename", "")), max_chars=180)
         if not fname:
             continue
-        status = str(f.get("status", "modified"))
+        status = _sanitize_inline_meta(str(f.get("status", "modified")), max_chars=32)
         add = int(f.get("additions", 0) or 0)
         rem = int(f.get("deletions", 0) or 0)
         file_lines.append(f"- `{fname}` ({status}, `+{add}/-{rem}`)")
@@ -92,6 +97,9 @@ def build_feishu_pr_incoming_card(
         file_lines.append(f"- ...共 {total_files} 个文件")
     files_md = "\n".join(file_lines) if file_lines else "- （等待拉取文件清单）"
 
+    safe_author = _sanitize_inline_meta(author, max_chars=80) or "unknown"
+    safe_head_ref = _sanitize_inline_meta(head_ref, max_chars=120)
+    safe_base_ref = _sanitize_inline_meta(base_ref, max_chars=120)
     body_preview = _preview_pr_body(clean_body, max_chars=1800)
     risk_note = f"\n**安全扫描标记**：`{', '.join(risk.flags)}`" if risk.flags else ""
 
@@ -101,8 +109,8 @@ def build_feishu_pr_incoming_card(
             "content": (
                 f"**仓库**：`{repo}` · **PR**：`#{pr_number}`\n"
                 f"**标题**：{clean_title}\n"
-                f"**作者**：`@{author}`（`{risk.author_association}`）\n"
-                f"**分支**：`{head_ref}` → `{base_ref}`（`{head_sha[:7] if head_sha else 'HEAD'}`）\n"
+                f"**作者**：`@{safe_author}`（`{risk.author_association}`）\n"
+                f"**分支**：`{safe_head_ref}` → `{safe_base_ref}`（`{head_sha[:7] if head_sha else 'HEAD'}`）\n"
                 f"**变更规模**：`{total_files}` 个文件（`+{additions}` / `-{deletions}`）\n"
                 f"**CI 状态**：⏳ Build & Test (Windows) 云端质检运行中（完成后自动发卡通知）\n"
                 f"**安全评级**：{badge}{risk_note}"

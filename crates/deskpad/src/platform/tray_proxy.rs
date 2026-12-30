@@ -426,9 +426,10 @@ impl TrayProxy {
                 0,
                 SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
             );
-            // Allow even cross-integrity apps (both Medium & Admin) to deliver WM_COPYDATA & WM_COMMAND
+            // Allow cross-integrity apps (Medium & Admin) to deliver tray WM_COPYDATA packets
+            // (do NOT allow cross-IL WM_COMMAND forwarding so lower-IL processes cannot bridge
+            // arbitrary WM_COMMAND messages into explorer.exe through an elevated TrayProxy).
             let _ = ChangeWindowMessageFilterEx(proxy_hwnd, WM_COPYDATA, MSGFLT_ALLOW, None);
-            let _ = ChangeWindowMessageFilterEx(proxy_hwnd, WM_COMMAND, MSGFLT_ALLOW, None);
 
             let real_explorer_pid = if !real_explorer_tray.is_invalid() {
                 let mut pid = 0u32;
@@ -893,7 +894,7 @@ impl TrayProxyInner {
             }
 
             let msg_id = item.callback_msg;
-            if msg_id == 0 {
+            if !is_valid_tray_callback_msg(msg_id) {
                 return TrayClickResult::Sent;
             }
 
@@ -999,11 +1000,16 @@ impl TrayProxyInner {
         let mut parsed_pkt: Option<ParsedTrayPacket> = None;
         let mut raw_bytes_len: usize = 0;
         let mut raw_bytes_ptr: *const u8 = std::ptr::null();
+        let mut allow_explorer_forward = false;
 
         unsafe {
             let cds_ptr = lparam.0 as *const COPYDATASTRUCT;
             if !cds_ptr.is_null() {
                 let cds = &*cds_ptr;
+                // Only proxy recognized Shell_TrayWnd WM_COPYDATA protocols (0 = SHAppBarMessage,
+                // 1 = Shell_NotifyIcon, 3 = Shell_NotifyIconGetRect); drop unknown dwData payloads
+                // so lower-IL callers cannot use an elevated TrayProxy as an arbitrary WM_COPYDATA bridge.
+                allow_explorer_forward = matches!(cds.dwData, 0 | 1 | 3);
                 if !cds.lpData.is_null() && cds.cbData > 0 {
                     let bytes = std::slice::from_raw_parts(
                         cds.lpData as *const u8,
@@ -1032,6 +1038,9 @@ impl TrayProxyInner {
             // return our reply directly without needlessly waking Explorer!
             if let Some(reply) = handled_rect_reply {
                 return reply;
+            }
+            if !allow_explorer_forward {
+                return LRESULT(0);
             }
 
             let has_valid_target = parsed_pkt
@@ -1265,11 +1274,12 @@ impl TrayProxyInner {
                 }
             }
 
-            // Never commit a rejected `NIM_ADD` (`fwd_res == 0`) into `TrayStore` (eliminates
-            // ghost icon flash / resize jitter for dead/excluded/duplicate rejected additions),
-            // and never apply a cross-EXE GUID conflict that Explorer did not accept.
+            // Never commit an Explorer-rejected `NIM_ADD`/`NIM_MODIFY`/`NIM_SETVERSION` (`fwd_res == 0`)
+            // into `TrayStore` (eliminates ghost icon flash/jitter AND prevents lower-IL processes from
+            // inserting spoofed entries via rejected `NIM_MODIFY`), and never apply a cross-EXE GUID
+            // conflict that Explorer did not accept.
             if !(snap.guid_conflict && !explorer_accepted)
-                && should_commit_tray_packet(pkt.nim, fwd_res)
+                && should_commit_tray_packet(pkt.nim, fwd_res, snap.already_tracked)
             {
                 self.apply_tray_packet_with_context(
                     pkt,
@@ -1604,7 +1614,7 @@ impl TrayProxyInner {
                         entry.version = 4;
                     }
 
-                    if (pkt.flags & NIF_MESSAGE) != 0 && pkt.callback_msg != 0 {
+                    if (pkt.flags & NIF_MESSAGE) != 0 && is_valid_tray_callback_msg(pkt.callback_msg) {
                         entry.callback_msg = pkt.callback_msg;
                     }
                     if (pkt.flags & NIF_GUID) != 0 && pkt.guid.is_some() {
@@ -2090,10 +2100,25 @@ fn is_adoptable_nim_add(
 
 /// Returns `true` when `TrayProxy` should commit a parsed `SHELLTRAYDATA` packet into its local
 /// `TrayStore`. A rejected `NIM_ADD` (`final_res == 0`) must NEVER be added locally because the
-/// caller was told icon creation failed and will immediately tear down / retry it on a 1s loop.
+/// Accepts only user-defined / registered Win32 message IDs (`WM_USER..=0xFFFF`) for tray icon
+/// click callbacks, blocking system messages (`0x0001..0x0400` such as `WM_CLOSE`, `WM_COMMAND`,
+/// `WM_SYSCOMMAND`) so lower-IL apps cannot abuse an elevated `TrayProxy` for cross-IL injection.
 #[inline]
-fn should_commit_tray_packet(nim: u32, final_res: usize) -> bool {
-    nim != NIM_ADD || final_res != 0
+fn is_valid_tray_callback_msg(msg: u32) -> bool {
+    (WM_USER..=0xFFFF).contains(&msg)
+}
+
+/// Decides whether a processed `SHELLTRAYDATA` packet should be committed to `TrayStore`.
+/// Explorer-rejected (`final_res == 0`) `NIM_ADD`, `NIM_MODIFY`, and `NIM_SETVERSION` packets
+/// (after any legitimate local-host adoption has already promoted `final_res` to `1`) MUST NOT
+/// be committed into `TrayStore`; `NIM_DELETE` may still clean up an already-tracked icon.
+#[inline]
+fn should_commit_tray_packet(nim: u32, final_res: usize, already_tracked: bool) -> bool {
+    match nim {
+        NIM_ADD | NIM_MODIFY | NIM_SETVERSION => final_res != 0,
+        NIM_DELETE => final_res != 0 || already_tracked,
+        _ => false,
+    }
 }
 
 /// Patches `dwMessage` (`bytes[4..8]`) of a bounded, valid `SHELLTRAYDATA` buffer in place.
@@ -2733,15 +2758,30 @@ mod tests {
 
     #[test]
     fn rejects_failed_nim_add_without_jitter_and_patches_nim_modify_probe() {
-        // 1. A rejected `NIM_ADD` (`final_res == 0`, e.g. Wallpaper Engine's 1s `icon create err`
-        //    retry loop) must NEVER be committed into `TrayStore`, while accepted `NIM_ADD` and
-        //    normal `NIM_MODIFY` / `NIM_DELETE` packets proceed normally.
-        assert!(!should_commit_tray_packet(NIM_ADD, 0));
-        assert!(should_commit_tray_packet(NIM_ADD, 1));
-        assert!(should_commit_tray_packet(NIM_MODIFY, 0));
-        assert!(should_commit_tray_packet(NIM_MODIFY, 1));
-        assert!(should_commit_tray_packet(NIM_DELETE, 0));
-        assert!(should_commit_tray_packet(NIM_SETVERSION, 0));
+        // 1. Rejected `NIM_ADD`/`NIM_MODIFY`/`NIM_SETVERSION` (`final_res == 0`) must NEVER be
+        //    committed into `TrayStore`, while accepted packets and cleanup of already-tracked
+        //    icons on `NIM_DELETE` proceed normally.
+        assert!(!should_commit_tray_packet(NIM_ADD, 0, false));
+        assert!(should_commit_tray_packet(NIM_ADD, 1, false));
+        assert!(!should_commit_tray_packet(NIM_MODIFY, 0, false));
+        assert!(!should_commit_tray_packet(NIM_MODIFY, 0, true));
+        assert!(should_commit_tray_packet(NIM_MODIFY, 1, true));
+        assert!(!should_commit_tray_packet(NIM_DELETE, 0, false));
+        assert!(should_commit_tray_packet(NIM_DELETE, 0, true));
+        assert!(should_commit_tray_packet(NIM_DELETE, 1, false));
+        assert!(!should_commit_tray_packet(NIM_SETVERSION, 0, true));
+        assert!(should_commit_tray_packet(NIM_SETVERSION, 1, true));
+
+        // System message IDs (< WM_USER) MUST be rejected as tray click callbacks!
+        assert!(!is_valid_tray_callback_msg(0));
+        assert!(!is_valid_tray_callback_msg(0x0010)); // WM_CLOSE
+        assert!(!is_valid_tray_callback_msg(WM_COMMAND));
+        assert!(!is_valid_tray_callback_msg(0x0112)); // WM_SYSCOMMAND
+        assert!(!is_valid_tray_callback_msg(WM_USER - 1));
+        assert!(is_valid_tray_callback_msg(WM_USER));
+        assert!(is_valid_tray_callback_msg(WM_APP + 1));
+        assert!(is_valid_tray_callback_msg(0xC123)); // RegisterWindowMessageW range
+        assert!(!is_valid_tray_callback_msg(0x1_0000));
 
         // 2. `patch_shell_tray_nim` rewrites only `dwMessage` (`bytes[4..8]`) so DeskPad can
         //    safely probe real Explorer with `NIM_MODIFY` when an untracked app replays `NIM_ADD`.

@@ -338,6 +338,9 @@ fn try_unit_conversion(input: &str) -> Option<CalcResult> {
             'k' => celsius + 273.15,
             _ => return None,
         };
+        if !out.is_finite() {
+            return None;
+        }
         let suffix = match tt {
             'c' => "°C",
             'f' => "°F",

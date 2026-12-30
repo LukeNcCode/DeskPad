@@ -76,7 +76,7 @@ ExitSetupTitle=退出安装
 ExitSetupMessage=安装尚未完成，确定要退出吗？
 
 [Tasks]
-Name: "contextmenu"; Description: "注册 Windows 11 桌面右键菜单（收纳 / 还原桌面应用）"; Flags: checkedonce
+Name: "contextmenu"; Description: "注册 Windows 11 桌面右键菜单（收纳 / 还原桌面应用，将临时开启系统开发者模式）"; Flags: checkedonce
 Name: "autostart"; Description: "开机无感后台自启动（推荐）"; Flags: checkedonce
 
 [Files]

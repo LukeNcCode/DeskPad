@@ -745,7 +745,9 @@ pub fn run_move_file_command(src_file: &Path, dst_dir: &Path) {
     {
         return;
     }
-    if is_public_desktop_dir(dst_dir) && !is_safe_public_restore_entry(src_file) {
+    if is_public_desktop_dir(dst_dir)
+        && (!is_vault_dir(src_parent) || !is_safe_public_restore_entry(src_file))
+    {
         return;
     }
     if win32_util::safe_create_dir_all(dst_dir).is_err() {

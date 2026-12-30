@@ -9,7 +9,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use windows::core::{PCWSTR, w};
-use windows::Win32::Foundation::{ERROR_MORE_DATA, GENERIC_READ, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_MORE_DATA, GENERIC_READ, GetLastError, HANDLE, HWND,
+    LPARAM, WPARAM,
+};
 use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_ADDREQ_FLAG_ADD,
     WINHTTP_ADDREQ_FLAG_REPLACE, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
@@ -19,11 +22,22 @@ use windows::Win32::Networking::WinHttp::{
     WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
     WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
 };
+use windows::Win32::Security::{
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, CreateWellKnownSid, EqualSid, GetAce,
+    GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
+    PSECURITY_DESCRIPTOR, PSID, SE_DACL_PRESENT, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
+    WinBuiltinAdministratorsSid, WinLocalSystemSid,
+};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+    BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, GetFileInformationByHandle,
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::UI::Shell::{
+    FOLDERID_ProgramData, KF_FLAG_DEFAULT, SHGetKnownFolderPath, ShellExecuteW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL, WM_APP};
 
 use crate::core::win32_util;
@@ -185,6 +199,15 @@ pub fn sha256_hex(data: &[u8]) -> String {
     h.finalize_hex()
 }
 
+/// Computes lowercase hex FIPS 180-4 SHA-256 digest across multiple slices without cloning buffers.
+pub fn sha256_hex_slices(chunks: &[&[u8]]) -> String {
+    let mut h = Sha256::new();
+    for c in chunks {
+        h.update(c);
+    }
+    h.finalize_hex()
+}
+
 fn state_cell() -> &'static Mutex<UpdateSnapshot> {
     STATE.get_or_init(|| Mutex::new(UpdateSnapshot::default()))
 }
@@ -239,12 +262,24 @@ fn notify(hwnd: HWND) {
     }
 }
 
-/// Removes leftover `.part` or old downloaded installers from `%LOCALAPPDATA%\DeskPad\Updates\`.
+/// Removes leftover `.part` or old downloaded installers from the active updates cache directory.
 pub fn cleanup_old_installers() {
     if IN_FLIGHT.load(Ordering::Acquire) {
         return;
     }
-    let dir = updates_dir();
+    let Ok(dir) = resolve_updates_dir() else {
+        return;
+    };
+    if crate::platform::shortcuts::is_current_process_elevated() {
+        let Some(base) = dir.parent() else {
+            return;
+        };
+        if verify_existing_admin_dir_strict(base).is_err()
+            || verify_existing_admin_dir_strict(&dir).is_err()
+        {
+            return;
+        }
+    }
     if win32_util::has_reparse_point_in_ancestors(&dir) {
         return;
     }
@@ -272,12 +307,419 @@ pub fn cleanup_old_installers() {
     }
 }
 
-fn updates_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
+/// Protected DACL applied to elevated `%ProgramData%\DeskPad` and `%ProgramData%\DeskPad\Updates`:
+/// - `D:P`: protected DACL (blocks inheriting permissive `Users`/`CREATOR OWNER` ACEs from `ProgramData`)
+/// - `SY` / `BA`: Full Control (`FA`) with object+container inherit
+/// - `BU`: Read & Execute only (`0x1200a9` = `FILE_GENERIC_READ | FILE_GENERIC_EXECUTE`, zero write/delete bits)
+const HARDENED_ADMIN_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
+const ALLOWED_NON_ADMIN_ACE_MASK: u32 = 0x0012_00A9;
+const SDDL_REVISION_1: u32 = 1;
+const SE_FILE_OBJECT: u32 = 1;
+const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
+const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+const DIR_FILE_LIST_DIRECTORY: u32 = 0x0000_0001;
+const DIR_READ_CONTROL: u32 = 0x0002_0000;
+const DIR_WRITE_DAC: u32 = 0x0004_0000;
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        string_security_descriptor: *const u16,
+        string_sd_revision: u32,
+        security_descriptor: *mut *mut std::ffi::c_void,
+        security_descriptor_size: *mut u32,
+    ) -> i32;
+    fn GetSecurityInfo(
+        handle: *mut std::ffi::c_void,
+        object_type: u32,
+        security_info: u32,
+        ppsid_owner: *mut *mut std::ffi::c_void,
+        ppsid_group: *mut *mut std::ffi::c_void,
+        pp_dacl: *mut *mut std::ffi::c_void,
+        pp_sacl: *mut *mut std::ffi::c_void,
+        pp_security_descriptor: *mut *mut std::ffi::c_void,
+    ) -> u32;
+    fn SetSecurityInfo(
+        handle: *mut std::ffi::c_void,
+        object_type: u32,
+        security_info: u32,
+        psid_owner: *mut std::ffi::c_void,
+        psid_group: *mut std::ffi::c_void,
+        p_dacl: *mut std::ffi::c_void,
+        p_sacl: *mut std::ffi::c_void,
+    ) -> u32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn LocalFree(hmem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+}
+
+struct LocalSecurityDescriptor(*mut std::ffi::c_void);
+impl Drop for LocalSecurityDescriptor {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                LocalFree(self.0);
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+struct OwnedDirHandle(HANDLE);
+impl Drop for OwnedDirHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+            self.0 = HANDLE::default();
+        }
+    }
+}
+
+fn parse_sddl(sddl: &str) -> Result<LocalSecurityDescriptor, String> {
+    let wide = to_wide_nul(sddl);
+    let mut sd_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd_ptr,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || sd_ptr.is_null() {
+        return Err("无法构建更新目录安全描述符".to_string());
+    }
+    Ok(LocalSecurityDescriptor(sd_ptr))
+}
+
+fn is_non_admin_ace_mask_safe(mask: u32) -> bool {
+    (mask & !ALLOWED_NON_ADMIN_ACE_MASK) == 0
+}
+
+fn is_trusted_admin_sid(psid: PSID) -> bool {
+    if psid.0.is_null() {
+        return false;
+    }
+    let mut sy_buf = [0u8; 68];
+    let mut sy_len = sy_buf.len() as u32;
+    let mut ba_buf = [0u8; 68];
+    let mut ba_len = ba_buf.len() as u32;
+    unsafe {
+        let sy_sid = PSID(sy_buf.as_mut_ptr() as *mut std::ffi::c_void);
+        if CreateWellKnownSid(WinLocalSystemSid, None, sy_sid, &mut sy_len).is_ok()
+            && EqualSid(psid, sy_sid).is_ok()
+        {
+            return true;
+        }
+        let ba_sid = PSID(ba_buf.as_mut_ptr() as *mut std::ffi::c_void);
+        if CreateWellKnownSid(WinBuiltinAdministratorsSid, None, ba_sid, &mut ba_len).is_ok()
+            && EqualSid(psid, ba_sid).is_ok()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn verify_sd_admin_owner(sd: PSECURITY_DESCRIPTOR) -> Result<(), String> {
+    if sd.0.is_null() {
+        return Err("更新目录安全描述符为空".to_string());
+    }
+    let mut owner_sid = PSID::default();
+    let mut defaulted = windows::Win32::Foundation::BOOL(0);
+    unsafe {
+        GetSecurityDescriptorOwner(sd, &mut owner_sid, &mut defaulted)
+            .map_err(|_| "无法读取更新目录所有者".to_string())?;
+    }
+    if !is_trusted_admin_sid(owner_sid) {
+        return Err("更新目录所有者不受信任，已中止更新".to_string());
+    }
+    Ok(())
+}
+
+fn verify_sd_admin_only(sd: PSECURITY_DESCRIPTOR) -> Result<(), String> {
+    verify_sd_admin_owner(sd)?;
+    let mut control = 0u16;
+    let mut revision = 0u32;
+    unsafe {
+        GetSecurityDescriptorControl(sd, &mut control, &mut revision)
+            .map_err(|_| "无法读取更新目录安全控制标志".to_string())?;
+    }
+    if (control & SE_DACL_PRESENT.0) == 0 || (control & SE_DACL_PROTECTED.0) == 0 {
+        return Err("更新目录未启用受保护 DACL".to_string());
+    }
+    let mut dacl_present = windows::Win32::Foundation::BOOL(0);
+    let mut dacl_defaulted = windows::Win32::Foundation::BOOL(0);
+    let mut dacl_ptr: *mut ACL = std::ptr::null_mut();
+    unsafe {
+        GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl_ptr, &mut dacl_defaulted)
+            .map_err(|_| "无法读取更新目录 DACL".to_string())?;
+        if !dacl_present.as_bool() || dacl_ptr.is_null() {
+            return Err("更新目录缺少有效 DACL".to_string());
+        }
+        let ace_count = (*dacl_ptr).AceCount as u32;
+        for i in 0..ace_count {
+            let mut ace_raw: *mut std::ffi::c_void = std::ptr::null_mut();
+            if GetAce(dacl_ptr, i, &mut ace_raw).is_err() || ace_raw.is_null() {
+                return Err("无法读取更新目录权限项".to_string());
+            }
+            let hdr = &*(ace_raw as *const ACE_HEADER);
+            match hdr.AceType {
+                ACCESS_DENIED_ACE_TYPE => continue,
+                ACCESS_ALLOWED_ACE_TYPE => {
+                    if (hdr.AceSize as usize) < std::mem::size_of::<ACCESS_ALLOWED_ACE>() {
+                        return Err("更新目录权限项长度异常".to_string());
+                    }
+                    let ace = &*(ace_raw as *const ACCESS_ALLOWED_ACE);
+                    let sid = PSID(std::ptr::addr_of!(ace.SidStart) as *mut std::ffi::c_void);
+                    if !is_trusted_admin_sid(sid) && !is_non_admin_ace_mask_safe(ace.Mask) {
+                        return Err("更新目录存在非管理员写/管理权限，已中止更新".to_string());
+                    }
+                }
+                _ => {
+                    return Err("更新目录包含不受支持的权限项类型，已中止更新".to_string());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_handle_security_descriptor(handle: HANDLE) -> Result<LocalSecurityDescriptor, String> {
+    let mut sd_raw: *mut std::ffi::c_void = std::ptr::null_mut();
+    let rc = unsafe {
+        GetSecurityInfo(
+            handle.0,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut sd_raw,
+        )
+    };
+    if rc != 0 || sd_raw.is_null() {
+        return Err("无法获取更新目录安全信息".to_string());
+    }
+    Ok(LocalSecurityDescriptor(sd_raw))
+}
+
+fn open_dir_non_reparse_locked(dir: &Path, desired_access: u32) -> Result<OwnedDirHandle, String> {
+    let wide = win32_util::path_to_wide(dir);
+    let h = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            desired_access,
+            FILE_SHARE_READ,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+        .map_err(|_| "无法安全打开更新目录".to_string())?
+    };
+    if h.is_invalid() {
+        return Err("无法安全打开更新目录".to_string());
+    }
+    let owned = OwnedDirHandle(h);
+    let mut bhfi = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(owned.0, &mut bhfi) }.is_err() {
+        return Err("无法校验更新目录属性".to_string());
+    }
+    if (bhfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) == 0
+        || (bhfi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+    {
+        return Err("更新缓存目录异常（非真实目录或符号链接）".to_string());
+    }
+    Ok(owned)
+}
+
+fn verify_existing_admin_dir_strict(dir: &Path) -> Result<OwnedDirHandle, String> {
+    if win32_util::has_reparse_point_in_ancestors(dir) {
+        return Err("更新缓存目录异常（符号链接）".to_string());
+    }
+    let handle = open_dir_non_reparse_locked(dir, DIR_FILE_LIST_DIRECTORY | DIR_READ_CONTROL)?;
+    let sd = read_handle_security_descriptor(handle.0)?;
+    verify_sd_admin_only(PSECURITY_DESCRIPTOR(sd.0))?;
+    Ok(handle)
+}
+
+/// Ensures `dir` exists as a non-reparse directory owned by `SYSTEM` or `Administrators` with a
+/// protected DACL granting write/full control ONLY to `SYSTEM`/`Administrators` (`Users`: RX only).
+/// Returns `Ok(true)` if an existing legacy directory's DACL had to be tightened.
+fn ensure_hardened_admin_dir(dir: &Path) -> Result<bool, String> {
+    if win32_util::has_reparse_point_in_ancestors(dir) {
+        return Err("更新缓存目录异常（符号链接）".to_string());
+    }
+    let desired_sd = parse_sddl(HARDENED_ADMIN_DIR_SDDL)?;
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: desired_sd.0,
+        bInheritHandle: windows::Win32::Foundation::BOOL(0),
+    };
+    let wide = win32_util::path_to_wide(dir);
+    let create_res = unsafe { CreateDirectoryW(PCWSTR(wide.as_ptr()), Some(&sa)) };
+    if create_res.is_err() && unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+        return Err("无法创建受保护的更新目录".to_string());
+    }
+    // Hold `FILE_SHARE_READ`-only handle (no write/delete sharing) while verifying/hardening.
+    let handle = open_dir_non_reparse_locked(dir, DIR_FILE_LIST_DIRECTORY | DIR_READ_CONTROL | DIR_WRITE_DAC)?;
+    let current_sd = read_handle_security_descriptor(handle.0)?;
+    // Fail closed if a non-admin user pre-created the directory (never take over attacker dirs).
+    verify_sd_admin_owner(PSECURITY_DESCRIPTOR(current_sd.0))?;
+    if verify_sd_admin_only(PSECURITY_DESCRIPTOR(current_sd.0)).is_ok() {
+        return Ok(false);
+    }
+
+    // Legacy admin-owned directory with inherited permissive DACL: tighten directly on the handle.
+    let mut dacl_present = windows::Win32::Foundation::BOOL(0);
+    let mut dacl_defaulted = windows::Win32::Foundation::BOOL(0);
+    let mut desired_dacl: *mut ACL = std::ptr::null_mut();
+    unsafe {
+        GetSecurityDescriptorDacl(
+            PSECURITY_DESCRIPTOR(desired_sd.0),
+            &mut dacl_present,
+            &mut desired_dacl,
+            &mut dacl_defaulted,
+        )
+        .map_err(|_| "无法提取受保护 DACL".to_string())?;
+    }
+    if !dacl_present.as_bool() || desired_dacl.is_null() {
+        return Err("无法提取受保护 DACL".to_string());
+    }
+    let set_rc = unsafe {
+        SetSecurityInfo(
+            handle.0 .0,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            desired_dacl as *mut std::ffi::c_void,
+            std::ptr::null_mut(),
+        )
+    };
+    if set_rc != 0 {
+        return Err("无法加固更新目录权限，已中止更新".to_string());
+    }
+    let verified_sd = read_handle_security_descriptor(handle.0)?;
+    verify_sd_admin_only(PSECURITY_DESCRIPTOR(verified_sd.0))?;
+    Ok(true)
+}
+
+fn elevated_program_data_dir() -> Result<PathBuf, String> {
+    let pd = unsafe {
+        let pwstr = SHGetKnownFolderPath(&FOLDERID_ProgramData, KF_FLAG_DEFAULT, None)
+            .map_err(|_| "无法定位系统 ProgramData 目录，已中止更新".to_string())?;
+        let parsed = pwstr.to_string().ok().map(PathBuf::from);
+        CoTaskMemFree(Some(pwstr.0 as *const _));
+        parsed
+    }
+    .ok_or_else(|| "无法解析系统 ProgramData 目录，已中止更新".to_string())?;
+    if !pd.is_absolute() || win32_util::has_reparse_point_in_ancestors(&pd) {
+        return Err("系统 ProgramData 目录校验失败，已中止更新".to_string());
+    }
+    Ok(pd)
+}
+
+fn resolve_updates_dir() -> Result<PathBuf, String> {
+    // When running elevated (`DeskPadAutoStart` / RunLevel Highest), stage and verify downloaded
+    // installers strictly under `FOLDERID_ProgramData\DeskPad\Updates` (never trust env vars or
+    // fall back to Medium-IL user-writable `%LOCALAPPDATA%`).
+    if crate::platform::shortcuts::is_current_process_elevated() {
+        return Ok(elevated_program_data_dir()?.join("DeskPad").join("Updates"));
+    }
+    Ok(std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
         .join("DeskPad")
-        .join("Updates")
+        .join("Updates"))
+}
+
+fn prepare_updates_dir() -> Result<PathBuf, String> {
+    let dir = resolve_updates_dir()?;
+    if crate::platform::shortcuts::is_current_process_elevated() {
+        let base = dir
+            .parent()
+            .ok_or_else(|| "更新目录层级异常".to_string())?;
+        let _ = ensure_hardened_admin_dir(base)?;
+        let tightened = ensure_hardened_admin_dir(&dir)?;
+        if tightened {
+            // If `Updates` previously allowed non-admin writes, purge any stale pre-existing files
+            // (e.g. planted DLLs) before staging a new installer, and fail closed if any remain.
+            purge_updates_dir_contents_strict(&dir)?;
+        }
+        verify_no_unexpected_files_in_updates_dir(&dir)?;
+        Ok(dir)
+    } else {
+        win32_util::safe_create_dir_all(&dir)
+            .map_err(|_| "更新缓存目录异常（符号链接）".to_string())?;
+        Ok(dir)
+    }
+}
+
+fn purge_updates_dir_contents_strict(dir: &Path) -> Result<(), String> {
+    let rd = fs::read_dir(dir).map_err(|_| "无法检查更新目录内容".to_string())?;
+    for entry in rd {
+        let entry = entry.map_err(|_| "无法读取更新目录条目".to_string())?;
+        let p = entry.path();
+        if win32_util::has_reparse_point_under(dir, &p) || p.is_dir() {
+            return Err("更新目录包含异常子目录或符号链接，已中止更新".to_string());
+        }
+        fs::remove_file(&p).map_err(|_| "无法清理旧的更新目录文件，已中止更新".to_string())?;
+    }
+    Ok(())
+}
+
+fn is_allowed_updates_dir_file_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("deskpad-setup-") && lower.ends_with(".exe")
+}
+
+fn verify_no_unexpected_files_in_updates_dir(dir: &Path) -> Result<(), String> {
+    let rd = fs::read_dir(dir).map_err(|_| "无法检查更新目录内容".to_string())?;
+    for entry in rd {
+        let entry = entry.map_err(|_| "无法读取更新目录条目".to_string())?;
+        let p = entry.path();
+        if win32_util::has_reparse_point_under(dir, &p) || p.is_dir() {
+            return Err("更新目录包含异常子目录或符号链接，已中止更新".to_string());
+        }
+        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let lower = name.to_ascii_lowercase();
+        let allowed = is_allowed_updates_dir_file_name(name)
+            || (lower.starts_with("deskpad-setup-") && lower.ends_with(".part"));
+        if !allowed {
+            return Err("更新目录包含非预期文件（防 DLL 劫持），已中止更新".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn verify_elevated_installer_dir(installer_path: &Path) -> Result<OwnedDirHandle, String> {
+    let expected_dir = resolve_updates_dir()?;
+    let parent = installer_path
+        .parent()
+        .ok_or_else(|| "安装包路径异常".to_string())?;
+    if !parent
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&expected_dir.to_string_lossy())
+    {
+        return Err("安装包不在受保护的更新目录中，已中止更新".to_string());
+    }
+    let base = expected_dir
+        .parent()
+        .ok_or_else(|| "更新目录层级异常".to_string())?;
+    let _base_lock = verify_existing_admin_dir_strict(base)?;
+    let dir_lock = verify_existing_admin_dir_strict(&expected_dir)?;
+    verify_no_unexpected_files_in_updates_dir(&expected_dir)?;
+    Ok(dir_lock)
 }
 
 /// Starts a non-blocking update check across built-in China GitHub acceleration nodes + direct GitHub.
@@ -965,6 +1407,43 @@ fn parse_releases_atom(xml: &str) -> Result<ReleaseInfo, String> {
 /// 3. If a higher version was reported by only ONE mirror while other mirrors are reachable, we
 ///    set `exclude_download_prefix = Some(claiming_mirror)` so the `.exe` MUST be fetched from an
 ///    independent node and verified against that SHA-256 — defeating single-mirror forgery too!
+/// Extracts the registrable root operator domain (eTLD+1) from a mirror prefix so subdomains of
+/// the same operator (`gh-proxy.com`, `hk.gh-proxy.com`, `edgeone.gh-proxy.com`) collapse to a
+/// single trust entity and can never form a fake multi-mirror quorum with themselves.
+/// Note: intentionally uses a lightweight list of common multi-label public suffixes rather than
+/// bundling a full Public Suffix List; extend `COMMON_SECOND_LEVEL_SUFFIXES` before adding mirrors
+/// under other multi-label ccTLDs. Also note that when two independent mirrors lag behind on edge
+/// caches, the quorum-first rule intentionally delays discovery until corroborated (security first).
+fn mirror_operator_domain(prefix: &str) -> String {
+    const COMMON_SECOND_LEVEL_SUFFIXES: &[&str] = &[
+        "co.uk", "org.uk", "ac.uk", "gov.uk",
+        "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+        "com.hk", "org.hk", "com.tw", "org.tw",
+        "co.jp", "ne.jp", "or.jp",
+        "com.au", "net.au", "org.au",
+        "com.sg", "com.br",
+    ];
+    let trimmed = prefix.trim();
+    if trimmed.is_empty() {
+        return "github.com".to_string();
+    }
+    let host = parse_http_url(trimmed)
+        .map(|(_, h, _, _)| h.to_ascii_lowercase())
+        .unwrap_or_else(|| trimmed.to_ascii_lowercase());
+    let labels: Vec<&str> = host.split('.').filter(|s| !s.is_empty()).collect();
+    if labels.len() >= 3 {
+        let tail2 = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
+        if COMMON_SECOND_LEVEL_SUFFIXES.contains(&tail2.as_str()) {
+            return format!("{}.{}", labels[labels.len() - 3], tail2);
+        }
+    }
+    if labels.len() >= 2 {
+        format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1])
+    } else {
+        host
+    }
+}
+
 fn select_highest_release(
     candidates: Vec<(ReleaseInfo, String, String, usize)>,
 ) -> Option<(ReleaseInfo, String, String, Option<String>)> {
@@ -1010,29 +1489,30 @@ fn select_highest_release(
         return Some((chosen_info, direct_node.to_string(), String::new(), None));
     }
 
-    // 2. GitHub Direct unreachable: require valid 64-hex SHA-256 ALWAYS; jump straight to the
-    //    strictly highest semver. Multi-mirror quorum requires exact (version, download_url, sha256)
-    //    agreement; any single-mirror release ALWAYS excludes the claiming mirror from `.exe`
-    //    download so an independent node MUST cryptographically corroborate that exact SHA-256!
+    // 2. GitHub Direct unreachable: require valid 64-hex SHA-256 ALWAYS.
+    //    Count quorum by DISTINCT root operator domains (so `gh-proxy.com`, `hk.gh-proxy.com`,
+    //    and `edgeone.gh-proxy.com` count as ONE operator and cannot self-quorum!), and NEVER
+    //    allow an uncorroborated single operator to override a verified multi-operator quorum.
     let mut best_verified: Option<((u32, u32, u32), bool, usize, &ReleaseInfo)> = None;
     for (info, _, _, idx) in &valid {
         let Some(sv) = parse_semver(&info.version) else {
             continue;
         };
-        let agree_count = valid
-            .iter()
-            .filter(|(other, _, _, _)| {
-                other.version == info.version
-                    && other.download_url == info.download_url
-                    && other.sha256 == info.sha256
-            })
-            .count();
-        let has_quorum = agree_count >= 2;
+        let mut agreeing_ops = std::collections::HashSet::new();
+        for (other, _, other_pref, _) in &valid {
+            if other.version == info.version
+                && other.download_url == info.download_url
+                && other.sha256 == info.sha256
+            {
+                agreeing_ops.insert(mirror_operator_domain(other_pref));
+            }
+        }
+        let has_quorum = agreeing_ops.len() >= 2;
         let take = match best_verified {
             None => true,
             Some((bsv, bq, bidx, _)) => {
-                sv > bsv
-                    || (sv == bsv && ((has_quorum && !bq) || (has_quorum == bq && *idx < bidx)))
+                (has_quorum && !bq)
+                    || (has_quorum == bq && (sv > bsv || (sv == bsv && *idx < bidx)))
             }
         };
         if take {
@@ -1057,18 +1537,19 @@ fn select_highest_release(
         }
     }
     let (node, pref, _) = best_mirror?;
-    // Cross-mirror cryptographic corroboration: ANY uncorroborated single-mirror claim (even if
-    // `valid.len() == 1`) MUST download the `.exe` from a DIFFERENT node so a single rogue mirror
-    // can NEVER supply both the forged metadata/SHA-256 and a matching malicious `.exe`!
+    // Cross-operator cryptographic corroboration: ANY uncorroborated single-operator claim MUST
+    // exclude the entire claiming operator domain from `.exe` download so an independent operator
+    // (or GitHub Direct) MUST cryptographically corroborate that exact SHA-256!
     let exclude_dl = if !has_quorum {
         Some(pref.to_string())
     } else {
         None
     };
-    let dl_pref = if let Some(ref excluded) = exclude_dl {
+    let excluded_op = exclude_dl.as_deref().map(mirror_operator_domain);
+    let dl_pref = if let Some(ref ex_op) = excluded_op {
         valid
             .iter()
-            .filter(|(_, _, p, _)| !p.is_empty() && p != excluded)
+            .filter(|(_, _, p, _)| !p.is_empty() && mirror_operator_domain(p) != *ex_op)
             .min_by_key(|(_, _, _, idx)| *idx)
             .map(|(_, _, p, _)| p.clone())
             .unwrap_or_default()
@@ -1224,10 +1705,18 @@ fn build_download_node_order(
     preferred_prefix: Option<&str>,
     exclude_prefix: Option<&str>,
 ) -> Vec<(&'static str, &'static str)> {
+    let excluded_op = exclude_prefix
+        .filter(|ex| !ex.is_empty())
+        .map(mirror_operator_domain);
     let mut nodes: Vec<(&'static str, &'static str)> = DOWNLOAD_MIRROR_NODES
         .iter()
         .copied()
-        .filter(|&(_, p)| exclude_prefix.map(|ex| ex.is_empty() || p != ex).unwrap_or(true))
+        .filter(|&(_, p)| {
+            excluded_op
+                .as_ref()
+                .map(|ex_op| p.is_empty() || mirror_operator_domain(p) != *ex_op)
+                .unwrap_or(true)
+        })
         .collect();
     // Never promote GitHub Direct ("") ahead of China acceleration mirrors: in China,
     // `api.github.com` Direct often answers while `github.com/.../*.exe` Direct times out!
@@ -1259,10 +1748,7 @@ fn download_installer_with_mirrors(
     let Some((maj, min, pat)) = parse_semver(version) else {
         return Err("更新版本号格式非法".to_string());
     };
-    let dir = updates_dir();
-    if win32_util::safe_create_dir_all(&dir).is_err() {
-        return Err("更新缓存目录异常（符号链接）".to_string());
-    }
+    let dir = prepare_updates_dir()?;
     // Always derive the output filename strictly from canonical numeric semver (defeats traversal tags!)
     let final_name = format!("DeskPad-Setup-{}.{}.{}.exe", maj, min, pat);
     let final_path = dir.join(&final_name);
@@ -1399,6 +1885,19 @@ enum LaunchInstallerOutcome {
 }
 
 fn launch_installer(installer_path: &Path, expected_sha256: &str) -> LaunchInstallerOutcome {
+    // When running elevated, verify and lock the parent `ProgramData\DeskPad\Updates` directory
+    // against non-admin ownership/write ACEs and planted DLLs across `ShellExecuteW`.
+    let _elevated_dir_lock = if crate::platform::shortcuts::is_current_process_elevated() {
+        match verify_elevated_installer_dir(installer_path) {
+            Ok(lock) => Some(lock),
+            Err(msg) => {
+                crate::core::logger::log_error("updater", &msg);
+                return LaunchInstallerOutcome::IntegrityFailed;
+            }
+        }
+    } else {
+        None
+    };
     // Re-verify PE structure and SHA-256 while holding a `FILE_SHARE_READ`-only lock handle across
     // `ShellExecuteW` so no local process can write, delete, or swap the installer mid-launch!
     let Some(_locked_file) = verify_and_lock_installer_file(installer_path, expected_sha256) else {
@@ -2130,27 +2629,38 @@ mod tests {
             (stale_497.clone(), "GH-Proxy 备用".into(), "https://gh-proxy.org/".into(), 1),
             (fresh_498.clone(), "GH-Proxy 香港".into(), "https://hk.gh-proxy.com/".into(), 2),
         ])
-        .expect("fresh SHA-256 release must beat stale cached mirrors");
-        assert_eq!(jump.0.version, "4.9.8");
-        assert_eq!(jump.1, "GH-Proxy 香港");
-        // Single-mirror jump MUST require downloading the .exe from a DIFFERENT mirror (anti-forgery)!
-        assert_eq!(jump.3.as_deref(), Some("https://hk.gh-proxy.com/"));
-        assert_eq!(jump.2, "https://gh-proxy.com/");
-        let cross_dl = build_download_node_order(Some(jump.2.as_str()), jump.3.as_deref());
-        assert_eq!(cross_dl[0].1, "https://gh-proxy.com/");
-        assert!(!cross_dl.iter().any(|(_, p)| *p == "https://hk.gh-proxy.com/"));
+        .expect("multi-operator quorum must win over uncorroborated single mirror");
+        assert_eq!(jump.1, "GH-Proxy 加速");
+        // Multi-operator quorum (`gh-proxy.com` + `gh-proxy.org`) on 4.9.7 MUST NOT be overridden
+        // by a single uncorroborated subdomain (`hk.gh-proxy.com`) claiming 4.9.8!
+        assert_eq!(jump.0.version, "4.9.7");
+        assert_eq!(jump.3, None);
 
-        // Even when ONLY 1 mirror responds, it STILL excludes itself from `.exe` download!
+        // When only same-operator subdomains (`gh-proxy.com` + `hk.gh-proxy.com`) agree,
+        // they count as ONE operator (`has_quorum == false`) and exclude ALL `gh-proxy.com`
+        // subdomains from `.exe` download so `gh-proxy.org` or GitHub Direct must corroborate!
+        let same_op = select_highest_release(vec![
+            (fresh_498.clone(), "GH-Proxy 加速".into(), "https://gh-proxy.com/".into(), 0),
+            (fresh_498.clone(), "GH-Proxy 香港".into(), "https://hk.gh-proxy.com/".into(), 2),
+        ])
+        .expect("same-operator subdomains must require cross-operator download");
+        assert_eq!(same_op.0.version, "4.9.8");
+        assert_eq!(same_op.3.as_deref(), Some("https://gh-proxy.com/"));
+        let cross_dl = build_download_node_order(Some(same_op.2.as_str()), same_op.3.as_deref());
+        assert_eq!(cross_dl[0].1, "https://gh-proxy.org/");
+        assert!(!cross_dl.iter().any(|(_, p)| *p == "https://gh-proxy.com/" || *p == "https://hk.gh-proxy.com/" || *p == "https://edgeone.gh-proxy.com/"));
+
+        // Even when ONLY 1 mirror responds, it STILL excludes its operator domain from `.exe` download!
         let lone = select_highest_release(vec![(
             fresh_498.clone(),
             "GH-Proxy 香港".into(),
             "https://hk.gh-proxy.com/".into(),
             2,
         )])
-        .expect("lone verified mirror must cross-download from another node");
+        .expect("lone verified mirror must cross-download from another operator");
         assert_eq!(lone.3.as_deref(), Some("https://hk.gh-proxy.com/"));
 
-        // Even with only 2 disagreeing mirrors (1 stale + 1 fresh), NEVER return None!
+        // Even with only 2 disagreeing operators (1 stale + 1 fresh), pick highest verified & cross-download!
         let two_disagree = select_highest_release(vec![
             (stale_497, "GH-Proxy 加速".into(), "https://gh-proxy.com/".into(), 0),
             (fresh_498, "GH-Proxy 备用".into(), "https://gh-proxy.org/".into(), 1),
@@ -2242,6 +2752,100 @@ mod tests {
 
         drop(locked);
         fs::remove_file(&file_path).expect("file unlocks cleanly after drop");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mirror_operator_domain_handles_subdomains_and_common_public_suffixes() {
+        assert_eq!(mirror_operator_domain(""), "github.com");
+        assert_eq!(mirror_operator_domain("https://gh-proxy.com/"), "gh-proxy.com");
+        assert_eq!(
+            mirror_operator_domain("https://hk.gh-proxy.com/"),
+            "gh-proxy.com"
+        );
+        assert_eq!(
+            mirror_operator_domain("https://edgeone.gh-proxy.com/"),
+            "gh-proxy.com"
+        );
+        assert_eq!(mirror_operator_domain("https://gh-proxy.org/"), "gh-proxy.org");
+        assert_eq!(
+            mirror_operator_domain("https://a.mirror1.com.cn/"),
+            "mirror1.com.cn"
+        );
+        assert_eq!(
+            mirror_operator_domain("https://b.mirror2.com.cn/"),
+            "mirror2.com.cn"
+        );
+        assert_ne!(
+            mirror_operator_domain("https://cdn.alpha.co.uk/"),
+            mirror_operator_domain("https://cdn.beta.co.uk/")
+        );
+    }
+
+    #[test]
+    fn hardened_admin_dir_sddl_validation_blocks_users_and_creator_owner_writes() {
+        assert!(is_non_admin_ace_mask_safe(0x0012_00A9)); // RX only
+        assert!(is_non_admin_ace_mask_safe(0x0012_0089)); // Read only
+        assert!(!is_non_admin_ace_mask_safe(0x0012_01BF)); // Modify
+        assert!(!is_non_admin_ace_mask_safe(0x0000_0002)); // FILE_WRITE_DATA / ADD_FILE
+        assert!(!is_non_admin_ace_mask_safe(0x0000_0004)); // FILE_APPEND_DATA / ADD_SUBDIRECTORY
+        assert!(!is_non_admin_ace_mask_safe(0x0004_0000)); // WRITE_DAC
+        assert!(!is_non_admin_ace_mask_safe(0x0008_0000)); // WRITE_OWNER
+        assert!(!is_non_admin_ace_mask_safe(0x1000_0000)); // GENERIC_ALL
+
+        let check = |sddl: &str| -> Result<(), String> {
+            let sd = parse_sddl(sddl)?;
+            verify_sd_admin_only(PSECURITY_DESCRIPTOR(sd.0))
+        };
+
+        // Canonical hardened SD with Administrators or SYSTEM owner MUST pass
+        assert!(check(&format!("O:BA{}", HARDENED_ADMIN_DIR_SDDL)).is_ok());
+        assert!(check(&format!("O:SY{}", HARDENED_ADMIN_DIR_SDDL)).is_ok());
+        assert!(check("O:BAD:P").is_ok());
+
+        // Non-admin owner (e.g. directory pre-created by standard user) MUST be rejected
+        assert!(check(&format!("O:BU{}", HARDENED_ADMIN_DIR_SDDL)).is_err());
+
+        // Unprotected DACL (inherits permissive ProgramData ACEs) MUST be rejected
+        assert!(check("O:BAD:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)").is_err());
+
+        // NULL DACL (grants Everyone Full Control) MUST be rejected
+        assert!(check("O:BAD:NO_ACCESS_CONTROL").is_err());
+
+        // CREATOR OWNER full control or Users write/append/create MUST be rejected
+        assert!(check("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;CO)").is_err());
+        assert!(check("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1201bf;;;BU)").is_err());
+        assert!(check("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;CI;WDAD;;;BU)").is_err());
+
+        assert!(is_allowed_updates_dir_file_name("DeskPad-Setup-4.12.0.exe"));
+        assert!(!is_allowed_updates_dir_file_name("dwmapi.dll"));
+        assert!(!is_allowed_updates_dir_file_name("DeskPad-Setup-4.12.0.exe.local"));
+    }
+
+    #[test]
+    fn elevated_dir_verification_rejects_untrusted_temp_dir_or_hardens_when_elevated() {
+        let dir = std::env::temp_dir().join(format!(
+            "deskpad_updater_acl_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        if crate::platform::shortcuts::is_current_process_elevated() {
+            // Elevated runner: verify atomic creation & strict validation in an isolated temp dir.
+            let nested = dir.join("protected");
+            assert!(ensure_hardened_admin_dir(&nested).is_ok());
+            assert!(verify_existing_admin_dir_strict(&nested).is_ok());
+            let planted_dll = nested.join("version.dll");
+            fs::write(&planted_dll, b"fake").unwrap();
+            assert!(verify_no_unexpected_files_in_updates_dir(&nested).is_err());
+            fs::remove_file(&planted_dll).unwrap();
+            assert!(verify_no_unexpected_files_in_updates_dir(&nested).is_ok());
+        } else {
+            // Standard user runner: directory owned by the test user MUST fail owner verification.
+            assert!(verify_existing_admin_dir_strict(&dir).is_err());
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

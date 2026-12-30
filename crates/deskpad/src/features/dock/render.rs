@@ -1006,7 +1006,7 @@ impl LiquidGlassDockInner {
         (px * s, py * s)
     }
 
-    pub(super) fn paint_preview(&self) {
+    pub(super) fn paint_preview(&mut self) {
         unsafe {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(self.preview.hwnd, &mut ps);
@@ -1017,6 +1017,7 @@ impl LiquidGlassDockInner {
             );
             let w = (client.right - client.left).max(1);
             let h = (client.bottom - client.top).max(1);
+            let mut need_recreate_dc_target = self.preview.dc_target.is_none();
 
             if let Some(ref dc_rt) = self.preview.dc_target {
                 let mem_dc = CreateCompatibleDC(hdc);
@@ -1041,6 +1042,7 @@ impl LiquidGlassDockInner {
                         if !bits.is_null() {
                             std::ptr::write_bytes(bits as *mut u8, 0, (w as usize) * (h as usize) * 4);
                         }
+                        let mut drawn_ok = false;
                         if dc_rt.BindDC(mem_dc, &client).is_ok() {
                             let scale = self.dpi / 96.0;
                             dc_rt.SetDpi(self.dpi, self.dpi);
@@ -1180,9 +1182,15 @@ impl LiquidGlassDockInner {
                                     }
                                 }
                             }
-                            let _ = dc_rt.EndDraw(None, None);
+                            if dc_rt.EndDraw(None, None).is_err() {
+                                need_recreate_dc_target = true;
+                            } else {
+                                drawn_ok = true;
+                            }
                         }
-                        let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+                        if drawn_ok && !need_recreate_dc_target {
+                            let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+                        }
                         SelectObject(mem_dc, old);
                         let _ = DeleteObject(hbmp);
                     }
@@ -1190,6 +1198,27 @@ impl LiquidGlassDockInner {
                 }
             }
             let _ = EndPaint(self.preview.hwnd, &ps);
+            if need_recreate_dc_target {
+                if self.shared_gpu.is_device_lost() {
+                    if let Ok(fresh) = crate::graphics::liquid_glass::SharedGpuContext::acquire_recovered(
+                        &self.shared_gpu.d3d_device,
+                    ) {
+                        self.shared_gpu = fresh;
+                    }
+                }
+                let dc_props = windows::Win32::Graphics::Direct2D::D2D1_RENDER_TARGET_PROPERTIES {
+                    r#type: windows::Win32::Graphics::Direct2D::D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                    pixelFormat: windows::Win32::Graphics::Direct2D::Common::D2D1_PIXEL_FORMAT {
+                        format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: windows::Win32::Graphics::Direct2D::Common::D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    ..Default::default()
+                };
+                self.preview.dc_target =
+                    self.shared_gpu.d2d_factory.CreateDCRenderTarget(&dc_props).ok();
+            }
         }
     }
 }

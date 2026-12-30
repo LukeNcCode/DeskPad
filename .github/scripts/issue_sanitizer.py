@@ -165,6 +165,7 @@ def evaluate_issue_risk(
     trusted = (assoc in TRUSTED_ASSOCIATIONS) and not is_bot
 
     combined_raw = f"{raw_title or ''}\n{raw_body or ''}"
+    combined_clean_nfkc = unicodedata.normalize("NFKC", f"{clean_title}\n{clean_body}")
     found_flags: list[str] = list(dict.fromkeys(title_flags + body_flags))
     high_hits = 0
     medium_hits = 0
@@ -175,12 +176,12 @@ def evaluate_issue_risk(
         medium_hits += 1
 
     for name, pat in _HIGH_RISK_PATTERNS:
-        if pat.search(combined_raw):
+        if pat.search(combined_raw) or pat.search(combined_clean_nfkc):
             found_flags.append(name)
             high_hits += 1
 
     for name, pat in _MEDIUM_RISK_PATTERNS:
-        if pat.search(combined_raw):
+        if pat.search(combined_raw) or pat.search(combined_clean_nfkc):
             found_flags.append(name)
             medium_hits += 1
 

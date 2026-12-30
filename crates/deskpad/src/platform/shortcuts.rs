@@ -469,7 +469,8 @@ pub fn is_browser_proxy_exe(path: Option<&Path>) -> bool {
 
 fn is_unc_or_network_path(path: &Path) -> bool {
     let s = path.to_string_lossy();
-    s.starts_with(r"\\") || s.starts_with("//")
+    let b = s.as_bytes();
+    b.len() >= 2 && matches!(b[0], b'\\' | b'/') && matches!(b[1], b'\\' | b'/')
 }
 
 fn is_safe_single_folder_name(name: &str) -> bool {
@@ -973,8 +974,11 @@ fn inspect_lnk(path: &Path) -> LnkDecision {
             }
         }
 
-        // Exclude shortcuts pointing directly to a filesystem folder (per requirement: app shortcuts only)
-        if !target_path.as_os_str().is_empty() {
+        // Exclude shortcuts pointing directly to a filesystem folder (per requirement: app shortcuts only).
+        // Never touch UNC/network target paths during background scans (prevents zero-click SMB/NTLM coercion!).
+        let target_is_local = !target_path.as_os_str().is_empty()
+            && !is_unc_or_network_path(&target_path);
+        if target_is_local {
             if let Ok(meta) = fs::metadata(&target_path) {
                 if meta.is_dir() || (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
                     return LnkDecision::SkipFolder;
@@ -982,7 +986,7 @@ fn inspect_lnk(path: &Path) -> LnkDecision {
             }
         }
 
-        let resolved_opt = if !target_path.as_os_str().is_empty() && target_path.exists() {
+        let resolved_opt = if target_is_local && target_path.exists() {
             Some(target_path.clone())
         } else {
             None
@@ -1935,5 +1939,15 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn unc_detector_blocks_standard_and_mixed_slash_network_prefixes() {
+        assert!(is_unc_or_network_path(Path::new(r"\\attacker\share\app.exe")));
+        assert!(is_unc_or_network_path(Path::new("//attacker/share/app.exe")));
+        assert!(is_unc_or_network_path(Path::new(r"\/attacker\share\app.exe")));
+        assert!(is_unc_or_network_path(Path::new(r"/\attacker/share/app.exe")));
+        assert!(!is_unc_or_network_path(Path::new(r"C:\Program Files\App\app.exe")));
+        assert!(!is_unc_or_network_path(Path::new(r"\Windows\notepad.exe")));
     }
 }

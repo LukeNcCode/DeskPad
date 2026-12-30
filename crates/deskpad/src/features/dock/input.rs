@@ -803,7 +803,7 @@ impl LiquidGlassDockInner {
             let drop_x_dip = pt.x as f32 * 96.0 / self.dpi;
             let drop_y_dip = pt.y as f32 * 96.0 / self.dpi;
 
-            let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
+            let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None).min(256);
             let mut dropped_paths: Vec<PathBuf> = Vec::with_capacity(count as usize);
             for i in 0..count {
                 let len = DragQueryFileW(hdrop, i, None);
