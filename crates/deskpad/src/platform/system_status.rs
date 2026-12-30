@@ -7,7 +7,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use windows::core::{GUID, HRESULT, IUnknown, Interface, PCWSTR, PWSTR, w};
-use windows::Win32::Foundation::{BOOL, CloseHandle, ERROR_SUCCESS, HLOCAL, HWND, LPARAM, LocalFree, MAX_PATH, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    BOOL, CloseHandle, ERROR_ACCESS_DENIED, ERROR_SUCCESS, GetLastError, HANDLE, HLOCAL, HWND,
+    LPARAM, LocalFree, MAX_PATH, POINT, RECT, WPARAM,
+};
+use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
@@ -32,7 +36,8 @@ use windows::Win32::System::Power::{
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_LWIN,
@@ -48,10 +53,10 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, FindWindowW, GW_HWNDNEXT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE,
-    GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowLongW,
-    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    PostMessageW, SW_MINIMIZE, SW_RESTORE, SetForegroundWindow, ShowWindowAsync, WS_CAPTION,
-    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
+    GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+    IsZoomed, PostMessageW, SW_MINIMIZE, SW_RESTORE, SetForegroundWindow, ShowWindowAsync,
+    WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 #[link(name = "user32")]
@@ -1396,12 +1401,131 @@ fn classify_fullscreen_window_rules(
     WindowFullscreenTier::BorderlessFullscreen
 }
 
+/// Returns `true` if `hwnd`'s owning process is running elevated (High/System Integrity Level)
+/// relative to standard Medium IL DeskPad.
+///
+/// From a Medium IL process, `OpenProcessToken(TOKEN_QUERY)` succeeds with `TokenIsElevated == 0`
+/// for normal Medium / Low / AppContainer desktop apps (including UWP & Explorer), and fails with
+/// `ERROR_ACCESS_DENIED` under Windows Mandatory Integrity Control for elevated Admin/System apps
+/// (such as Administrator Argus, Task Manager, Admin Terminal, or Regedit).
+pub fn is_window_process_elevated(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return false;
+        }
+        let Ok(hproc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        };
+        let mut htoken = HANDLE::default();
+        let tok_res = OpenProcessToken(hproc, TOKEN_QUERY, &mut htoken);
+        let last_err = GetLastError();
+        let _ = CloseHandle(hproc);
+        match tok_res {
+            Ok(()) => {
+                let mut elev = TOKEN_ELEVATION::default();
+                let mut ret_len = 0u32;
+                let ok = GetTokenInformation(
+                    htoken,
+                    TokenElevation,
+                    Some(&mut elev as *mut _ as *mut c_void),
+                    std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                    &mut ret_len,
+                )
+                .is_ok();
+                let _ = CloseHandle(htoken);
+                ok && elev.TokenIsElevated != 0
+            }
+            Err(_) => last_err == ERROR_ACCESS_DENIED,
+        }
+    }
+}
+
+/// Returns `true` if `hwnd` is a visible, uncloaked Windows 10/11 Start Menu window
+/// (`StartMenuExperienceHost.exe`). Explicitly excludes `SearchHost.exe` (`Win+S`) and
+/// hidden/cloaked preloaded Start Menu instances.
+pub fn is_start_menu_experience_host_window(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return false;
+        }
+        let mut cloaked: u32 = 0;
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut c_void,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+        {
+            return false;
+        }
+    }
+    let Some(exe_lower) = get_window_exe_path_lower(hwnd) else {
+        return false;
+    };
+    let exe_file = std::path::Path::new(&exe_lower)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    exe_file == "startmenuexperiencehost.exe"
+}
+
+/// Returns `true` if the mouse cursor currently rests over a **visible** native Windows taskbar
+/// (`Shell_TrayWnd` or `Shell_SecondaryTrayWnd`). When DeskPad hides the taskbar, `IsWindowVisible`
+/// is `false`, so resting the cursor near the bottom edge never blocks elevated Win-key takeover.
+pub fn is_cursor_over_visible_native_taskbar() -> bool {
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_err() {
+            return false;
+        }
+        for cls in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
+            let mut cur = FindWindowW(cls, PCWSTR::null()).unwrap_or_default();
+            while !cur.is_invalid() {
+                if IsWindowVisible(cur).as_bool() {
+                    let mut rc = RECT::default();
+                    if GetWindowRect(cur, &mut rc).is_ok()
+                        && pt.x >= rc.left
+                        && pt.x < rc.right
+                        && pt.y >= rc.top
+                        && pt.y < rc.bottom
+                    {
+                        return true;
+                    }
+                }
+                cur = FindWindowExW(HWND::default(), cur, cls, PCWSTR::null()).unwrap_or_default();
+            }
+        }
+        false
+    }
+}
+
+/// Posts `VK_ESCAPE` to an explicit Start Menu / Search window handle to dismiss it immediately.
+pub fn dismiss_start_menu_hwnd(hwnd: HWND) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_KEYDOWN, WM_KEYUP};
+    if hwnd.is_invalid() {
+        return;
+    }
+    unsafe {
+        let _ = PostMessageW(hwnd, WM_KEYDOWN, WPARAM(VK_ESCAPE.0 as usize), LPARAM(0x0001_0001));
+        let _ = PostMessageW(hwnd, WM_KEYUP, WPARAM(VK_ESCAPE.0 as usize), LPARAM(0xC001_0001));
+    }
+}
+
 /// Dismisses an already-open Windows 11 Start Menu or Search popup (`SearchHost.exe` /
 /// `StartMenuExperienceHost.exe`) if it currently holds foreground focus, so DeskPad Launchpad
 /// is never trapped behind Windows' `ZBID_IMMERSIVE_START` band.
 pub fn dismiss_native_start_menu_if_foreground() {
-    use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
-    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_KEYDOWN, WM_KEYUP};
     unsafe {
         let fg = GetForegroundWindow();
         if fg.is_invalid() {
@@ -1415,8 +1539,7 @@ pub fn dismiss_native_start_menu_if_foreground() {
             .and_then(|s| s.to_str())
             .unwrap_or("");
         if exe_file == "searchhost.exe" || exe_file == "startmenuexperiencehost.exe" {
-            let _ = PostMessageW(fg, WM_KEYDOWN, WPARAM(VK_ESCAPE.0 as usize), LPARAM(0x0001_0001));
-            let _ = PostMessageW(fg, WM_KEYUP, WPARAM(VK_ESCAPE.0 as usize), LPARAM(0xC001_0001));
+            dismiss_start_menu_hwnd(fg);
         }
     }
 }

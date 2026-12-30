@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
@@ -8,31 +8,34 @@ use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::{
     GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
 };
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LMENU, VK_LWIN, VK_MENU, VK_RMENU,
-    VK_RWIN, VK_SHIFT, VK_SPACE,
+    KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LBUTTON, VK_LMENU, VK_LWIN, VK_MENU,
+    VK_RMENU, VK_RWIN, VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, MSG, PeekMessageW,
-    PM_NOREMOVE, PostMessageW, PostThreadMessageW, SetWindowsHookExW, TranslateMessage,
-    UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN,
-    WM_SYSKEYUP,
+    CallNextHookEx, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetForegroundWindow, GetMessageW,
+    HHOOK, KBDLLHOOKSTRUCT, MSG, PeekMessageW, PM_NOREMOVE, PostMessageW, PostThreadMessageW,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+    WINEVENT_OUTOFCONTEXT, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use crate::core::ipc::{WM_DESKPAD_TOGGLE, WM_DESKPAD_TOGGLE_SPOTLIGHT};
+pub(crate) use crate::core::win32_util::DESKPAD_MASK_TAG;
+use crate::platform::system_status;
 
 const WM_HOOK_SYNC: u32 = WM_APP + 1;
 const WM_HOOK_REINSTALL: u32 = WM_APP + 2;
 const WM_HOOK_PROMOTE: u32 = WM_APP + 3;
 
-/// Magic tag on our injected unassigned mask key (0xE8) / synthetic unlock key so the hook ignores its own events.
-pub(crate) const DESKPAD_MASK_TAG: usize = 0x4450_574B; // "DPWK"
 /// Official Windows-unassigned virtual key code used by PowerToys & AutoHotkey (#MenuMaskKey)
 /// to cleanly cancel the Windows Start Menu / foreground Alt Menu without sticking modifiers.
 const VK_MENU_MASK: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
 /// `KBDLLHOOKSTRUCT.flags` bit indicating the Alt context key is down for this event.
 const LLKHF_ALTDOWN: u32 = 0x20;
+/// Debounce window (ms) preventing duplicate elevated-window Start Menu takeovers.
+const ELEVATED_TAKEOVER_COOLDOWN_MS: u64 = 400;
 
 const STATE_WIN_DOWN: u8 = 0x01;
 const STATE_WIN_COMBO_USED: u8 = 0x02;
@@ -47,9 +50,95 @@ static KEY_STATE: AtomicU8 = AtomicU8::new(0);
 /// Monotonic `GetTickCount64()` timestamp of the last `Alt+Space` triggered by `WH_KEYBOARD_LL`
 /// so the kernel `RegisterHotKey` fallback (kept for elevated Admin windows) can never double-toggle.
 static LAST_SPOTLIGHT_LL_TRIGGER_MS: AtomicU64 = AtomicU64::new(0);
+/// Monotonic `GetTickCount64()` timestamp of the last standalone `Win` triggered by `WH_KEYBOARD_LL`
+/// so the elevated-window `EVENT_SYSTEM_FOREGROUND` fallback never double-toggles.
+static LAST_WIN_LL_TRIGGER_MS: AtomicU64 = AtomicU64::new(0);
 /// Updated asynchronously from the main UI thread so `low_level_keyboard_proc` stays 100% pure-atomic
 /// (< 1µs, zero `OpenProcess`/shell queries) and NEVER triggers Windows' `LowLevelHooksTimeout` unhooking!
 static GAME_FULLSCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug, Default)]
+struct ElevatedStartTakeoverState {
+    prev_fg_hwnd: isize,
+    prev_fg_elevated: bool,
+    last_takeover_ms: u64,
+}
+
+impl ElevatedStartTakeoverState {
+    fn seed(&mut self, hwnd_raw: isize, is_elevated: bool) {
+        self.prev_fg_hwnd = hwnd_raw;
+        self.prev_fg_elevated = is_elevated;
+    }
+
+    fn reset(&mut self) {
+        self.prev_fg_hwnd = 0;
+        self.prev_fg_elevated = false;
+    }
+
+    /// Evaluates a foreground window change to recover standalone `Win` presses that Windows UIPI
+    /// hides from non-elevated `WH_KEYBOARD_LL` hooks while an Administrator window (e.g. Argus,
+    /// Task Manager, Admin Terminal) holds keyboard focus.
+    #[allow(clippy::too_many_arguments)]
+    fn on_foreground_changed(
+        &mut self,
+        hwnd_raw: isize,
+        is_elevated: bool,
+        is_start_menu: bool,
+        win_enabled: bool,
+        game_fullscreen: bool,
+        cursor_on_visible_taskbar: bool,
+        lbutton_down: bool,
+        now_ms: u64,
+        last_ll_win_trigger_ms: u64,
+    ) -> bool {
+        if is_start_menu {
+            let came_from_elevated = self.prev_fg_elevated;
+            self.prev_fg_hwnd = hwnd_raw;
+            self.prev_fg_elevated = false;
+            if !win_enabled || game_fullscreen || !came_from_elevated {
+                return false;
+            }
+            if cursor_on_visible_taskbar || lbutton_down {
+                return false;
+            }
+            if self.last_takeover_ms != 0
+                && now_ms.saturating_sub(self.last_takeover_ms) < ELEVATED_TAKEOVER_COOLDOWN_MS
+            {
+                return false;
+            }
+            if last_ll_win_trigger_ms != 0
+                && now_ms.saturating_sub(last_ll_win_trigger_ms) < ELEVATED_TAKEOVER_COOLDOWN_MS
+            {
+                return false;
+            }
+            self.last_takeover_ms = now_ms;
+            true
+        } else {
+            self.prev_fg_hwnd = hwnd_raw;
+            self.prev_fg_elevated = is_elevated;
+            false
+        }
+    }
+}
+
+fn elevated_start_state() -> &'static Mutex<ElevatedStartTakeoverState> {
+    static STATE: OnceLock<Mutex<ElevatedStartTakeoverState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(ElevatedStartTakeoverState::default()))
+}
+
+fn seed_elevated_start_state_from_live_fg() {
+    unsafe {
+        let fg = GetForegroundWindow();
+        let (raw, elev) = if !fg.is_invalid() && !system_status::is_start_menu_experience_host_window(fg) {
+            (fg.0 as isize, system_status::is_window_process_elevated(fg))
+        } else {
+            (0, false)
+        };
+        if let Ok(mut st) = elevated_start_state().lock() {
+            st.seed(raw, elev);
+        }
+    }
+}
 
 /// Updates whether a fullscreen 3D/Steam/Epic game is currently foreground.
 pub fn set_game_fullscreen_active(active: bool) {
@@ -70,6 +159,9 @@ pub fn ms_since_last_spotlight_trigger() -> u64 {
 /// the very first `Win` or `Alt+Space` press after unlocking!).
 pub fn reset_state() {
     KEY_STATE.store(0, Ordering::SeqCst);
+    if let Ok(mut st) = elevated_start_state().lock() {
+        st.reset();
+    }
 }
 
 /// Pure testable `Alt + Space` Spotlight state transition shared by `low_level_keyboard_proc`.
@@ -219,15 +311,16 @@ impl WinKeyHook {
                     }
 
                     let mut hook = HHOOK::default();
-                    sync_hook_on_thread(&mut hook);
+                    let mut fg_hook = HWINEVENTHOOK::default();
+                    sync_hook_on_thread(&mut hook, &mut fg_hook);
 
                     let mut msg = MSG::default();
                     while !stop_worker.load(Ordering::Acquire)
                         && GetMessageW(&mut msg, None, 0, 0).0 > 0
                     {
                         match msg.message {
-                            WM_HOOK_SYNC => sync_hook_on_thread(&mut hook),
-                            WM_HOOK_REINSTALL => reinstall_hook_on_thread(&mut hook),
+                            WM_HOOK_SYNC => sync_hook_on_thread(&mut hook, &mut fg_hook),
+                            WM_HOOK_REINSTALL => reinstall_hook_on_thread(&mut hook, &mut fg_hook),
                             WM_HOOK_PROMOTE => promote_hook_on_thread(&mut hook),
                             _ => {
                                 let _ = TranslateMessage(&msg);
@@ -236,6 +329,9 @@ impl WinKeyHook {
                         }
                     }
 
+                    if !fg_hook.is_invalid() {
+                        let _ = UnhookWinEvent(fg_hook);
+                    }
                     if !hook.is_invalid() {
                         let _ = UnhookWindowsHookEx(hook);
                     }
@@ -309,7 +405,31 @@ unsafe fn install_ll_keyboard_hook() -> windows::core::Result<HHOOK> {
         .or_else(|_| SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), None, 0))
 }
 
-unsafe fn sync_hook_on_thread(hook: &mut HHOOK) {
+unsafe fn sync_fg_hook_on_thread(fg_hook: &mut HWINEVENTHOOK) {
+    let want_win = WIN_KEY_ENABLED.load(Ordering::SeqCst);
+    if want_win && fg_hook.is_invalid() {
+        seed_elevated_start_state_from_live_fg();
+        // Omit `WINEVENT_SKIPOWNPROCESS` so transitions into DeskPad's own Launchpad/Settings
+        // also clear `prev_fg_elevated` accurately.
+        let h = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(foreground_win_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        );
+        if !h.is_invalid() {
+            *fg_hook = h;
+        }
+    } else if !want_win && !fg_hook.is_invalid() {
+        let _ = UnhookWinEvent(*fg_hook);
+        *fg_hook = HWINEVENTHOOK::default();
+    }
+}
+
+unsafe fn sync_hook_on_thread(hook: &mut HHOOK, fg_hook: &mut HWINEVENTHOOK) {
     let want = WinKeyHook::needs_hook();
     if want && hook.is_invalid() {
         if let Ok(hh) = install_ll_keyboard_hook() {
@@ -319,17 +439,84 @@ unsafe fn sync_hook_on_thread(hook: &mut HHOOK) {
         let _ = UnhookWindowsHookEx(*hook);
         *hook = HHOOK::default();
     }
+    sync_fg_hook_on_thread(fg_hook);
 }
 
-unsafe fn reinstall_hook_on_thread(hook: &mut HHOOK) {
+unsafe fn reinstall_hook_on_thread(hook: &mut HHOOK, fg_hook: &mut HWINEVENTHOOK) {
     if !hook.is_invalid() {
         let _ = UnhookWindowsHookEx(*hook);
         *hook = HHOOK::default();
+    }
+    if !fg_hook.is_invalid() {
+        let _ = UnhookWinEvent(*fg_hook);
+        *fg_hook = HWINEVENTHOOK::default();
     }
     if WinKeyHook::needs_hook() {
         if let Ok(hh) = install_ll_keyboard_hook() {
             *hook = hh;
         }
+    }
+    sync_fg_hook_on_thread(fg_hook);
+}
+
+unsafe extern "system" fn foreground_win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if event != EVENT_SYSTEM_FOREGROUND || id_object != 0 || id_child != 0 || hwnd.is_invalid() {
+        return;
+    }
+    let win_enabled = WIN_KEY_ENABLED.load(Ordering::Relaxed);
+    if !win_enabled {
+        return;
+    }
+
+    let is_start_menu = system_status::is_start_menu_experience_host_window(hwnd);
+    let is_elevated = if is_start_menu {
+        false
+    } else {
+        system_status::is_window_process_elevated(hwnd)
+    };
+    let game_fs = GAME_FULLSCREEN_ACTIVE.load(Ordering::Relaxed);
+    let (cursor_on_taskbar, lbutton_down) = if is_start_menu {
+        (
+            system_status::is_cursor_over_visible_native_taskbar(),
+            (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0,
+        )
+    } else {
+        (false, false)
+    };
+    let now_ms = GetTickCount64();
+    let last_ll_win_ms = LAST_WIN_LL_TRIGGER_MS.load(Ordering::Relaxed);
+
+    let should_takeover = elevated_start_state()
+        .lock()
+        .map(|mut st| {
+            st.on_foreground_changed(
+                hwnd.0 as isize,
+                is_elevated,
+                is_start_menu,
+                win_enabled,
+                game_fs,
+                cursor_on_taskbar,
+                lbutton_down,
+                now_ms,
+                last_ll_win_ms,
+            )
+        })
+        .unwrap_or(false);
+
+    if should_takeover {
+        let ipc_hwnd_raw = IPC_TARGET_HWND.load(Ordering::Relaxed);
+        let _ = mask_sender().send(MaskAction::DismissElevatedStartMenuAndToggle {
+            start_menu_hwnd_raw: hwnd.0 as isize,
+            ipc_hwnd_raw,
+        });
     }
 }
 
@@ -396,6 +583,12 @@ enum MaskAction {
         scan_code: u16,
         ipc_hwnd_raw: isize,
     },
+    /// Recovers a standalone `Win` press from an elevated foreground window (blocked by UIPI from
+    /// reaching `WH_KEYBOARD_LL`) by immediately dismissing Start Menu and opening Launchpad.
+    DismissElevatedStartMenuAndToggle {
+        start_menu_hwnd_raw: isize,
+        ipc_hwnd_raw: isize,
+    },
 }
 
 fn mask_sender() -> &'static mpsc::Sender<MaskAction> {
@@ -417,6 +610,26 @@ fn mask_sender() -> &'static mpsc::Sender<MaskAction> {
                             ipc_hwnd_raw,
                         } => {
                             inject_start_menu_mask_and_release_win(win_vk, scan_code);
+                            if ipc_hwnd_raw != 0 {
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        HWND(ipc_hwnd_raw as *mut _),
+                                        WM_DESKPAD_TOGGLE,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
+                                }
+                            }
+                        }
+                        MaskAction::DismissElevatedStartMenuAndToggle {
+                            start_menu_hwnd_raw,
+                            ipc_hwnd_raw,
+                        } => {
+                            if start_menu_hwnd_raw != 0 {
+                                system_status::dismiss_start_menu_hwnd(HWND(
+                                    start_menu_hwnd_raw as *mut _,
+                                ));
+                            }
                             if ipc_hwnd_raw != 0 {
                                 unsafe {
                                     let _ = PostMessageW(
@@ -634,6 +847,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
                     });
 
                     if trigger {
+                        LAST_WIN_LL_TRIGGER_MS.store(GetTickCount64(), Ordering::SeqCst);
                         // Swallow the hardware `Win UP` (`return LRESULT(1)`) and atomically send
                         // `[0xE8 DOWN, 0xE8 UP, Win UP]` + `WM_DESKPAD_TOGGLE` off the hook thread:
                         // 1. Hardware `Win UP` can NEVER race ahead of `0xE8` or reach a slow
@@ -807,5 +1021,48 @@ mod tests {
         assert!(!transition_key_event_with_mods(
             &mut down, &mut combo, WM_KEYUP, true, false, false
         ));
+    }
+
+    #[test]
+    fn elevated_window_start_menu_takeover_recovers_uipi_win_key_without_false_positives() {
+        let mut st = ElevatedStartTakeoverState::default();
+
+        // 1. Normal non-elevated app -> Start Menu (e.g. explicit Start click): MUST NOT hijack!
+        assert!(!st.on_foreground_changed(100, false, false, true, false, false, false, 1000, 0));
+        assert!(!st.on_foreground_changed(200, false, true, true, false, false, false, 1100, 0));
+
+        // 2. Elevated Admin window (Argus) -> Start Menu via Win key: MUST take over immediately!
+        assert!(!st.on_foreground_changed(300, true, false, true, false, false, false, 2000, 0));
+        assert!(st.on_foreground_changed(200, false, true, true, false, false, false, 2200, 0));
+
+        // 3. Duplicate Start Menu foreground event within cooldown: MUST NOT double-toggle!
+        assert!(!st.on_foreground_changed(200, false, true, true, false, false, false, 2250, 0));
+
+        // 4. Focus returns to Argus (after closing Launchpad) -> next Win press MUST work again!
+        assert!(!st.on_foreground_changed(300, true, false, true, false, false, false, 3000, 0));
+        assert!(st.on_foreground_changed(200, false, true, true, false, false, false, 3100, 0));
+
+        // 5. Explicit mouse click over a visible native taskbar -> MUST NOT hijack!
+        assert!(!st.on_foreground_changed(300, true, false, true, false, false, false, 4000, 0));
+        assert!(!st.on_foreground_changed(200, false, true, true, false, true, false, 4100, 0));
+
+        // 6. Left mouse button held -> MUST NOT hijack!
+        assert!(!st.on_foreground_changed(300, true, false, true, false, false, false, 5000, 0));
+        assert!(!st.on_foreground_changed(200, false, true, true, false, false, true, 5100, 0));
+
+        // 7. Fullscreen game active or win_key disabled -> MUST stay silent!
+        assert!(!st.on_foreground_changed(300, true, false, true, true, false, false, 6000, 0));
+        assert!(!st.on_foreground_changed(200, false, true, true, true, false, false, 6100, 0));
+        assert!(!st.on_foreground_changed(300, true, false, false, false, false, false, 7000, 0));
+        assert!(!st.on_foreground_changed(200, false, true, false, false, false, false, 7100, 0));
+
+        // 8. Recent WH_KEYBOARD_LL Win trigger within cooldown -> MUST NOT double-toggle!
+        assert!(!st.on_foreground_changed(300, true, false, true, false, false, false, 8000, 0));
+        assert!(!st.on_foreground_changed(200, false, true, true, false, false, false, 8100, 8050));
+
+        // 9. Focus moved from Argus -> DeskPad Launchpad (non-elevated) -> clears prev_fg_elevated
+        assert!(!st.on_foreground_changed(300, true, false, true, false, false, false, 9000, 0));
+        assert!(!st.on_foreground_changed(400, false, false, true, false, false, false, 9100, 0));
+        assert!(!st.on_foreground_changed(200, false, true, true, false, false, false, 9200, 0));
     }
 }

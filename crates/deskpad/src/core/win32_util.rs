@@ -20,13 +20,20 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-use windows::Win32::UI::Input::KeyboardAndMouse::SetActiveWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+    KEYEVENTF_KEYUP, SendInput, SetActiveWindow, VK_LMENU, VK_MENU, VK_RMENU,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, DestroyWindow, GetForegroundWindow, GetWindowLongPtrW,
-    GetWindowThreadProcessId, GWLP_USERDATA, SetForegroundWindow, SetWindowLongPtrW,
+    ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, DestroyWindow, GetForegroundWindow,
+    GetWindowLongPtrW, GetWindowThreadProcessId, GWLP_USERDATA, IsHungAppWindow,
+    SetForegroundWindow, SetWindowLongPtrW,
 };
 
 const CF_UNICODETEXT_U32: u32 = 13;
+/// Magic `dwExtraInfo` tag on DeskPad's synthetic mask/unlock keystrokes so `WH_KEYBOARD_LL`
+/// ignores its own injected events without risking feedback loops.
+pub const DESKPAD_MASK_TAG: usize = 0x4450_574B; // "DPWK"
 
 /// RAII wrapper for a newly created `HWND` that destroys the window if initialization fails early.
 pub struct OwnedHwnd(HWND);
@@ -327,11 +334,14 @@ pub fn read_clipboard_text_safe(max_chars: usize) -> Option<String> {
     }
 }
 
-/// Reliably activates a window across thread input queues (for Spotlight / Launchpad / Flyout).
+/// Reliably activates a window across thread input queues (for Spotlight / Launchpad / Flyout),
+/// including when foreground focus sits in an AppContainer (`StartMenuExperienceHost.exe`) or
+/// elevated (High IL) process where `AttachThreadInput` may be rejected by Windows UIPI.
 pub fn force_activate_window(hwnd: HWND) {
     unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
         let fg = GetForegroundWindow();
-        let fg_tid = if !fg.is_invalid() {
+        let fg_tid = if !fg.is_invalid() && fg != hwnd && !IsHungAppWindow(fg).as_bool() {
             GetWindowThreadProcessId(fg, None)
         } else {
             0
@@ -345,6 +355,53 @@ pub fn force_activate_window(hwnd: HWND) {
         let _ = SetActiveWindow(hwnd);
         if attached {
             let _ = AttachThreadInput(fg_tid, cur_tid, false);
+        }
+
+        // Fallback when Windows Foreground Lock refuses `SetForegroundWindow` (e.g. AppContainer
+        // Start Menu or elevated foreground window): tap an unheld Alt key tagged with
+        // `DESKPAD_MASK_TAG` so our hook ignores it, unlocking foreground transfer cleanly.
+        if GetForegroundWindow() != hwnd {
+            let lalt_down = (GetAsyncKeyState(VK_LMENU.0 as i32) as u16 & 0x8000) != 0;
+            let ralt_down = (GetAsyncKeyState(VK_RMENU.0 as i32) as u16 & 0x8000) != 0;
+            let unlock_key = if !lalt_down && !ralt_down {
+                Some((VK_MENU, Default::default()))
+            } else if !ralt_down {
+                Some((VK_RMENU, KEYEVENTF_EXTENDEDKEY))
+            } else if !lalt_down {
+                Some((VK_LMENU, Default::default()))
+            } else {
+                None
+            };
+            if let Some((vk, ext)) = unlock_key {
+                let inputs = [
+                    INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: vk,
+                                dwFlags: ext,
+                                dwExtraInfo: DESKPAD_MASK_TAG,
+                                ..Default::default()
+                            },
+                        },
+                    },
+                    INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: vk,
+                                dwFlags: ext | KEYEVENTF_KEYUP,
+                                dwExtraInfo: DESKPAD_MASK_TAG,
+                                ..Default::default()
+                            },
+                        },
+                    },
+                ];
+                let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+                let _ = SetForegroundWindow(hwnd);
+                let _ = BringWindowToTop(hwnd);
+                let _ = SetActiveWindow(hwnd);
+            }
         }
     }
 }
