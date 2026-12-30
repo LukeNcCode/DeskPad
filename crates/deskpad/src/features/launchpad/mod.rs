@@ -40,7 +40,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetCursorPos, HICON, HWND_TOPMOST, ICON_BIG, ICON_SMALL,
+    CreateWindowExW, DefWindowProcW, GetCursorPos, GetForegroundWindow, HICON, HWND_TOPMOST,
+    ICON_BIG, ICON_SMALL,
     IDC_ARROW, IDC_HAND, IDC_IBEAM, IMAGE_ICON, KillTimer, LR_DEFAULTCOLOR, LoadCursorW,
     LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW, SC_MINIMIZE, SPI_SETDESKWALLPAPER,
     SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SendMessageW, SetCursor, SetTimer,
@@ -92,6 +93,49 @@ const STARTUP_WARMUP_TIMER_ID: usize = 3;
 const LAUNCHPAD_PHASE_TIMER_ID: usize = 4;
 const LAUNCHPAD_OPEN_SECS: f32 = 0.22;
 const LAUNCHPAD_CLOSE_SECS: f32 = 0.16;
+const START_MENU_DEACTIVATE_GUARD_MS: u64 = 320;
+const START_MENU_DEACTIVATE_TAKEOVER_WINDOW_MS: u64 = 450;
+const START_MENU_DEACTIVATE_MAX_DISMISSES: u8 = 2;
+const START_MENU_DEACTIVATE_COOLDOWN_MS: u64 = 60;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DeactivateAction {
+    DismissStartMenuAndReactivate,
+    ReactivateOnly,
+    Close,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn classify_deactivate_action(
+    elapsed_ms: u64,
+    is_opening: bool,
+    is_open: bool,
+    is_searching: bool,
+    fg_is_start_or_search: bool,
+    recent_elevated_takeover: bool,
+    dismiss_attempts: u8,
+    ms_since_last_local_dismiss: u64,
+    ms_since_last_synthetic_esc: u64,
+) -> DeactivateAction {
+    let eligible_for_start_guard = elapsed_ms < START_MENU_DEACTIVATE_GUARD_MS
+        && fg_is_start_or_search
+        && !is_searching
+        && (is_opening || (is_open && recent_elevated_takeover));
+    if eligible_for_start_guard && dismiss_attempts < START_MENU_DEACTIVATE_MAX_DISMISSES {
+        let cooldown_elapsed = ms_since_last_local_dismiss >= START_MENU_DEACTIVATE_COOLDOWN_MS
+            && ms_since_last_synthetic_esc >= START_MENU_DEACTIVATE_COOLDOWN_MS;
+        return if cooldown_elapsed {
+            DeactivateAction::DismissStartMenuAndReactivate
+        } else {
+            DeactivateAction::ReactivateOnly
+        };
+    }
+    if elapsed_ms < 120 && is_opening {
+        DeactivateAction::ReactivateOnly
+    } else {
+        DeactivateAction::Close
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VisibilityState {
@@ -250,6 +294,8 @@ struct LaunchpadAppInner {
     last_render: Instant,
     last_frame: Instant,
     opened_at: Option<Instant>,
+    start_menu_dismiss_attempts: u8,
+    last_start_menu_dismiss_at: Option<Instant>,
     last_deactivate_hide: Option<Instant>,
     pending_launch: Option<(LaunchTarget, bool)>,
     pending_web_url: Option<String>,
@@ -536,6 +582,8 @@ impl LaunchpadApp {
                 last_render: Instant::now() - Duration::from_secs(1),
                 last_frame: Instant::now(),
                 opened_at: None,
+                start_menu_dismiss_attempts: 0,
+                last_start_menu_dismiss_at: None,
                 last_deactivate_hide: None,
                 pending_launch: None,
                 pending_web_url: None,
@@ -1084,6 +1132,8 @@ impl LaunchpadAppInner {
         self.phase_from_alpha = cur_alpha;
         self.phase_started_at = Instant::now();
         self.opened_at = Some(self.phase_started_at);
+        self.start_menu_dismiss_attempts = 0;
+        self.last_start_menu_dismiss_at = None;
         force_activate_window(self.overlay_hwnd);
         let dur = (LAUNCHPAD_OPEN_SECS * (1.0 - cur_alpha).max(0.25)).max(0.06);
         self.renderer
@@ -1274,6 +1324,8 @@ impl LaunchpadAppInner {
         self.phase_from_alpha = 0.0;
         self.phase_started_at = Instant::now();
         self.opened_at = Some(self.phase_started_at);
+        self.start_menu_dismiss_attempts = 0;
+        self.last_start_menu_dismiss_at = None;
         self.pause_anim_timer();
         self.render_frame();
         self.renderer.set_presentation_state(0.0, 0.0, 1.055);
@@ -2015,15 +2067,57 @@ unsafe extern "system" fn overlay_wnd_proc(
                 WM_ACTIVATE => {
                     let active_state = (wparam.0 & 0xFFFF) as u32;
                     if active_state == WA_INACTIVE {
-                        // Guard against transient focus bounce in the first 120ms right after Win-key / Dock open
-                        let just_opened = app
+                        // Guard against transient focus bounce in the first 120ms right after Win-key / Dock open,
+                        // or up to 320ms (bounded attempts + shared Esc cooldown, never while searching) if
+                        // Windows 11 Start Menu / SearchHost transiently steals focus while closing.
+                        let elapsed_ms = app
                             .opened_at
-                            .map(|t| t.elapsed() < Duration::from_millis(120))
-                            .unwrap_or(false);
-                        if just_opened && app.state == VisibilityState::Opening {
-                            force_activate_window(hwnd);
+                            .map(|t| t.elapsed().as_millis() as u64)
+                            .unwrap_or(u64::MAX);
+                        let is_opening = app.state == VisibilityState::Opening;
+                        let is_open = app.state == VisibilityState::Open;
+                        let is_searching = app.is_searching();
+                        let recent_elevated_takeover =
+                            crate::platform::hotkey_hook::ms_since_last_elevated_start_takeover()
+                                < START_MENU_DEACTIVATE_TAKEOVER_WINDOW_MS;
+                        let fg_is_start_or_search = if elapsed_ms < START_MENU_DEACTIVATE_GUARD_MS
+                            && !is_searching
+                            && (is_opening || (is_open && recent_elevated_takeover))
+                        {
+                            system_status::is_start_menu_or_search_window(GetForegroundWindow())
                         } else {
-                            app.start_close(true);
+                            false
+                        };
+                        let ms_since_last_local_dismiss = app
+                            .last_start_menu_dismiss_at
+                            .map(|t| t.elapsed().as_millis() as u64)
+                            .unwrap_or(u64::MAX);
+                        let ms_since_last_synthetic_esc =
+                            system_status::ms_since_last_synthetic_start_menu_esc();
+                        match classify_deactivate_action(
+                            elapsed_ms,
+                            is_opening,
+                            is_open,
+                            is_searching,
+                            fg_is_start_or_search,
+                            recent_elevated_takeover,
+                            app.start_menu_dismiss_attempts,
+                            ms_since_last_local_dismiss,
+                            ms_since_last_synthetic_esc,
+                        ) {
+                            DeactivateAction::DismissStartMenuAndReactivate => {
+                                app.start_menu_dismiss_attempts =
+                                    app.start_menu_dismiss_attempts.saturating_add(1);
+                                app.last_start_menu_dismiss_at = Some(Instant::now());
+                                let _ = system_status::dismiss_native_start_menu_if_foreground();
+                                force_activate_window(hwnd);
+                            }
+                            DeactivateAction::ReactivateOnly => {
+                                force_activate_window(hwnd);
+                            }
+                            DeactivateAction::Close => {
+                                app.start_close(true);
+                            }
                         }
                     }
                     return LRESULT(0);
