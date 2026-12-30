@@ -40,7 +40,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetCursorPos, HICON, HWND_TOPMOST, ICON_BIG, ICON_SMALL,
+    CreateWindowExW, DefWindowProcW, GetCursorPos, GetForegroundWindow, HICON, HWND_TOPMOST,
+    ICON_BIG, ICON_SMALL,
     IDC_ARROW, IDC_HAND, IDC_IBEAM, IMAGE_ICON, KillTimer, LR_DEFAULTCOLOR, LoadCursorW,
     LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW, SC_MINIMIZE, SPI_SETDESKWALLPAPER,
     SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SendMessageW, SetCursor, SetTimer,
@@ -2015,12 +2016,21 @@ unsafe extern "system" fn overlay_wnd_proc(
                 WM_ACTIVATE => {
                     let active_state = (wparam.0 & 0xFFFF) as u32;
                     if active_state == WA_INACTIVE {
-                        // Guard against transient focus bounce in the first 120ms right after Win-key / Dock open
-                        let just_opened = app
+                        // Guard against transient focus bounce in the first 120ms right after Win-key / Dock open,
+                        // or up to 320ms if Windows 11 Start Menu / SearchHost transiently steals focus while closing.
+                        let elapsed_ms = app
                             .opened_at
-                            .map(|t| t.elapsed() < Duration::from_millis(120))
-                            .unwrap_or(false);
-                        if just_opened && app.state == VisibilityState::Opening {
+                            .map(|t| t.elapsed().as_millis() as u64)
+                            .unwrap_or(u64::MAX);
+                        let is_opening_or_open =
+                            matches!(app.state, VisibilityState::Opening | VisibilityState::Open);
+                        let start_menu_stole_focus = elapsed_ms < 320
+                            && is_opening_or_open
+                            && system_status::is_start_menu_or_search_window(GetForegroundWindow());
+                        if start_menu_stole_focus {
+                            let _ = system_status::dismiss_native_start_menu_if_foreground();
+                            force_activate_window(hwnd);
+                        } else if elapsed_ms < 120 && app.state == VisibilityState::Opening {
                             force_activate_window(hwnd);
                         } else {
                             app.start_close(true);

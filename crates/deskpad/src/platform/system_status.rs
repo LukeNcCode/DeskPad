@@ -1487,18 +1487,88 @@ fn is_transient_shell_bridge_class(cls: &str) -> bool {
             "Shell_TrayWnd"
                 | "Shell_SecondaryTrayWnd"
                 | "XamlExplorerHostIslandWindow"
+                | "ForegroundStaging"
                 | "Windows.UI.Input.InputSite.WindowClass"
         )
 }
 
-/// Returns `true` for transient Windows shell / IME bridge windows that may momentarily hold
-/// foreground focus between an elevated window and `StartMenuExperienceHost.exe` when pressing `Win`.
-/// Never matches desktop windows (`WorkerW`/`Progman`) or normal user applications.
+/// Returns `true` if `hwnd` is Windows 11's `SearchHost.exe` XAML `CoreWindow`.
+/// On Windows 11 (22H2–24H2+), pressing standalone `Win` routes `EVENT_SYSTEM_FOREGROUND` to
+/// `SearchHost.exe` ~35ms before `StartMenuExperienceHost.exe` uncloaks, and keeps
+/// `GetForegroundWindow()` on `SearchHost.exe` while the Start Menu is visible on screen.
+pub fn is_search_host_window(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
+    unsafe {
+        if !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+            return false;
+        }
+    }
+    let Some(cls) = get_window_class_name(hwnd) else {
+        return false;
+    };
+    if cls != "Windows.UI.Core.CoreWindow" {
+        return false;
+    }
+    let Some(exe_lower) = get_window_exe_path_lower(hwnd) else {
+        return false;
+    };
+    let exe_file = std::path::Path::new(&exe_lower)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    exe_file == "searchhost.exe"
+}
+
+/// Returns `true` for transient Windows shell / IME / SearchHost bridge windows that may
+/// momentarily hold foreground focus between an elevated window and `StartMenuExperienceHost.exe`
+/// when pressing `Win`. Never matches desktop windows (`WorkerW`/`Progman`) or normal user apps.
 pub fn is_transient_shell_bridge_window(hwnd: HWND) -> bool {
     let Some(cls) = get_window_class_name(hwnd) else {
         return false;
     };
-    is_transient_shell_bridge_class(&cls)
+    if is_transient_shell_bridge_class(&cls) {
+        return true;
+    }
+    cls == "Windows.UI.Core.CoreWindow" && is_search_host_window(hwnd)
+}
+
+/// Returns `true` if `hwnd` is either Windows 11's Start Menu (`StartMenuExperienceHost.exe`)
+/// or its paired Search host (`SearchHost.exe`) `CoreWindow`.
+pub fn is_start_menu_or_search_window(hwnd: HWND) -> bool {
+    is_start_menu_experience_host_window(hwnd) || is_search_host_window(hwnd)
+}
+
+/// Scans top-level `Windows.UI.Core.CoreWindow` handles (via `FindWindowExW`, which reaches
+/// `ZBID_IMMERSIVE_START` band windows skipped by `EnumWindows`) and returns an already-uncloaked
+/// `StartMenuExperienceHost.exe` window if one is currently visible on screen.
+pub fn find_uncloaked_start_menu_window() -> Option<HWND> {
+    unsafe {
+        let mut cur = FindWindowExW(
+            HWND::default(),
+            HWND::default(),
+            w!("Windows.UI.Core.CoreWindow"),
+            PCWSTR::null(),
+        )
+        .unwrap_or_default();
+        while !cur.is_invalid() {
+            if IsWindowVisible(cur).as_bool()
+                && !is_window_cloaked(cur)
+                && is_start_menu_experience_host_window(cur)
+            {
+                return Some(cur);
+            }
+            cur = FindWindowExW(
+                HWND::default(),
+                cur,
+                w!("Windows.UI.Core.CoreWindow"),
+                PCWSTR::null(),
+            )
+            .unwrap_or_default();
+        }
+    }
+    None
 }
 
 /// Returns `true` if `hwnd` is the Windows 10/11 Start Menu core window
@@ -1544,8 +1614,26 @@ pub fn is_start_menu_uncloak_candidate(hwnd: HWND) -> bool {
     is_start_menu_experience_host_window(hwnd)
 }
 
-/// Returns `(is_foreground, is_cloaked)` for a previously-verified Start Menu handle without
-/// re-querying `QueryFullProcessImageNameW` on every watchdog poll tick.
+/// Returns the live foreground window handle if keyboard focus is currently held by either
+/// `start_hwnd` (`StartMenuExperienceHost.exe`) or its paired Windows 11 `SearchHost.exe`
+/// `CoreWindow`.
+fn foreground_start_menu_or_search_hwnd(start_hwnd: HWND) -> Option<HWND> {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() {
+            return None;
+        }
+        if fg == start_hwnd || is_search_host_window(fg) {
+            Some(fg)
+        } else {
+            None
+        }
+    }
+}
+
+/// Returns `(is_foreground, is_cloaked)` for a previously-verified Start Menu handle.
+/// Treats paired `SearchHost.exe` foreground focus as active Start Menu foreground on Windows 11,
+/// while measuring visual visibility (`is_cloaked`) directly on `start_hwnd`.
 pub fn poll_start_menu_window_state(hwnd: HWND) -> (bool, bool) {
     if hwnd.is_invalid() {
         return (false, true);
@@ -1554,7 +1642,7 @@ pub fn poll_start_menu_window_state(hwnd: HWND) -> (bool, bool) {
         if !IsWindow(hwnd).as_bool() {
             return (false, true);
         }
-        let is_fg = GetForegroundWindow() == hwnd;
+        let is_fg = foreground_start_menu_or_search_hwnd(hwnd).is_some();
         let cloaked = !IsWindowVisible(hwnd).as_bool() || is_window_cloaked(hwnd);
         (is_fg, cloaked)
     }
@@ -1712,22 +1800,25 @@ pub fn dismiss_start_menu_hwnd(hwnd: HWND) -> bool {
     }
 }
 
-/// Re-validates that `hwnd` is still a live, foreground, uncloaked `StartMenuExperienceHost.exe`
-/// window immediately before dismissing it with `VK_ESCAPE`, avoiding stale `HWND` or
-/// cross-app `Esc` leakage hazards.
+/// Re-validates that `hwnd` is still a live, uncloaked `StartMenuExperienceHost.exe` window AND
+/// that keyboard focus currently rests on either `hwnd` or Windows 11's paired `SearchHost.exe`
+/// `CoreWindow` immediately before dismissing the foreground Start/Search window with `VK_ESCAPE`.
 pub fn dismiss_start_menu_if_verified(hwnd: HWND) -> bool {
     if hwnd.is_invalid() {
         return false;
     }
     unsafe {
-        if !IsWindow(hwnd).as_bool() || GetForegroundWindow() != hwnd || is_window_cloaked(hwnd) {
+        if !IsWindow(hwnd).as_bool() || is_window_cloaked(hwnd) {
             return false;
         }
     }
     if !is_start_menu_experience_host_window(hwnd) {
         return false;
     }
-    dismiss_start_menu_hwnd(hwnd)
+    let Some(fg_target) = foreground_start_menu_or_search_hwnd(hwnd) else {
+        return false;
+    };
+    dismiss_start_menu_hwnd(fg_target)
 }
 
 /// Dismisses an already-open Windows 11 Start Menu or Search popup (`SearchHost.exe` /
@@ -2514,6 +2605,7 @@ mod tests {
         assert!(is_transient_shell_bridge_class("Shell_TrayWnd"));
         assert!(is_transient_shell_bridge_class("Shell_SecondaryTrayWnd"));
         assert!(is_transient_shell_bridge_class("XamlExplorerHostIslandWindow"));
+        assert!(is_transient_shell_bridge_class("ForegroundStaging"));
         assert!(is_transient_shell_bridge_class("Windows.UI.Input.InputSite.WindowClass"));
         assert!(is_transient_shell_bridge_class("IME"));
         assert!(is_transient_shell_bridge_class("MSCTFIME UI"));

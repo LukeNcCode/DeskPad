@@ -42,7 +42,7 @@ const ELEVATED_BRIDGE_GRACE_MS: u64 = 400;
 /// late-uncloaking Windows 11 Start Menu (`DWMWA_CLOAKED: 2 -> 0`) is reliably dismissed via
 /// `SendInput(VK_ESCAPE)` without blocking `deskpad-fg-hook` or racing `WM_DESKPAD_SHOW`'s
 /// `force_activate_window(overlay_hwnd)`.
-const ELEVATED_START_WATCHDOG_MS: u64 = 240;
+const ELEVATED_START_WATCHDOG_MS: u64 = 360;
 const ELEVATED_START_WATCHDOG_POLL_MS: u64 = 10;
 const ELEVATED_START_INITIAL_DISMISS_DELAY_MS: u64 = 60;
 const ELEVATED_START_RETRY_INTERVAL_MS: u64 = 45;
@@ -98,28 +98,37 @@ fn is_ui_show_ready_for_dismiss(show_seq_before: u64) -> bool {
         && LAUNCHPAD_SHOW_COMPLETED_SEQ.load(Ordering::Acquire) != show_seq_before
 }
 
+#[inline]
+fn resolve_effective_foreground_hwnd(event_hwnd: isize, live_fg_hwnd: isize) -> isize {
+    if live_fg_hwnd != 0 && live_fg_hwnd != event_hwnd {
+        live_fg_hwnd
+    } else {
+        event_hwnd
+    }
+}
+
 #[derive(Debug, Default)]
 struct ElevatedStartTakeoverState {
     prev_fg_hwnd: isize,
     prev_fg_elevated: bool,
     prev_was_shell_bridge: bool,
-    last_elevated_fg_ms: u64,
+    bridge_started_ms: u64,
     last_takeover_ms: u64,
 }
 
 impl ElevatedStartTakeoverState {
-    fn seed(&mut self, hwnd_raw: isize, is_elevated: bool, now_ms: u64) {
+    fn seed(&mut self, hwnd_raw: isize, is_elevated: bool, _now_ms: u64) {
         self.prev_fg_hwnd = hwnd_raw;
         self.prev_fg_elevated = is_elevated;
         self.prev_was_shell_bridge = false;
-        self.last_elevated_fg_ms = if is_elevated { now_ms } else { 0 };
+        self.bridge_started_ms = 0;
     }
 
     fn reset(&mut self) {
         self.prev_fg_hwnd = 0;
         self.prev_fg_elevated = false;
         self.prev_was_shell_bridge = false;
-        self.last_elevated_fg_ms = 0;
+        self.bridge_started_ms = 0;
     }
 
     #[inline]
@@ -139,18 +148,19 @@ impl ElevatedStartTakeoverState {
     ) -> bool {
         let came_from_elevated = self.prev_fg_elevated;
         let came_via_bridge = self.prev_was_shell_bridge;
-        let last_elev_ms = self.last_elevated_fg_ms;
+        let bridge_ms = self.bridge_started_ms;
         self.prev_fg_hwnd = hwnd_raw;
         self.prev_fg_elevated = false;
         self.prev_was_shell_bridge = false;
+        self.bridge_started_ms = 0;
         if !win_enabled || game_fullscreen || !came_from_elevated {
             return false;
         }
-        // Only enforce ELEVATED_BRIDGE_GRACE_MS when provenance survived via a transient shell
-        // bridge; staying directly on an elevated window >400ms must still recover Win key.
+        // Only enforce ELEVATED_BRIDGE_GRACE_MS from when focus LEFT the elevated window into
+        // the transient bridge (e.g. SearchHost.exe / Shell_TrayWnd); dwelling directly on an
+        // elevated window for minutes before pressing Win must still recover seamlessly.
         if came_via_bridge
-            && (last_elev_ms == 0
-                || now_ms.saturating_sub(last_elev_ms) >= ELEVATED_BRIDGE_GRACE_MS)
+            && (bridge_ms == 0 || now_ms.saturating_sub(bridge_ms) >= ELEVATED_BRIDGE_GRACE_MS)
         {
             return false;
         }
@@ -205,22 +215,36 @@ impl ElevatedStartTakeoverState {
             self.prev_fg_hwnd = hwnd_raw;
             self.prev_fg_elevated = true;
             self.prev_was_shell_bridge = false;
-            self.last_elevated_fg_ms = now_ms;
+            self.bridge_started_ms = 0;
             false
-        } else if is_transient_shell_bridge
-            && self.prev_fg_elevated
-            && self.last_elevated_fg_ms != 0
-            && now_ms.saturating_sub(self.last_elevated_fg_ms) < ELEVATED_BRIDGE_GRACE_MS
-        {
-            // Preserve elevated provenance across a fleeting Shell_TrayWnd / IME transition right
-            // before Windows 11 activates StartMenuExperienceHost, without refreshing timestamp.
-            self.prev_fg_hwnd = hwnd_raw;
-            self.prev_was_shell_bridge = true;
-            false
+        } else if is_transient_shell_bridge && self.prev_fg_elevated {
+            if !self.prev_was_shell_bridge {
+                // Direct transition from elevated window -> transient shell / SearchHost bridge:
+                // start the bounded bridge grace window NOW so dwelling arbitrarily long inside
+                // Argus / HiBit before pressing Win never expires the bridge prematurely.
+                self.prev_fg_hwnd = hwnd_raw;
+                self.prev_was_shell_bridge = true;
+                self.bridge_started_ms = now_ms.max(1);
+                false
+            } else if self.bridge_started_ms != 0
+                && now_ms.saturating_sub(self.bridge_started_ms) < ELEVATED_BRIDGE_GRACE_MS
+            {
+                // Chained transient bridge within grace window: keep original `bridge_started_ms`
+                // so chained bridges can never extend the grace period.
+                self.prev_fg_hwnd = hwnd_raw;
+                false
+            } else {
+                self.prev_fg_hwnd = hwnd_raw;
+                self.prev_fg_elevated = false;
+                self.prev_was_shell_bridge = false;
+                self.bridge_started_ms = 0;
+                false
+            }
         } else {
             self.prev_fg_hwnd = hwnd_raw;
             self.prev_fg_elevated = false;
             self.prev_was_shell_bridge = false;
+            self.bridge_started_ms = 0;
             false
         }
     }
@@ -888,9 +912,16 @@ unsafe extern "system" fn foreground_win_event_proc(
     }
 
     if event == EVENT_OBJECT_UNCLOAKED {
-        // Fast reject before GetClassNameW / OpenProcess: background preloading uncloaks must
-        // never wipe `prev_fg_elevated` or pop Launchpad unexpectedly.
-        if GetForegroundWindow() != hwnd {
+        let live_fg = GetForegroundWindow();
+        if live_fg.is_invalid() {
+            return;
+        }
+        // Fast reject before inspecting `hwnd`'s process: on Windows 11 (22H2–24H2+), pressing
+        // standalone `Win` focuses `SearchHost.exe` (`CoreWindow`) while uncloaking
+        // `StartMenuExperienceHost.exe` (`CoreWindow`) ~35ms later. Background preloading
+        // uncloaks occur while a normal app holds `live_fg`, so checking `live_fg == hwnd` OR
+        // `SearchHost.exe` rejects them with zero process queries on normal windows.
+        if live_fg != hwnd && !system_status::is_search_host_window(live_fg) {
             return;
         }
         if !system_status::is_start_menu_uncloak_candidate(hwnd) {
@@ -932,24 +963,42 @@ unsafe extern "system" fn foreground_win_event_proc(
         return;
     }
 
-    let hwnd_raw = hwnd.0 as isize;
+    // Filter stale out-of-order EVENT_SYSTEM_FOREGROUND deliveries (e.g., Alt+Tab's closing
+    // `XamlExplorerHostIslandWindow` firing 3ms AFTER an elevated app already took live focus!).
+    let live_fg = GetForegroundWindow();
+    let effective_raw = resolve_effective_foreground_hwnd(hwnd.0 as isize, live_fg.0 as isize);
+    let effective_hwnd = HWND(effective_raw as *mut _);
     let is_duplicate = elevated_start_state()
         .lock()
-        .map(|st| st.is_duplicate_hwnd(hwnd_raw))
+        .map(|st| st.is_duplicate_hwnd(effective_raw))
         .unwrap_or(false);
     if is_duplicate {
         return;
     }
 
-    let is_start_menu = system_status::is_start_menu_experience_host_window(hwnd);
+    let mut takeover_target_hwnd = effective_hwnd;
+    let mut is_start_menu = system_status::is_start_menu_experience_host_window(effective_hwnd);
     let (is_elevated, is_transient_shell_bridge) = if is_start_menu {
         (false, false)
+    } else if system_status::is_search_host_window(effective_hwnd) {
+        // Reverse-order race guard: if `StartMenuExperienceHost.exe` ALREADY uncloaked 1ms before
+        // `EVENT_SYSTEM_FOREGROUND(SearchHost.exe)` arrived, take over immediately targeting that
+        // Start Menu window. Otherwise treat `SearchHost.exe` as a transient shell bridge so the
+        // paired `EVENT_OBJECT_UNCLOAKED(StartMenuExperienceHost)` ~35ms later triggers takeover
+        // (while standalone `Win+S` Search, which keeps Start Menu cloaked, is never hijacked!).
+        if let Some(uncloaked_start) = system_status::find_uncloaked_start_menu_window() {
+            is_start_menu = true;
+            takeover_target_hwnd = uncloaked_start;
+            (false, false)
+        } else {
+            (false, true)
+        }
     } else {
-        let bridge = system_status::is_transient_shell_bridge_window(hwnd);
+        let bridge = system_status::is_transient_shell_bridge_window(effective_hwnd);
         let elev = if bridge {
             false
         } else {
-            system_status::is_window_process_elevated(hwnd)
+            system_status::is_window_process_elevated(effective_hwnd)
         };
         (elev, bridge)
     };
@@ -969,7 +1018,7 @@ unsafe extern "system" fn foreground_win_event_proc(
         .lock()
         .map(|mut st| {
             st.on_foreground_changed(
-                hwnd_raw,
+                takeover_target_hwnd.0 as isize,
                 is_elevated,
                 is_start_menu,
                 is_transient_shell_bridge,
@@ -985,7 +1034,7 @@ unsafe extern "system" fn foreground_win_event_proc(
 
     if should_takeover {
         let ipc_hwnd_raw = IPC_TARGET_HWND.load(Ordering::Relaxed);
-        dismiss_elevated_start_menu_and_toggle(hwnd, ipc_hwnd_raw);
+        dismiss_elevated_start_menu_and_toggle(takeover_target_hwnd, ipc_hwnd_raw);
     }
 }
 
@@ -1502,9 +1551,9 @@ mod tests {
             "transient shell bridge between elevated app and Start Menu must not wipe elevated flag"
         );
 
-        // 6. Expired transient shell bridge (> grace window) MUST NOT hijack!
+        // 6. Lingering in a transient shell bridge (> grace window) MUST NOT hijack!
         assert!(!st.on_foreground_changed(300, true, false, false, true, false, false, false, 4000, 0));
-        assert!(!st.on_foreground_changed(350, false, false, true, true, false, false, false, 4600, 0));
+        assert!(!st.on_foreground_changed(350, false, false, true, true, false, false, false, 4100, 0));
         assert!(!st.on_foreground_changed(200, false, true, false, true, false, false, false, 4650, 0));
 
         // 7. Background or cloaked uncloak MUST NOT hijack or wipe prev_fg_elevated; foreground uncloak triggers once and debounces foreground!
@@ -1549,33 +1598,50 @@ mod tests {
             "ordinary elevated window held >400ms must still recover standalone Win key"
         );
 
-        // 2. Entering a transient shell bridge within 400ms and lingering past 400ms must NOT hijack Start Menu!
+        // 2. Real Win11 live-captured sequence: dwell arbitrarily long (e.g. 10 minutes!) on
+        //    elevated HiBit/Argus, press Win -> SearchHost.exe gets FG first (transient bridge),
+        //    then 35ms later StartMenuExperienceHost.exe uncloaks -> MUST take over!
         assert!(!st.on_foreground_changed(300, true, false, false, true, false, false, false, 11_000, 0));
-        assert!(!st.on_foreground_changed(350, false, false, true, true, false, false, false, 11_100, 0));
+        assert!(!st.on_foreground_changed(350, false, false, true, true, false, false, false, 611_000, 0));
         assert!(
-            !st.on_foreground_changed(200, false, true, false, true, false, false, false, 11_600, 0),
+            st.on_start_menu_uncloaked(200, true, false, true, false, false, false, 611_035, 0),
+            "dwelling on elevated app for minutes then pressing Win via SearchHost bridge must take over"
+        );
+
+        // 3. Entering a transient shell bridge (e.g. Win+S SearchHost) and lingering past 400ms
+        //    must NOT hijack a later Start Menu!
+        assert!(!st.on_foreground_changed(300, true, false, false, true, false, false, false, 620_000, 0));
+        assert!(!st.on_foreground_changed(350, false, false, true, true, false, false, false, 625_000, 0));
+        assert!(
+            !st.on_foreground_changed(200, false, true, false, true, false, false, false, 625_450, 0),
             "stale bridge provenance past ELEVATED_BRIDGE_GRACE_MS must not hijack Start Menu"
         );
 
-        // 3. Bridge followed by Start Menu within grace window still takes over.
-        assert!(!st.on_foreground_changed(300, true, false, false, true, false, false, false, 12_000, 0));
-        assert!(!st.on_foreground_changed(350, false, false, true, true, false, false, false, 12_100, 0));
-        assert!(st.on_foreground_changed(200, false, true, false, true, false, false, false, 12_350, 0));
+        // 4. Bridge followed by Start Menu within grace window still takes over.
+        assert!(!st.on_foreground_changed(300, true, false, false, true, false, false, false, 630_000, 0));
+        assert!(!st.on_foreground_changed(350, false, false, true, true, false, false, false, 632_000, 0));
+        assert!(st.on_foreground_changed(200, false, true, false, true, false, false, false, 632_250, 0));
 
-        // 4. Chained bridges do NOT refresh last_elevated_fg_ms and expire strictly from elevated timestamp.
-        assert!(!st.on_foreground_changed(300, true, false, false, true, false, false, false, 13_000, 0));
-        assert!(!st.on_foreground_changed(350, false, false, true, true, false, false, false, 13_100, 0));
-        assert!(!st.on_foreground_changed(351, false, false, true, true, false, false, false, 13_250, 0));
-        assert!(!st.on_foreground_changed(200, false, true, false, true, false, false, false, 13_450, 0));
+        // 5. Chained bridges do NOT refresh bridge_started_ms and expire strictly from first bridge entry.
+        assert!(!st.on_foreground_changed(300, true, false, false, true, false, false, false, 640_000, 0));
+        assert!(!st.on_foreground_changed(350, false, false, true, true, false, false, false, 641_000, 0));
+        assert!(!st.on_foreground_changed(351, false, false, true, true, false, false, false, 641_250, 0));
+        assert!(!st.on_foreground_changed(200, false, true, false, true, false, false, false, 641_450, 0));
 
-        // 5. Returning from bridge directly back to an elevated window clears prev_was_shell_bridge.
-        assert!(!st.on_foreground_changed(300, true, false, false, true, false, false, false, 14_000, 0));
-        assert!(!st.on_foreground_changed(350, false, false, true, true, false, false, false, 14_100, 0));
-        assert!(!st.on_foreground_changed(300, true, false, false, true, false, false, false, 14_200, 0));
+        // 6. Returning from bridge directly back to an elevated window clears prev_was_shell_bridge.
+        assert!(!st.on_foreground_changed(300, true, false, false, true, false, false, false, 650_000, 0));
+        assert!(!st.on_foreground_changed(350, false, false, true, true, false, false, false, 650_100, 0));
+        assert!(!st.on_foreground_changed(300, true, false, false, true, false, false, false, 650_200, 0));
         assert!(
-            st.on_foreground_changed(200, false, true, false, true, false, false, false, 20_000, 0),
+            st.on_foreground_changed(200, false, true, false, true, false, false, false, 660_000, 0),
             "returning to elevated window must clear shell-bridge flag"
         );
+
+        // 7. Stale out-of-order Alt+Tab EVENT_SYSTEM_FOREGROUND (XamlExplorerHostIslandWindow arriving
+        //    3ms AFTER HiBit is already live foreground) resolves back to live HiBit HWND!
+        assert_eq!(resolve_effective_foreground_hwnd(0x809D8, 0xD01B8), 0xD01B8);
+        assert_eq!(resolve_effective_foreground_hwnd(0xD01B8, 0xD01B8), 0xD01B8);
+        assert_eq!(resolve_effective_foreground_hwnd(0xD01B8, 0), 0xD01B8);
     }
 
     #[test]
