@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import json
 import os
 import re
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -707,9 +709,70 @@ def parse_release_event_payload(event_obj: dict[str, Any], default_repo: str = "
     }
 
 
+def build_sync_pr_signature(secret: str, timestamp: int, raw_body: str) -> str:
+    """Computes lowercase hex HMAC-SHA256(secret, `${timestamp}.${raw_body}`) matching Cloudflare Hub."""
+    sec = str(secret or "").strip()
+    if not sec:
+        raise ValueError("Missing FEISHU_APP_SECRET for Hub HMAC signing.")
+    msg = f"{int(timestamp)}.{raw_body}".encode("utf-8")
+    return hmac.new(sec.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+
+def open_sync_pr_via_hub(
+    *,
+    repo: str,
+    head: str,
+    base: str = "main",
+    title: str = "",
+    body: str = "",
+    hub_url: str = "https://feishu.2014288.xyz",
+    feishu_app_secret: str = "",
+    timeout: int = 15,
+    timestamp: int | None = None,
+) -> dict[str, Any]:
+    """Requests DeskPad Feishu Hub to open the version-sync PR via GitHub App (`deskpad-reviewer[bot]`).
+
+    Creating the PR with the installed GitHub App instead of `GITHUB_TOKEN` avoids GitHub Actions
+    `action_required` suppression so CI runs automatically on version-sync PRs.
+    """
+    endpoint = f"{str(hub_url or '').strip().rstrip('/')}/api/release/sync-pr"
+    if not endpoint.startswith("https://"):
+        raise ValueError(f"Invalid Hub URL for sync PR: {hub_url!r}")
+    ts = int(time.time()) if timestamp is None else int(timestamp)
+    payload = {
+        "repo": str(repo or "").strip(),
+        "head": str(head or "").strip(),
+        "base": str(base or "main").strip(),
+        "title": str(title or "").strip(),
+        "body": str(body or "").strip(),
+    }
+    raw_body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    sig = build_sync_pr_signature(feishu_app_secret, ts, raw_body)
+    req = urllib.request.Request(
+        endpoint,
+        data=raw_body.encode("utf-8"),
+        headers={
+            "Content-Type": "application/json; charset=utf-8",
+            "User-Agent": "DeskPad-Release-Bot/1.0",
+            "X-DeskPad-Timestamp": str(ts),
+            "X-DeskPad-Signature": sig,
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    if not isinstance(data, dict) or not data.get("ok"):
+        raise RuntimeError(f"Hub sync-pr failed: {data}")
+    return data
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="DeskPad automated release helper.")
-    parser.add_argument("--mode", choices=("plan", "notes", "notify", "notify-event"), required=True)
+    parser.add_argument(
+        "--mode",
+        choices=("plan", "notes", "notify", "notify-event", "open-sync-pr"),
+        required=True,
+    )
     parser.add_argument("--repo-root", type=Path, default=Path.cwd())
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", "LukeNcCode/DeskPad"))
     parser.add_argument("--version", default="", help="Optional manual version override (e.g. v4.11.0)")
@@ -726,6 +789,11 @@ def main() -> int:
     parser.add_argument("--triggered-by", default="")
     parser.add_argument("--failed", action="store_true")
     parser.add_argument("--error-detail", default="")
+    parser.add_argument("--head", default="")
+    parser.add_argument("--base", default="main")
+    parser.add_argument("--title", default="")
+    parser.add_argument("--body-file", type=Path, default=None)
+    parser.add_argument("--hub-url", default=os.environ.get("DESKPAD_HUB_URL", "https://feishu.2014288.xyz"))
     args = parser.parse_args()
 
     repo_root = args.repo_root.resolve()
@@ -827,6 +895,22 @@ def main() -> int:
             triggered_by=info["triggered_by"],
         )
         print(f"Sent Feishu notification for published Release {info['tag']}.")
+        return 0
+
+    if args.mode == "open-sync-pr":
+        body_text = args.body_file.read_text(encoding="utf-8") if args.body_file and args.body_file.is_file() else ""
+        secret = (os.environ.get("FEISHU_APP_SECRET") or "").strip()
+        res = open_sync_pr_via_hub(
+            repo=args.repo,
+            head=args.head,
+            base=args.base,
+            title=args.title,
+            body=body_text,
+            hub_url=args.hub_url,
+            feishu_app_secret=secret,
+        )
+        action_word = "Created" if res.get("created") else "Reused existing"
+        print(f"{action_word} version-sync PR via GitHub App: #{res.get('pr_number')} {res.get('html_url')}")
         return 0
 
     return 1
