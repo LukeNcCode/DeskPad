@@ -1,678 +1,404 @@
-<!doctype html>
-<html lang="zh-CN">
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>DeskPad — 为 Windows 11 打造的轻量原生桌面套件</title>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DeskPad — Windows 11 原生轻量桌面套件</title>
   <meta
     name="description"
-    content="纯 Rust 与 Direct3D 11 编写的 Windows 11 桌面套件：液态玻璃 Dock、全屏毛玻璃启动台、零堆污染 NTFS 全盘搜索、全能长截图贴图、剪贴板历史与极简桌面收纳。不注入 explorer.exe，完整安装包仅 3.2 MB。"
+    content="DeskPad 是一款用 Rust 与 Direct3D 11 编写的 Windows 11 原生桌面套件：液态玻璃 Dock、顶部状态栏、全屏启动台、NTFS 全盘搜索、滚轮长截图与剪贴板历史。零注入 explorer.exe，完整安装包仅 3.2 MB。"
   />
-  <meta name="theme-color" content="#f5f5f7" />
+  <meta name="theme-color" content="#fafafa" />
   <link rel="icon" href="assets/favicon.ico" />
   <link rel="apple-touch-icon" href="assets/deskpad-logo.png" />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
-  <!-- Sticky Apple-style Navigation -->
-  <header class="site-nav" id="siteNav">
-    <div class="nav-inner">
-      <a class="nav-brand" href="#top" aria-label="DeskPad 首页">
-        <img src="assets/deskpad-logo.png" alt="DeskPad" width="22" height="22" />
-        <span>DeskPad</span>
-      </a>
-      <nav class="nav-links" aria-label="主导航">
-        <a href="#experience">上手体验</a>
-        <a href="#vault">桌面分工</a>
-        <a href="#craft">液态玻璃与性能</a>
-        <a href="#tools">日常工具</a>
-        <a href="#faq">下载前须知</a>
+  <!-- Sticky Minimal Engineering Header -->
+  <header class="site-header">
+    <div class="rail header-inner">
+      <div class="header-left">
+        <a class="brand" href="#top">
+          <img src="assets/deskpad-logo.png" alt="DeskPad" width="20" height="20" />
+          <span class="brand-name">DeskPad</span>
+        </a>
+        <span class="ver-badge mono js-version-tag">v4.11.0</span>
+      </div>
+
+      <nav class="nav-links" aria-label="页面导航">
+        <a href="#modules">功能模块</a>
+        <a href="#compare">架构对比</a>
+        <a href="#shortcuts">常用操作</a>
+        <a href="#notes">下载须知</a>
       </nav>
-      <div class="nav-actions">
+
+      <div class="header-right">
+        <button type="button" class="icon-toggle mono" id="themeToggle" aria-label="切换明暗外观">深色</button>
+        <a class="nav-ext" href="https://github.com/LukeNcCode/DeskPad" target="_blank" rel="noopener noreferrer">GitHub</a>
         <a
-          class="nav-github"
-          href="https://github.com/LukeNcCode/DeskPad"
-          target="_blank"
-          rel="noopener noreferrer"
-        >GitHub</a>
-        <a
-          class="btn-pill btn-pill-sm js-download-link"
+          class="btn btn-primary btn-sm js-download-link"
           href="https://github.com/LukeNcCode/DeskPad/releases/download/v4.11.0/DeskPad-Setup-4.11.0.exe"
-        >下载 <span class="js-version-short">v4.11.0</span></a>
+        >下载安装包</a>
       </div>
     </div>
   </header>
 
-  <main id="top">
-    <!-- Chapter 1: Hero + Interactive Windows 11 DeskPad Stage -->
-    <section class="hero" id="experience">
-      <div class="container hero-copy">
-        <p class="eyebrow">
-          <span>Windows 11 原生桌面套件</span>
-          <span class="eyebrow-dot" aria-hidden="true"></span>
-          <span class="mono js-version-tag">v4.11.0</span>
+  <main id="top" class="page-frame">
+    <!-- Section 01: Editorial Engineering Hero -->
+    <section class="rail block hero-grid">
+      <div class="hero-main">
+        <p class="kicker mono">WINDOWS 11 x64 &nbsp;/&nbsp; RUST + DIRECT3D 11 &nbsp;/&nbsp; 免费开源</p>
+        <h1 class="hero-title">
+          把 Windows 11 桌面，<br />整理成顺手的样子。
+        </h1>
+        <p class="hero-lead">
+          液态玻璃 Dock、顶部状态栏、全屏启动台、NTFS 全盘搜索、滚轮长截图与剪贴板历史，全部做进同一个原生 Rust 程序。不往 <code>explorer.exe</code> 注入 DLL，不改系统文件，卸载时桌面与任务栏按原坐标无痕还原。
         </p>
-        <h1 class="hero-title">把 Windows 11 的桌面，<br />整理成顺手的样子。</h1>
-        <p class="hero-sub">
-          纯 Rust 与 Direct3D 11 编写。不注入资源管理器，不改系统文件。<br class="br-desktop" />
-          液态玻璃 Dock、启动台、全盘搜索、长截图与桌面收纳，装进一个 <span class="mono js-installer-size">3.2 MB</span> 的安装包。
-        </p>
-        <div class="hero-cta">
+
+        <div class="hero-actions">
           <a
-            class="btn-pill btn-pill-lg js-download-link"
+            class="btn btn-primary btn-lg js-download-link"
             href="https://github.com/LukeNcCode/DeskPad/releases/download/v4.11.0/DeskPad-Setup-4.11.0.exe"
           >
-            <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M10 3.5v9.5m0 0-3.5-3.5M10 13l3.5-3.5M4 16.5h12" />
+            <svg viewBox="0 0 18 18" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M9 2.5v9.5m0 0-3.5-3.5M9 12l3.5-3.5M3.5 15h11" />
             </svg>
-            <span>下载 Windows 11 安装包</span>
+            <span>下载 DeskPad <span class="mono js-version-short">v4.11.0</span></span>
+            <span class="btn-sub mono js-installer-size">3.2 MB</span>
           </a>
           <a
-            class="link-inline"
+            class="btn btn-outline btn-lg"
             href="https://github.com/LukeNcCode/DeskPad"
             target="_blank"
             rel="noopener noreferrer"
-          >
-            <span>在 GitHub 查看源码</span>
-            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M6 3.5 10.5 8 6 12.5" />
-            </svg>
-          </a>
-        </div>
-        <p class="hero-meta mono">
-          <span class="js-version-tag">v4.11.0</span>
-          <span>·</span>
-          <span class="js-installer-size">3.2 MB</span>
-          <span>·</span>
-          <span>Windows 11 x64</span>
-          <span>·</span>
-          <span>免费开源 · 零广告</span>
-        </p>
-      </div>
-
-      <!-- High-fidelity Interactive Desktop Stage -->
-      <div class="stage-shell">
-        <div class="desktop-frame" id="heroStage" data-theme="light" data-mode="dock">
-          <!-- Dual photographic wallpapers (crossfade cleanly on theme switch) -->
-          <div class="wallpaper wallpaper-light" aria-hidden="true"></div>
-          <div class="wallpaper wallpaper-dark" aria-hidden="true"></div>
-          <img class="real-shot-img" id="heroRealShot" alt="DeskPad Windows 11 真机实拍" hidden />
-
-          <!-- Simulated Top Menu Bar -->
-          <div class="sim-topbar" id="simTopbar">
-            <div class="topbar-left">
-              <button type="button" class="topbar-brand" id="topbarLaunchBtn" title="呼出启动台">
-                <img src="assets/deskpad-logo.png" alt="" width="14" height="14" />
-                <span>DeskPad</span>
-              </button>
-              <span class="topbar-item is-active" id="topbarAppLabel">桌面</span>
-              <span class="topbar-item">文件</span>
-              <span class="topbar-item">视图</span>
-            </div>
-            <div class="topbar-right">
-              <button type="button" class="topbar-pill" id="simThemeBtn" title="切换液态玻璃明暗主题">
-                <span class="dot-indicator"></span>
-                <span id="simThemeLabel">浅色玻璃</span>
-              </button>
-              <button type="button" class="topbar-icon-btn" data-popover="audio" aria-label="音量与输出设备">
-                <svg viewBox="0 0 18 18" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M3 7h3l4-3v10l-4-3H3V7Z" />
-                  <path d="M13 6.5a3.5 3.5 0 0 1 0 5" />
-                </svg>
-              </button>
-              <button type="button" class="topbar-icon-btn" data-popover="power" aria-label="电源方案">
-                <svg viewBox="0 0 20 18" width="16" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
-                  <rect x="2" y="5" width="13" height="8" rx="2" />
-                  <rect x="4" y="7" width="8" height="4" rx="0.8" fill="currentColor" stroke="none" />
-                  <path d="M17 7.5v3" />
-                </svg>
-              </button>
-              <button type="button" class="topbar-clock mono" data-popover="clock" id="simClock">20:30</button>
-            </div>
-          </div>
-
-          <!-- Interactive Topbar Popovers (Audio / Power / Clock) -->
-          <div class="sim-popover" id="popoverAudio" hidden>
-            <div class="pop-head">
-              <span>声音</span>
-              <span class="mono" id="volValue">68%</span>
-            </div>
-            <input type="range" min="0" max="100" value="68" id="volSlider" aria-label="音量滑块" />
-            <div class="pop-label">输出设备</div>
-            <div class="pop-list" id="audioDeviceList">
-              <button type="button" class="pop-row is-selected">扬声器 (Realtek Audio)</button>
-              <button type="button" class="pop-row">AirPods Pro — 蓝牙音频</button>
-              <button type="button" class="pop-row">外接显示器 HDMI Audio</button>
-            </div>
-          </div>
-
-          <div class="sim-popover" id="popoverPower" hidden>
-            <div class="pop-head">
-              <span>电源</span>
-              <span class="mono">86% · 剩余 5h 20m</span>
-            </div>
-            <div class="pop-label">Windows 电源方案</div>
-            <div class="pop-list" id="powerPlanList">
-              <button type="button" class="pop-row">节能模式</button>
-              <button type="button" class="pop-row is-selected">平衡（推荐）</button>
-              <button type="button" class="pop-row">高性能模式</button>
-            </div>
-          </div>
-
-          <div class="sim-popover" id="popoverClock" hidden>
-            <div class="pop-clock-big mono" id="popClockBig">20:30:12</div>
-            <div class="pop-clock-date" id="popClockDate">2026 年 12 月 30 日 · 星期三</div>
-            <div class="mini-cal" id="miniCalGrid"></div>
-          </div>
-
-          <!-- Clean Native Desktop Files (Stays on Desktop) -->
-          <div class="sim-desktop-files" aria-label="留在原生桌面的文档与文件夹">
-            <div class="desk-file">
-              <div class="desk-file-icon folder-icon" aria-hidden="true"></div>
-              <span>项目素材</span>
-            </div>
-            <div class="desk-file">
-              <div class="desk-file-icon doc-icon" aria-hidden="true">DOC</div>
-              <span>产品方案.docx</span>
-            </div>
-            <div class="desk-file">
-              <div class="desk-file-icon pdf-icon" aria-hidden="true">PDF</div>
-              <span>交付清单.pdf</span>
-            </div>
-          </div>
-
-          <!-- Mode 2: Fullscreen Launchpad Overlay -->
-          <div class="sim-launchpad" id="simLaunchpad" aria-hidden="true">
-            <div class="lp-inner">
-              <div class="lp-search-wrap">
-                <svg viewBox="0 0 18 18" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
-                  <circle cx="8" cy="8" r="5.5" />
-                  <path d="m12.5 12.5 3.2 3.2" />
-                </svg>
-                <input
-                  type="text"
-                  id="lpSearchInput"
-                  placeholder="试试输入 wx、vsc、qq 或中文搜索应用..."
-                  autocomplete="off"
-                />
-                <button type="button" class="lp-clear-btn" id="lpClearBtn" hidden>清空</button>
-              </div>
-              <div class="lp-grid" id="lpGrid"></div>
-              <div class="lp-footer">
-                <span class="lp-dots" aria-hidden="true"><i class="is-on"></i><i></i></span>
-                <button type="button" class="lp-close-hint" id="lpCloseBtn">点击空白处或按 Esc 返回桌面</button>
-              </div>
-            </div>
-          </div>
-
-          <!-- Mode 3: Spotlight NTFS Search Overlay -->
-          <div class="sim-spotlight" id="simSpotlight" aria-hidden="true">
-            <div class="sp-panel">
-              <div class="sp-input-row">
-                <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
-                  <circle cx="9" cy="9" r="6" />
-                  <path d="m13.8 13.8 3.6 3.6" />
-                </svg>
-                <input
-                  type="text"
-                  id="spSearchInput"
-                  placeholder="搜索本机文件或应用，试试输入 pdf、deskpad 或 wx..."
-                  autocomplete="off"
-                />
-                <span class="sp-latency mono" id="spLatency">0.1 ms</span>
-              </div>
-              <div class="sp-results" id="spResults"></div>
-              <div class="sp-foot mono">
-                <span>NTFS MFT 内存映射 · 关窗 3s 自动卸载</span>
-                <span>Alt + Space</span>
-              </div>
-            </div>
-          </div>
-
-          <!-- Tray Flyout Popover -->
-          <div class="sim-tray-flyout" id="simTrayFlyout" hidden>
-            <div class="tray-flyout-head">
-              <span>系统托盘</span>
-              <span class="mono">零注入透明代理</span>
-            </div>
-            <div class="tray-grid">
-              <div class="tray-cell"><span class="t-badge bg-green">微</span><small>微信</small></div>
-              <div class="tray-cell"><span class="t-badge bg-sky">Q</span><small>QQ</small></div>
-              <div class="tray-cell"><span class="t-badge bg-blue">C</span><small>Clash</small></div>
-              <div class="tray-cell"><span class="t-badge bg-amber">W</span><small>Wallpaper</small></div>
-              <div class="tray-cell"><span class="t-badge bg-slate">A</span><small>Argus</small></div>
-              <div class="tray-cell"><span class="t-badge bg-rose">P</span><small>PixPin</small></div>
-              <div class="tray-cell"><span class="t-badge bg-indigo">M</span><small>Motrix</small></div>
-              <div class="tray-cell"><span class="t-badge bg-teal">S</span><small>Steam</small></div>
-            </div>
-          </div>
-
-          <!-- Liquid Glass Dock with Real Gaussian Magnification -->
-          <div class="sim-dock-wrap">
-            <div class="sim-dock" id="simDock" role="toolbar" aria-label="DeskPad 液态玻璃 Dock 演示">
-              <button type="button" class="dock-item" data-tip="DeskPad 启动台 (Win)" data-action="launchpad">
-                <span class="dock-icon dock-icon-img"><img src="assets/deskpad-logo.png" alt="启动台" /></span>
-              </button>
-              <button type="button" class="dock-item" data-tip="文件资源管理器" data-action="focus" data-app="文件资源管理器">
-                <span class="dock-icon di-explorer"></span>
-                <span class="dock-dot"></span>
-              </button>
-              <button type="button" class="dock-item" data-tip="Chrome 浏览器" data-action="focus" data-app="Google Chrome">
-                <span class="dock-icon di-chrome"></span>
-                <span class="dock-dot"></span>
-              </button>
-              <button type="button" class="dock-item" data-tip="Visual Studio Code" data-action="focus" data-app="VS Code">
-                <span class="dock-icon di-vscode"></span>
-                <span class="dock-dot"></span>
-              </button>
-              <button type="button" class="dock-item" data-tip="微信" data-action="focus" data-app="微信">
-                <span class="dock-icon di-wechat"></span>
-                <span class="dock-dot"></span>
-              </button>
-              <button type="button" class="dock-item" data-tip="Windows 终端" data-action="focus" data-app="终端">
-                <span class="dock-icon di-term"></span>
-              </button>
-              <button type="button" class="dock-item" data-tip="网易云音乐" data-action="focus" data-app="网易云音乐">
-                <span class="dock-icon di-music"></span>
-              </button>
-              <span class="dock-sep" aria-hidden="true"></span>
-              <button type="button" class="dock-item" data-tip="全盘搜索 (Alt + Space)" data-action="spotlight">
-                <span class="dock-icon di-search"></span>
-              </button>
-              <button type="button" class="dock-item" data-tip="液态玻璃托盘" data-action="tray">
-                <span class="dock-icon di-tray"></span>
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <!-- Mediastorm-style Clean Scene Control Strip -->
-        <div class="stage-bar">
-          <div class="seg-control" role="tablist" aria-label="演示模式切换">
-            <button type="button" class="seg-btn is-active" data-stage-mode="dock" role="tab" aria-selected="true">01 液态玻璃 Dock</button>
-            <button type="button" class="seg-btn" data-stage-mode="launchpad" role="tab" aria-selected="false">02 全屏启动台</button>
-            <button type="button" class="seg-btn" data-stage-mode="spotlight" role="tab" aria-selected="false">03 全盘搜索</button>
-            <button type="button" class="seg-btn" data-stage-mode="realshot" id="realShotTab" role="tab" aria-selected="false" hidden>真机实拍</button>
-          </div>
-          <p class="stage-hint" id="stageHint">把鼠标移到底部 Dock 体验放大手感，或点击右上角切换黑曜石暗色玻璃。</p>
-        </div>
-      </div>
-    </section>
-
-    <!-- Chapter 2: Before / After Split Curtain — Desktop App Vault -->
-    <section class="section section-white" id="vault">
-      <div class="container">
-        <div class="section-head">
-          <p class="chapter-num mono">01 / 桌面分工</p>
-          <h2 class="section-title">桌面留给文件，<br />软件放进启动台。</h2>
-          <p class="section-lead">
-            很多人不用桌面整理工具，是怕把桌面的 Word、PPT 和项目文件夹也一并藏起来，微信发文件还得满电脑找。DeskPad 只收纳应用快捷方式，你的真实文档、文件夹和回收站永远留在原生 Windows 桌面。
-          </p>
-        </div>
-
-        <div class="compare-wrap">
-          <div class="compare-stage" id="compareStage">
-            <!-- AFTER (Clean Desktop, bottom layer) -->
-            <div class="compare-pane compare-after">
-              <span class="compare-tag compare-tag-right mono">整理后 · 文件原地保留</span>
-              <div class="cmp-clean-files">
-                <div class="cmp-item"><i class="cmp-ico f-folder"></i><span>项目素材</span></div>
-                <div class="cmp-item"><i class="cmp-ico f-doc">W</i><span>周报.docx</span></div>
-                <div class="cmp-item"><i class="cmp-ico f-pdf">P</i><span>合同.pdf</span></div>
-              </div>
-              <div class="cmp-dock-mini" aria-hidden="true">
-                <img src="assets/deskpad-logo.png" alt="" width="22" height="22" />
-                <span class="mini-sq c1"></span>
-                <span class="mini-sq c2"></span>
-                <span class="mini-sq c3"></span>
-                <span class="mini-sq c4"></span>
-                <span class="mini-sq c5"></span>
-              </div>
-            </div>
-
-            <!-- BEFORE (Cluttered Desktop, clipped top layer) -->
-            <div class="compare-pane compare-before" id="compareBefore">
-              <span class="compare-tag compare-tag-left mono">整理前 · 快捷方式混作一团</span>
-              <div class="cmp-mess-grid">
-                <div class="cmp-item"><i class="cmp-ico f-app a1">W</i><span>微信</span></div>
-                <div class="cmp-item"><i class="cmp-ico f-app a2">Q</i><span>QQ</span></div>
-                <div class="cmp-item"><i class="cmp-ico f-folder"></i><span>项目素材</span></div>
-                <div class="cmp-item"><i class="cmp-ico f-app a3">C</i><span>Chrome</span></div>
-                <div class="cmp-item"><i class="cmp-ico f-app a4">S</i><span>Steam</span></div>
-                <div class="cmp-item"><i class="cmp-ico f-doc">W</i><span>周报.docx</span></div>
-                <div class="cmp-item"><i class="cmp-ico f-app a5">V</i><span>VS Code</span></div>
-                <div class="cmp-item"><i class="cmp-ico f-app a6">P</i><span>Photoshop</span></div>
-                <div class="cmp-item"><i class="cmp-ico f-app a7">N</i><span>网易云</span></div>
-                <div class="cmp-item"><i class="cmp-ico f-pdf">P</i><span>合同.pdf</span></div>
-                <div class="cmp-item"><i class="cmp-ico f-app a8">F</i><span>剪映</span></div>
-                <div class="cmp-item"><i class="cmp-ico f-app a9">D</i><span>Discord</span></div>
-                <div class="cmp-item"><i class="cmp-ico f-app a10">E</i><span>Edge</span></div>
-                <div class="cmp-item"><i class="cmp-ico f-app a11">O</i><span>OBS</span></div>
-                <div class="cmp-item"><i class="cmp-ico f-app a12">B</i><span>Blender</span></div>
-              </div>
-              <div class="cmp-win-taskbar" aria-hidden="true">
-                <span class="tb-win"></span>
-                <span class="tb-search">搜索</span>
-                <span class="tb-sq"></span>
-                <span class="tb-sq"></span>
-                <span class="tb-sq"></span>
-              </div>
-            </div>
-
-            <!-- Draggable Divider Handle -->
-            <div class="compare-divider" id="compareDivider" role="slider" tabindex="0" aria-label="拖动对比整理前后桌面" aria-valuemin="8" aria-valuemax="92" aria-valuenow="46">
-              <span class="compare-knob" aria-hidden="true">
-                <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M7 6 3 10l4 4M13 6l4 4-4 4" />
-                </svg>
-              </span>
-            </div>
-          </div>
-          <p class="compare-caption">左右拖动中线对比。原生桌面和整理桌面各自保存图标坐标，笔记本接外接显示器也不会乱序。</p>
-        </div>
-
-        <div class="spec-strip-3">
-          <div class="spec-col">
-            <h3>只收应用，不动文件</h3>
-            <p>自动筛选应用快捷方式收进启动台；文件夹快捷方式、文档和回收站原样留着，微信拖文件、浏览器传附件零变化。</p>
-          </div>
-          <div class="spec-col">
-            <h3>新装软件自动归位</h3>
-            <p>以后安装新软件往桌面丢快捷方式，DeskPad 会自动帮你收进启动台，不用隔三差五重新手动收拾。</p>
-          </div>
-          <div class="spec-col">
-            <h3>多显示器布局隔离</h3>
-            <p>单屏、外接副屏、双屏各自记录独立图标位置。桌面右键点「还原桌面应用图标」，随时按原坐标一格不差放回。</p>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- Chapter 3: Cinema Dark Room — Liquid Glass Shader & Rust D3D11 Performance -->
-    <section class="section section-dark" id="craft">
-      <div class="container">
-        <div class="section-head section-head-dark">
-          <p class="chapter-num mono">02 / 渲染与性能</p>
-          <h2 class="section-title">好看这件事，<br />不该拿后台卡顿来换。</h2>
-          <p class="section-lead">
-            Electron 套壳动辄吃几百兆内存，往 explorer.exe 里注入 DLL 一遇 Windows 更新就容易闪退。DeskPad 用 Rust 直接调 Direct3D 11、DirectComposition 和系统原生接口，把每兆内存和每帧动效都算明白。
-          </p>
-        </div>
-
-        <!-- Mediastorm-style Measured Specs Band -->
-        <div class="metrics-grid">
-          <div class="metric-cell">
-            <div class="metric-num mono js-installer-size">3.2 MB</div>
-            <div class="metric-label">完整安装包</div>
-            <p class="metric-desc">不含任何浏览器内核，装完点两下就能直接用。</p>
-          </div>
-          <div class="metric-cell">
-            <div class="metric-num mono">0 注入</div>
-            <div class="metric-label">不碰 explorer.exe</div>
-            <p class="metric-desc">不改系统文件，不挂勾子进资源管理器，卸载无痕还原。</p>
-          </div>
-          <div class="metric-cell">
-            <div class="metric-num mono">0% GPU</div>
-            <div class="metric-label">隐藏后释放显存</div>
-            <p class="metric-desc">Dock 收起自动停掉采集会话，全屏游戏自动静音让路。</p>
-          </div>
-          <div class="metric-cell">
-            <div class="metric-num mono">0.1 ms</div>
-            <div class="metric-label">NTFS 内存映射搜索</div>
-            <p class="metric-desc">搜索框关闭 3 秒自动卸载映射，常驻内存零膨胀。</p>
-          </div>
-        </div>
-
-        <!-- 21:9 Cinema Optical Glass Inspector -->
-        <div class="cinema-card">
-          <div class="cinema-viewport" id="glassViewport" data-glass="dark" style="--light-angle: 132deg;">
-            <div class="cinema-bg cinema-bg-dark"></div>
-            <div class="cinema-bg cinema-bg-light"></div>
-            <div class="cinema-glass-slab" id="glassSlab">
-              <div class="slab-rim" aria-hidden="true"></div>
-              <div class="slab-content">
-                <span class="slab-tag mono" id="glassModeTag">OBSIDIAN DARK · HLSL D3D11</span>
-                <div class="slab-icons">
-                  <span class="slab-ico"><img src="assets/deskpad-logo.png" alt="" /></span>
-                  <span class="slab-ico di-explorer"></span>
-                  <span class="slab-ico di-chrome"></span>
-                  <span class="slab-ico di-vscode"></span>
-                  <span class="slab-ico di-wechat"></span>
-                  <span class="slab-ico di-term"></span>
-                </div>
-              </div>
-            </div>
-            <div class="cinema-hud mono">
-              <span>16px 边缘折射</span>
-              <span>·</span>
-              <span>1.5px 菲涅尔高光</span>
-              <span>·</span>
-              <span>全屏防误触 0.36s</span>
-            </div>
-          </div>
-          <div class="cinema-controls">
-            <div class="glass-switch" role="group" aria-label="液态玻璃材质切换">
-              <button type="button" class="gsw-btn" data-glass-mode="light">浅色晶体玻璃</button>
-              <button type="button" class="gsw-btn is-active" data-glass-mode="dark">黑曜石暗色玻璃</button>
-            </div>
-            <label class="angle-control">
-              <span class="mono">高光入射角 <strong id="angleVal">132°</strong></span>
-              <input type="range" min="40" max="220" value="132" id="angleSlider" />
-            </label>
-          </div>
-        </div>
-
-        <div class="spec-strip-3 spec-strip-dark">
-          <div class="spec-col">
-            <h3>深色壁纸不发灰</h3>
-            <p>自己写的 HLSL 着色器，压掉深色壁纸下普通亚克力发白发雾的观感，黑曜石暗色主题夜间也不刺眼。</p>
-          </div>
-          <div class="spec-col">
-            <h3>全屏看片绝不误触</h3>
-            <p>普通窗口 65ms 触底即出；B 站或播放器全屏时必须底边停顿 0.36 秒或二次下推才呼出，拉进度条不打断画面。</p>
-          </div>
-          <div class="spec-col">
-            <h3>管理员窗口也能接住 Win 键</h3>
-            <p>焦点在任务管理器、管理员终端或 Argus 上时，同样能自动接管 Win 键呼出启动台，全套 Win 组合键照常保留。</p>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- Chapter 4: Everyday Tools Apple-style Bento Gallery -->
-    <section class="section section-tint" id="tools">
-      <div class="container">
-        <div class="section-head">
-          <p class="chapter-num mono">03 / 日常工具</p>
-          <h2 class="section-title">每天用得到的，<br />顺手做好。</h2>
-          <p class="section-lead">
-            截图、长图、贴图、剪贴板和全盘找文件都是每天要按几十次的操作，没必要再为此开四五个常驻托盘软件。
-          </p>
-        </div>
-
-        <div class="bento-grid">
-          <!-- Bento 1: Screenshot + Long Capture + Pin (Wide) -->
-          <article class="bento-card bento-wide">
-            <div class="bento-text">
-              <p class="bento-kicker mono">截图 · 长图 · 贴图</p>
-              <h3>多屏秒截，滚轮长图，顺手贴在屏幕上。</h3>
-              <p>
-                全虚拟屏无闪冻结选框，严格按顶层窗口吸附，带 11×11 放大镜取色（按 C 复制 HEX）。按 L 可自动或手动滚动拼长图，内置顶栏/底栏去重；截完直接贴在屏幕上置顶参考。
-              </p>
-            </div>
-            <div class="bento-demo capture-demo" id="captureDemo">
-              <div class="cap-canvas" id="capCanvas" title="移动鼠标体验 11×11 取色放大镜，点击复制 HEX">
-                <div class="cap-sample-ui">
-                  <div class="cap-bar"><span></span><span></span><span></span></div>
-                  <div class="cap-hero-block"></div>
-                  <div class="cap-rows">
-                    <div class="cap-row r1"></div>
-                    <div class="cap-row r2"></div>
-                    <div class="cap-row r3"></div>
-                  </div>
-                </div>
-                <div class="cap-loupe" id="capLoupe" aria-hidden="true">
-                  <div class="loupe-swatch" id="loupeSwatch"></div>
-                  <div class="loupe-meta mono">
-                    <span id="loupeHex">#2E6BE6</span>
-                    <small>点击复制</small>
-                  </div>
-                </div>
-              </div>
-              <div class="cap-pin-stage">
-                <div class="cap-pin-card" id="capPinCard">
-                  <div class="cap-pin-head">
-                    <span class="mono">悬浮贴图 · 置顶</span>
-                    <span class="mono" id="pinOpacityText">92%</span>
-                  </div>
-                  <div class="cap-pin-body">
-                    <code>Alt + 滚轮</code> 调透明度 · <code>双击</code> 关闭
-                  </div>
-                </div>
-                <input type="range" min="35" max="100" value="92" id="pinOpacitySlider" aria-label="模拟贴图透明度" />
-              </div>
-            </div>
-          </article>
-
-          <!-- Bento 2: Liquid Glass Clipboard History -->
-          <article class="bento-card">
-            <div class="bento-text">
-              <p class="bento-kicker mono">剪贴板历史</p>
-              <h3>复制过的字和图，随时搜回来。</h3>
-              <p>
-                内核消息监听，待机零轮询；自动跳过密码管理器和隐私剪贴板格式。支持拼音搜记录、收藏永不过期、图片一键贴图。
-              </p>
-            </div>
-            <div class="bento-demo clip-demo">
-              <div class="clip-tabs" role="tablist">
-                <button type="button" class="clip-tab is-active" data-clip-filter="all">全部</button>
-                <button type="button" class="clip-tab" data-clip-filter="text">文本</button>
-                <button type="button" class="clip-tab" data-clip-filter="image">图片</button>
-                <button type="button" class="clip-tab" data-clip-filter="pin">收藏</button>
-              </div>
-              <div class="clip-list" id="clipList"></div>
-            </div>
-          </article>
-
-          <!-- Bento 3: Zero-dependency NTFS Spotlight -->
-          <article class="bento-card">
-            <div class="bento-text">
-              <p class="bento-kicker mono">全盘搜索 · Alt + Space</p>
-              <h3>不用装 Everything，照样秒搜全盘。</h3>
-              <p>
-                直接读 NTFS MFT 与 USN 增量日志，支持多词交集和后缀筛选（例如 <code>*.pdf</code>）。独立短命子进程建库，用完 3 秒自动卸载内存映射。
-              </p>
-            </div>
-            <div class="bento-demo ntfs-demo">
-              <div class="ntfs-line">
-                <span class="mono">索引方式</span>
-                <strong>FSCTL_ENUM_USN_DATA</strong>
-              </div>
-              <div class="ntfs-line">
-                <span class="mono">增量更新</span>
-                <strong>USN Journal 实时感知</strong>
-              </div>
-              <div class="ntfs-line">
-                <span class="mono">呼出响应</span>
-                <strong class="mono">~0.1 ms 只读 mmap</strong>
-              </div>
-              <div class="ntfs-line">
-                <span class="mono">空闲常驻</span>
-                <strong class="mono">0 MB 私有内存增量</strong>
-              </div>
-            </div>
-          </article>
-
-          <!-- Bento 4: Native Tray Proxy & System Popovers -->
-          <article class="bento-card bento-wide">
-            <div class="bento-text">
-              <p class="bento-kicker mono">透明系统托盘 · 状态弹窗</p>
-              <h3>藏掉原生任务栏，托盘和设备切换照样顺手。</h3>
-              <p>
-                通过透明转发代理接管微信、QQ、Clash、Wallpaper Engine 等托盘图标，常用图标可一键钉到 Dock 状态栏；音量弹窗支持直接切换音频输出设备，电源弹窗直接读取并切换本机 Windows 电源方案。
-              </p>
-            </div>
-            <div class="bento-demo status-demo">
-              <div class="status-pill-row">
-                <span class="st-chip">微信 / QQ 实时动态图标</span>
-                <span class="st-chip">右键原版菜单全保留</span>
-                <span class="st-chip">一键切耳机 / 扬声器</span>
-                <span class="st-chip">一键切本机电源方案</span>
-                <span class="st-chip">实时秒级时钟与翻月日历</span>
-                <span class="st-chip">退出无痕恢复系统任务栏</span>
-              </div>
-            </div>
-          </article>
-        </div>
-      </div>
-    </section>
-
-    <!-- Chapter 5: Honest Pre-Download Notes (Zero Fluff FAQ) -->
-    <section class="section section-white" id="faq">
-      <div class="container">
-        <div class="section-head">
-          <p class="chapter-num mono">04 / 下载之前</p>
-          <h2 class="section-title">几件先说清楚的事。</h2>
-          <p class="section-lead">
-            把边界和限制写在前面，省得你装完才发现不合预期。
-          </p>
-        </div>
-
-        <div class="faq-grid">
-          <div class="faq-item">
-            <h3>只支持 Windows 11</h3>
-            <p>DeskPad 依赖 Windows 11 的 DirectComposition 合成、新版一级右键菜单和桌面接口，暂不支持 Windows 10 或更早系统。</p>
-          </div>
-          <div class="faq-item">
-            <h3>卸载干不干净？</h3>
-            <p>直接在 Windows「设置 → 应用」里正常卸载即可。卸载程序会自动恢复原生任务栏、把收纳进启动台的软件按原坐标放回桌面，并清理注册项。</p>
-          </div>
-          <div class="faq-item">
-            <h3>打游戏会误触或触发反作弊吗？</h3>
-            <p>不会。程序零进程注入、不装内核驱动；自动识别 Steam、Epic 等全屏 3D 游戏，进入游戏后 Win 键接管和底部 Dock 都会自动静音让路。</p>
-          </div>
-          <div class="faq-item">
-            <h3>免费开源吗？有没有广告或统计？</h3>
-            <p>完全免费开源，源码全部公开在 GitHub，安装包由 GitHub Actions 公开透明编译。没有账号登录、没有广告弹窗，也没有联网遥测。</p>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- Chapter 6: Cinema Finale Download CTA -->
-    <section class="section section-finale" id="download">
-      <div class="container finale-inner">
-        <img class="finale-logo" src="assets/deskpad-logo.png" alt="DeskPad 图标" width="68" height="68" />
-        <h2 class="finale-title">装上试试看。</h2>
-        <p class="finale-sub">
-          <span class="mono js-installer-size">3.2 MB</span>，点两下就能用。不顺手随时一键还原。
-        </p>
-        <div class="finale-cta">
+          >查看源码 ↗</a>
           <a
-            class="btn-pill btn-pill-white btn-pill-lg js-download-link"
-            href="https://github.com/LukeNcCode/DeskPad/releases/download/v4.11.0/DeskPad-Setup-4.11.0.exe"
-          >下载 DeskPad <span class="js-version-short">v4.11.0</span>（Windows 11）</a>
-          <a
-            class="link-inline link-inline-dark js-release-link"
+            class="text-link js-release-link"
             href="https://github.com/LukeNcCode/DeskPad/releases/latest"
             target="_blank"
             rel="noopener noreferrer"
-          >
-            <span>查看完整更新日志</span>
-            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M6 3.5 10.5 8 6 12.5" />
-            </svg>
-          </a>
+          >更新日志</a>
         </div>
+      </div>
+
+      <aside class="hero-spec" aria-label="发行规格">
+        <div class="spec-head mono">
+          <span>BUILD SPEC</span>
+          <span class="status-dot"><i></i>RELEASE</span>
+        </div>
+        <dl class="spec-list">
+          <div class="spec-row">
+            <dt class="mono">当前版本</dt>
+            <dd class="mono js-version-tag">v4.11.0</dd>
+          </div>
+          <div class="spec-row">
+            <dt class="mono">安装包体积</dt>
+            <dd class="mono js-installer-size">3.2 MB</dd>
+          </div>
+          <div class="spec-row">
+            <dt class="mono">渲染管线</dt>
+            <dd class="mono">D3D11 + DComp + HLSL</dd>
+          </div>
+          <div class="spec-row">
+            <dt class="mono">进程注入</dt>
+            <dd class="mono val-good">0（独立进程运行）</dd>
+          </div>
+          <div class="spec-row">
+            <dt class="mono">系统要求</dt>
+            <dd class="mono">Windows 11 x64</dd>
+          </div>
+          <div class="spec-row">
+            <dt class="mono">构建来源</dt>
+            <dd class="mono">GitHub Actions 公开编译</dd>
+          </div>
+        </dl>
+      </aside>
+    </section>
+
+    <!-- Optional Real Windows 11 Screenshot / Video Showcase (Hidden automatically until media/manifest.json has items) -->
+    <section class="rail block media-section" id="mediaShowcase" hidden>
+      <div class="media-bar">
+        <span class="sec-kicker mono">REAL CAPTURE · WINDOWS 11 实机画面</span>
+        <div class="media-tabs" id="mediaTabs" role="tablist"></div>
+      </div>
+      <div class="media-viewport" id="mediaViewport"></div>
+      <p class="media-caption" id="mediaCaption"></p>
+    </section>
+
+    <!-- Section 02: Measured Telemetry Strip -->
+    <section class="rail block metrics-strip" aria-label="核心工程指标">
+      <div class="metric-box">
+        <div class="metric-val mono js-installer-size">3.2 MB</div>
+        <div class="metric-name">完整安装包</div>
+        <p class="metric-note">不含浏览器内核或额外运行时，双击安装完直接可用。</p>
+      </div>
+      <div class="metric-box">
+        <div class="metric-val mono">0 注入</div>
+        <div class="metric-name">不碰 explorer.exe</div>
+        <p class="metric-note">不挂系统钩子、不改系统 DLL，Windows 更新不会引发桌面闪退。</p>
+      </div>
+      <div class="metric-box">
+        <div class="metric-val mono">0% GPU</div>
+        <div class="metric-name">隐藏即释放采集</div>
+        <p class="metric-note">Dock 收起自动停掉 Desktop Duplication；全屏游戏自动静音让路。</p>
+      </div>
+      <div class="metric-box">
+        <div class="metric-val mono">0.1 ms</div>
+        <div class="metric-name">NTFS 内存映射搜索</div>
+        <p class="metric-note">短命子进程建库，搜索窗关闭 3 秒自动卸载映射，常驻内存零膨胀。</p>
+      </div>
+    </section>
+
+    <!-- Section 03: Six Core Modules (2x3 Architectural Grid) -->
+    <section class="rail block" id="modules">
+      <div class="sec-head">
+        <p class="sec-kicker mono">01 / 核心模块</p>
+        <h2 class="sec-title">六个每天高频用到的能力，装进同一个轻量进程。</h2>
+        <p class="sec-desc">不用为了 Dock、状态栏、全盘搜索、长截图和剪贴板分别常驻五六个后台托盘软件。</p>
+      </div>
+
+      <div class="module-grid">
+        <article class="mod-cell">
+          <div class="mod-top">
+            <span class="mod-idx mono">01</span>
+            <span class="mod-tag mono">D3D11 + HLSL</span>
+          </div>
+          <h3>液态玻璃 Dock（晶体透明 / 黑曜石暗色）</h3>
+          <p>
+            固定应用、未固定运行区与资源管理器/回收站分区排布，支持拖拽排序与图标大小调节。普通窗口 65ms 触底即出；全屏看视频时需停顿 0.36 秒或二次下推才呼出，拉进度条绝不误触。
+          </p>
+          <div class="mod-meta mono">16.5px 曲边折射 · 5 通道色散 · gamma 1.80 黑曜石暗色</div>
+        </article>
+
+        <article class="mod-cell">
+          <div class="mod-top">
+            <span class="mod-idx mono">02</span>
+            <span class="mod-tag mono">DESKTOP VAULT</span>
+          </div>
+          <h3>桌面分工：只收应用，不动文件</h3>
+          <p>
+            只把应用快捷方式收纳进启动台，Word、PDF、项目文件夹和回收站永远留在原生 Windows 桌面，拖文件发消息习惯零变化。多显示器各自保存图标坐标，右键随时一键还原。
+          </p>
+          <div class="mod-meta mono">新装软件自动归位 · 外接屏布局隔离 · 一键原位还原</div>
+        </article>
+
+        <article class="mod-cell">
+          <div class="mod-top">
+            <span class="mod-idx mono">03</span>
+            <span class="mod-tag mono">TOPBAR + TRAY PROXY</span>
+          </div>
+          <h3>顶部状态栏与透明系统托盘</h3>
+          <p>
+            左显前台应用与 CPU / 内存 / GPU 实时负载条，居中显示网易云 / QQ 音乐歌词，右侧接管微信、QQ、Clash 等系统托盘并同步未读红点，常用图标可一键置顶到顶栏。
+          </p>
+          <div class="mod-meta mono">SMTC 歌词 · 外接屏 DDC/CI 亮度 · 音频输出与电源方案直切</div>
+        </article>
+
+        <article class="mod-cell">
+          <div class="mod-top">
+            <span class="mod-idx mono">04</span>
+            <span class="mod-tag mono">LAUNCHPAD</span>
+          </div>
+          <h3>全屏毛玻璃启动台</h3>
+          <p>
+            单按 <code>Win</code> 键直接呼出（即使焦点在任务管理器、管理员终端等高权限窗口上也能稳定接管），所有 <code>Win+E / Win+D / Win+V</code> 组合键完整保留。支持拼音首字母、文件夹归类与分页滑屏。
+          </p>
+          <div class="mod-meta mono">DirectComposition 硬件缩放 · 拼音首字母过滤 · 文件夹归组</div>
+        </article>
+
+        <article class="mod-cell">
+          <div class="mod-top">
+            <span class="mod-idx mono">05</span>
+            <span class="mod-tag mono">NTFS MFT + USN</span>
+          </div>
+          <h3>免依赖 NTFS 全盘秒搜</h3>
+          <p>
+            不用额外安装 Everything。直接读取 NTFS 主文件表与 USN 增量日志，支持多词交集、后缀过滤（如 <code>*.pdf</code>）、实时算式求值（如 <code>2560*1440</code>）与系统快捷指令。
+          </p>
+          <div class="mod-meta mono">FSCTL_ENUM_USN_DATA · 只读 mmap · 关窗 3s 自动卸载</div>
+        </article>
+
+        <article class="mod-cell">
+          <div class="mod-top">
+            <span class="mod-idx mono">06</span>
+            <span class="mod-tag mono">CAPTURE + CLIPBOARD</span>
+          </div>
+          <h3>多屏截图、滚轮长图与剪贴板历史</h3>
+          <p>
+            全虚拟屏无闪冻结选框，严格按顶层窗口吸附，自带 13×9 像素放大镜取色、滚轮拼长图（自动去重顶栏/底栏）与可调透明度置顶贴图。剪贴板历史采用内核消息监听，自动跳过密码管理器并加密落盘。
+          </p>
+          <div class="mod-meta mono">13×9 像素放大镜 · 自动/手动长图 · Windows DPAPI 加密归档</div>
+        </article>
+      </div>
+    </section>
+
+    <!-- Section 04: Honest Architecture Comparison Table -->
+    <section class="rail block" id="compare">
+      <div class="sec-head">
+        <p class="sec-kicker mono">02 / 架构对比</p>
+        <h2 class="sec-title">为什么坚持用 Rust 原生重写，而不是套壳或改壳。</h2>
+        <p class="sec-desc">同类桌面美化工具常见的两个问题：要么内存越用越大，要么系统更新后把资源管理器搞崩。</p>
+      </div>
+
+      <div class="table-wrap">
+        <table class="spec-table">
+          <thead>
+            <tr>
+              <th>对比项</th>
+              <th>Electron / WebView 套壳</th>
+              <th>注入 explorer.exe 改壳</th>
+              <th class="col-dp">DeskPad（原生 Rust + D3D11）</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td class="row-label">完整安装包体积</td>
+              <td class="mono">80 – 200 MB</td>
+              <td class="mono">5 – 30 MB</td>
+              <td class="col-dp mono js-installer-size">3.2 MB</td>
+            </tr>
+            <tr>
+              <td class="row-label">隐藏/空闲资源占用</td>
+              <td>浏览器内核常驻，动辄数百 MB</td>
+              <td>绑定资源管理器进程生命周期</td>
+              <td class="col-dp">收起停采集、0% GPU；搜索映射 3s 自动卸载</td>
+            </tr>
+            <tr>
+              <td class="row-label">Windows 更新稳定性</td>
+              <td>一般不受影响</td>
+              <td>系统补丁改动内部符号易崩溃</td>
+              <td class="col-dp">零 DLL 注入，不修改任何系统文件</td>
+            </tr>
+            <tr>
+              <td class="row-label">全屏游戏与反作弊</td>
+              <td>偶发弹窗抢焦点或掉帧</td>
+              <td>部分反作弊对系统壳注入敏感</td>
+              <td class="col-dp">零注入、无内核驱动；全屏 3D 游戏自动静音让路</td>
+            </tr>
+            <tr>
+              <td class="row-label">桌面文件与卸载还原</td>
+              <td>常见把文件一起藏起</td>
+              <td>残余注册表或任务栏异常风险</td>
+              <td class="col-dp">文档永留原生桌面；卸载自动恢复任务栏与原图标坐标</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Section 05: Keyboard Shortcuts & Everyday Controls -->
+    <section class="rail block" id="shortcuts">
+      <div class="sec-head">
+        <p class="sec-kicker mono">03 / 常用快捷键与操作</p>
+        <h2 class="sec-title">上手只需要记住这几个按键。</h2>
+        <p class="sec-desc">所有快捷键都尽量沿用 Windows 原生直觉，组合键冲突全部避开。</p>
+      </div>
+
+      <div class="keys-grid">
+        <div class="key-row">
+          <div class="key-caps"><kbd>Win</kbd></div>
+          <div class="key-info">
+            <strong>呼出 / 关闭全屏启动台</strong>
+            <span>单按生效；<code>Win + E / D / L / Shift + S</code> 等系统组合键照常保留</span>
+          </div>
+        </div>
+        <div class="key-row">
+          <div class="key-caps"><kbd>Alt</kbd> + <kbd>Space</kbd></div>
+          <div class="key-info">
+            <strong>呼出全盘搜索框</strong>
+            <span>搜本机 NTFS 文件、搜应用、算式求值或执行系统指令</span>
+          </div>
+        </div>
+        <div class="key-row">
+          <div class="key-caps"><kbd>C</kbd> / <kbd>L</kbd></div>
+          <div class="key-info">
+            <strong>截图取色复制 / 进入长截图</strong>
+            <span>截图选区中按 C 复制当前像素 HEX；按 L 开始滚轮自动或手动拼长图</span>
+          </div>
+        </div>
+        <div class="key-row">
+          <div class="key-caps"><kbd>Alt</kbd> + <kbd>滚轮</kbd></div>
+          <div class="key-info">
+            <strong>调节悬浮贴图透明度</strong>
+            <span>把参考图贴在屏幕上对照写代码或改图，双击贴图即可关闭</span>
+          </div>
+        </div>
+        <div class="key-row">
+          <div class="key-caps"><kbd>Ctrl</kbd> + <kbd>Enter</kbd></div>
+          <div class="key-info">
+            <strong>搜索结果直接定位所在文件夹</strong>
+            <span>全盘搜索选中文件后，直接回车打开文件，Ctrl + 回车定位目录</span>
+          </div>
+        </div>
+        <div class="key-row">
+          <div class="key-caps"><kbd>桌面右键</kbd></div>
+          <div class="key-info">
+            <strong>一键还原桌面应用图标</strong>
+            <span>随时按收纳前记录的坐标把快捷方式放回桌面，双屏布局互不干扰</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 06: Honest Pre-Download Notes -->
+    <section class="rail block" id="notes">
+      <div class="sec-head">
+        <p class="sec-kicker mono">04 / 下载之前</p>
+        <h2 class="sec-title">四件先说清楚的事。</h2>
+        <p class="sec-desc">把适用边界写在前面，免得装完才发现不合预期。</p>
+      </div>
+
+      <div class="notes-grid">
+        <div class="note-item">
+          <h3>仅支持 Windows 11（64 位）</h3>
+          <p>依赖 Windows 11 的 DirectComposition 合成、一级桌面右键菜单与现代系统接口，不支持 Windows 10 或更早版本。</p>
+        </div>
+        <div class="note-item">
+          <h3>卸载会不会留垃圾或把任务栏搞没？</h3>
+          <p>不会。在 Windows「设置 → 应用」正常卸载即可，卸载程序会自动恢复原生任务栏、把收纳的应用快捷方式按原坐标放回桌面，并清理开机项与注册表。</p>
+        </div>
+        <div class="note-item">
+          <h3>打游戏会不会误触 Dock 或触发反作弊？</h3>
+          <p>不会。程序没有进程注入、也没有内核驱动；识别到 Steam / Epic 等全屏 3D 游戏后，Win 键接管和底部 Dock 都会自动静音退让。</p>
+        </div>
+        <div class="note-item">
+          <h3>真的免费开源吗？有没有广告和联网统计？</h3>
+          <p>完全免费开源，全部代码公开在 GitHub，安装包由 GitHub Actions 从源码公开编译并附 SHA256 校验值。无账号、无弹窗、无任何联网遥测。</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 07: Clean Engineering Download Finale -->
+    <section class="rail block finale-block" id="download">
+      <div class="finale-left">
+        <p class="sec-kicker mono">DOWNLOAD</p>
+        <h2 class="finale-title">装上试试看。</h2>
+        <p class="finale-sub">
+          完整安装包 <span class="mono js-installer-size">3.2 MB</span>，点两下就能用；不顺手随时一键还原。
+        </p>
+      </div>
+      <div class="finale-right">
+        <a
+          class="btn btn-primary btn-lg js-download-link"
+          href="https://github.com/LukeNcCode/DeskPad/releases/download/v4.11.0/DeskPad-Setup-4.11.0.exe"
+        >
+          <span>下载 DeskPad <span class="mono js-version-short">v4.11.0</span>（Windows 11）</span>
+        </a>
+        <a
+          class="btn btn-outline btn-lg js-release-link"
+          href="https://github.com/LukeNcCode/DeskPad/releases/latest"
+          target="_blank"
+          rel="noopener noreferrer"
+        >查看更新日志与 SHA256 ↗</a>
       </div>
     </section>
   </main>
 
   <footer class="site-footer">
-    <div class="container footer-inner">
+    <div class="rail footer-inner">
       <div class="footer-left">
         <span class="footer-brand">DeskPad</span>
-        <span class="footer-note">Windows 11 原生桌面套件 · Rust + Direct3D 11</span>
+        <span class="mono footer-meta">Rust + Direct3D 11 · Windows 11</span>
       </div>
       <div class="footer-links">
         <a href="https://github.com/LukeNcCode/DeskPad" target="_blank" rel="noopener noreferrer">GitHub 仓库</a>
@@ -683,7 +409,6 @@
     </div>
   </footer>
 
-  <div class="toast-bar" id="toastBar" role="status" aria-live="polite"></div>
   <script src="app.js" defer></script>
 </body>
 </html>
