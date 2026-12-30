@@ -21,17 +21,17 @@ function Test-HasReparseAncestor {
     return $false
 }
 
+# Never execute `$InstallDir\deskpad.exe` as Administrator during uninstall: `--uninstall-restore`
+# already ran first, and we only terminate processes matching the exact install binary path below.
+$normInstallExe = ""
 if ($InstallDir) {
     $InstallDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
-    $exe = Join-Path $InstallDir "deskpad.exe"
-    if ((Test-Path -LiteralPath $exe) -and -not (Test-HasReparseAncestor -TargetPath $exe)) {
-        # Safe fallback in case user-context `--uninstall-restore` didn't already exit DeskPad
-        & $exe --quit
-        Start-Sleep -Milliseconds 300
-    }
+    $normInstallExe = Join-Path $InstallDir "deskpad.exe"
 }
 
-Get-Process -Name "deskpad" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Get-Process -Name "deskpad" -ErrorAction SilentlyContinue | Where-Object {
+    (-not $normInstallExe) -or ($_.Path -and $_.Path.Equals($normInstallExe, [StringComparison]::OrdinalIgnoreCase))
+} | Stop-Process -Force -ErrorAction SilentlyContinue
 
 # Remove Sparse MSIX package across all user accounts (handles split-token / different-admin UAC)
 $allPkgs = Get-AppxPackage -AllUsers -Name "DeskPad.Launchpad" -ErrorAction SilentlyContinue

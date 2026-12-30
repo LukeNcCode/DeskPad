@@ -1119,7 +1119,7 @@ fn would_downgrade_existing_wlan_profile(existing_xml: &str, new_xml: &str) -> b
 }
 
 fn set_and_connect_wlan_profile_sync(profile_name: &str, xml: &str) -> bool {
-    let xml_w: Vec<u16> = xml.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut xml_w: Vec<u16> = xml.encode_utf16().chain(std::iter::once(0)).collect();
     let prof_w: Vec<u16> = profile_name
         .encode_utf16()
         .chain(std::iter::once(0))
@@ -1206,6 +1206,11 @@ fn set_and_connect_wlan_profile_sync(profile_name: &str, xml: &str) -> bool {
             WlanFreeMemory(iface_list_ptr as *const c_void);
         }
         let _ = WlanCloseHandle(handle, None);
+        // Scrub plaintext Wi-Fi passphrase XML from heap memory immediately after WlanSetProfile.
+        for unit in xml_w.iter_mut() {
+            std::ptr::write_volatile(unit, 0);
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
         ok
     }
 }

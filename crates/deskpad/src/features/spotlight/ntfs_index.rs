@@ -257,16 +257,27 @@ impl MappedNtfsIndex {
             .chain(std::iter::once(0))
             .collect();
         unsafe {
+            use windows::Win32::Storage::FileSystem::{
+                BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
+                FILE_FLAG_OPEN_REPARSE_POINT, GetFileInformationByHandle,
+            };
             let file_handle = CreateFileW(
                 PCWSTR(wide.as_ptr()),
                 GENERIC_READ.0,
                 FILE_SHARE_READ | FILE_SHARE_DELETE,
                 None,
                 OPEN_EXISTING,
-                Default::default(),
+                FILE_FLAG_OPEN_REPARSE_POINT,
                 None,
             )
             .ok()?;
+            let mut bhfi = BY_HANDLE_FILE_INFORMATION::default();
+            if GetFileInformationByHandle(file_handle, &mut bhfi).is_err()
+                || (bhfi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+            {
+                let _ = CloseHandle(file_handle);
+                return None;
+            }
             if file_handle.is_invalid() {
                 return None;
             }

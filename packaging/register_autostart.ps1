@@ -105,7 +105,12 @@ $trigger.Delay = "PT2S"
 # Highest run level lets DeskPad silently capture & click BOTH normal AND Admin-elevated tray apps
 # (e.g. EcoPaste, Legion Zone, Argus) with ZERO UAC prompts at logon, while launched apps still run
 # cleanly at normal Medium user privilege via Explorer's IShellDispatch2 de-elevation!
-$principal = New-ScheduledTaskPrincipal -UserId $UserName -LogonType Interactive -RunLevel Highest
+# Security invariant: ONLY grant `-RunLevel Highest` when installed inside Admin-protected
+# `%ProgramFiles%` / `%ProgramFiles(x86)%` so a custom directory under a user-writable parent
+# (where non-Admins hold Modify / FILE_DELETE_CHILD and can rename the folder) can NEVER be
+# abused for local privilege escalation!
+$runLevel = if ($inProgramFiles) { "Highest" } else { "Limited" }
+$principal = New-ScheduledTaskPrincipal -UserId $UserName -LogonType Interactive -RunLevel $runLevel
 
 $settings = New-ScheduledTaskSettingsSet `
     -AllowStartIfOnBatteries `

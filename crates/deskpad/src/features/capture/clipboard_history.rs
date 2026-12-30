@@ -364,10 +364,14 @@ impl ClipboardStore {
         let mut entries: Vec<ClipboardEntry> =
             match persistence::load_json_with_backup::<ClipboardDiskEnvelope>(&path) {
                 LoadOutcome::Loaded(ClipboardDiskEnvelope::Encrypted { dpapi_hex }) => {
-                    match win32_util::decode_hex(&dpapi_hex)
+                    let decrypted = win32_util::decode_hex(&dpapi_hex)
                         .and_then(|ct| win32_util::dpapi_unprotect(&ct))
-                        .and_then(|pt| serde_json::from_slice::<ClipboardDiskFormat>(&pt).ok())
-                    {
+                        .and_then(|mut pt| {
+                            let parsed = serde_json::from_slice::<ClipboardDiskFormat>(&pt).ok();
+                            win32_util::zeroize_bytes(&mut pt);
+                            parsed
+                        });
+                    match decrypted {
                         Some(d) => d.entries,
                         None => {
                             crate::core::logger::log_warn(
@@ -855,13 +859,15 @@ impl ClipboardStore {
                 if width == 0 || height == 0 || bgra.len() < expected_bytes {
                     return false;
                 }
-                // Full-buffer cryptographic SHA-256 over dimensions + every pixel eliminates
-                // stride-sampling hash collisions (e.g. two screenshots differing only in an OTP code!).
-                let mut hash_buf = Vec::with_capacity(8 + expected_bytes);
-                hash_buf.extend_from_slice(&width.to_le_bytes());
-                hash_buf.extend_from_slice(&height.to_le_bytes());
-                hash_buf.extend_from_slice(&bgra[..expected_bytes]);
-                let sha_hex = crate::features::updater::sha256_hex(&hash_buf);
+                // Streaming FIPS 180-4 SHA-256 over dimensions + every pixel avoids cloning up to
+                // 256 MiB of BGRA pixels while preventing stride-sampling hash collisions!
+                let w_le = width.to_le_bytes();
+                let h_le = height.to_le_bytes();
+                let sha_hex = crate::features::updater::sha256_hex_slices(&[
+                    &w_le,
+                    &h_le,
+                    &bgra[..expected_bytes],
+                ]);
                 let hash = u64::from_str_radix(&sha_hex[..16], 16).unwrap_or(0);
                 if let Some(pos) = self.entries.iter().position(|e| {
                     e.kind == ClipboardKind::Image
@@ -898,6 +904,13 @@ impl ClipboardStore {
                     let mut disk_bytes = Vec::with_capacity(DPAPI_IMAGE_MAGIC.len() + enc.len());
                     disk_bytes.extend_from_slice(DPAPI_IMAGE_MAGIC);
                     disk_bytes.extend_from_slice(&enc);
+                    if (disk_bytes.len() as u64) > MAX_CLIPBOARD_IMAGE_FILE_BYTES {
+                        crate::core::logger::log_warn(
+                            "clipboard",
+                            "encrypted screenshot exceeds MAX_CLIPBOARD_IMAGE_FILE_BYTES; skipping archive",
+                        );
+                        return false;
+                    }
                     if persistence::atomic_write_bytes(&dest, &disk_bytes).is_err() {
                         return false;
                     }
