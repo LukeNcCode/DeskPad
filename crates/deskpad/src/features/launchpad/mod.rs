@@ -1075,32 +1075,36 @@ impl LaunchpadAppInner {
         !self.query.trim().is_empty() || !self.ime_comp.trim().is_empty()
     }
 
+    fn reverse_closing_to_opening(&mut self) {
+        // Smoothly reverse mid-flight close back into Opening via native 240Hz DComp curve!
+        let cur_alpha = self.current_presentation_alpha();
+        let cur_scale = 1.0 + (1.0 - cur_alpha) * 0.055;
+        self.last_deactivate_hide = None;
+        self.state = VisibilityState::Opening;
+        self.phase_from_alpha = cur_alpha;
+        self.phase_started_at = Instant::now();
+        self.opened_at = Some(self.phase_started_at);
+        force_activate_window(self.overlay_hwnd);
+        let dur = (LAUNCHPAD_OPEN_SECS * (1.0 - cur_alpha).max(0.25)).max(0.06);
+        self.renderer
+            .animate_presentation(cur_alpha, 1.0, cur_scale, 1.0, dur, false);
+        unsafe {
+            let _ = SetTimer(
+                self.overlay_hwnd,
+                LAUNCHPAD_PHASE_TIMER_ID,
+                (dur * 1000.0) as u32 + 12,
+                None,
+            );
+        }
+    }
+
     pub fn handle_toggle(&mut self) {
         match self.state {
             VisibilityState::Open | VisibilityState::Opening => {
                 self.start_close(false);
             }
             VisibilityState::Closing => {
-                // Smoothly reverse mid-flight close back into Opening via native 240Hz DComp curve!
-                let cur_alpha = self.current_presentation_alpha();
-                let cur_scale = 1.0 + (1.0 - cur_alpha) * 0.055;
-                self.last_deactivate_hide = None;
-                self.state = VisibilityState::Opening;
-                self.phase_from_alpha = cur_alpha;
-                self.phase_started_at = Instant::now();
-                self.opened_at = Some(self.phase_started_at);
-                force_activate_window(self.overlay_hwnd);
-                let dur = (LAUNCHPAD_OPEN_SECS * (1.0 - cur_alpha).max(0.25)).max(0.06);
-                self.renderer
-                    .animate_presentation(cur_alpha, 1.0, cur_scale, 1.0, dur, false);
-                unsafe {
-                    let _ = SetTimer(
-                        self.overlay_hwnd,
-                        LAUNCHPAD_PHASE_TIMER_ID,
-                        (dur * 1000.0) as u32 + 12,
-                        None,
-                    );
-                }
+                self.reverse_closing_to_opening();
             }
             VisibilityState::Hidden => {
                 // Guard against taskbar click causing WA_INACTIVE -> immediate re-open
@@ -1182,6 +1186,7 @@ impl LaunchpadAppInner {
     }
 
     pub fn open(&mut self) {
+        let _show_guard = crate::platform::hotkey_hook::begin_launchpad_show_guard();
         if let Some(ref mut sp) = self.spotlight {
             if sp.is_open() {
                 sp.close();
@@ -1189,6 +1194,13 @@ impl LaunchpadAppInner {
         }
         if self.state == VisibilityState::Open || self.state == VisibilityState::Opening {
             force_activate_window(self.overlay_hwnd);
+            return;
+        }
+        if self.state == VisibilityState::Closing {
+            self.reverse_closing_to_opening();
+            if system_status::dismiss_native_start_menu_if_foreground() {
+                force_activate_window(self.overlay_hwnd);
+            }
             return;
         }
         if self.dirty_shortcuts {

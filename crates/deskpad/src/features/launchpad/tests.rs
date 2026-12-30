@@ -553,3 +553,43 @@ fn fs1_launchpad_finish_close_releases_idle_resources_and_rebuilds_cleanly() {
         "TDR recovery must reload main-grid icons on demand from target/icon_source"
     );
 }
+
+#[test]
+fn open_while_closing_smoothly_reverses_from_current_alpha() {
+    let app = create_headless_launchpad();
+    let mut inner = app.inner.borrow_mut();
+    let _ = inner.renderer.resize(640, 400, 96.0);
+    inner.state = VisibilityState::Closing;
+    inner.phase_from_alpha = 0.9;
+    inner.phase_started_at = Instant::now() - Duration::from_millis(40);
+    let expected_alpha = inner.current_presentation_alpha();
+    assert!(expected_alpha > 0.2 && expected_alpha < 0.95);
+
+    inner.open();
+
+    assert_eq!(inner.state, VisibilityState::Opening);
+    assert!(
+        inner.phase_from_alpha > 0.2,
+        "open() while Closing must reverse smoothly from current alpha instead of resetting to 0.0, got {}",
+        inner.phase_from_alpha
+    );
+}
+
+#[test]
+fn recent_synthetic_start_menu_esc_is_ignored_only_right_after_open() {
+    use super::input::should_ignore_recent_synthetic_esc;
+
+    // Freshly opened with a synthetic Start Menu Esc seconds ago (<=80ms) -> ignored!
+    assert!(should_ignore_recent_synthetic_esc(Some(40), 15, true, false, false));
+    assert!(should_ignore_recent_synthetic_esc(Some(250), 79, true, false, false));
+
+    // Past the synthetic Esc guard window or past initial open window -> closes normally.
+    assert!(!should_ignore_recent_synthetic_esc(Some(40), 80, true, false, false));
+    assert!(!should_ignore_recent_synthetic_esc(Some(320), 10, true, false, false));
+    assert!(!should_ignore_recent_synthetic_esc(None, 10, true, false, false));
+
+    // Menu/search/hidden/closing states are never suppressed.
+    assert!(!should_ignore_recent_synthetic_esc(Some(40), 10, true, true, false));
+    assert!(!should_ignore_recent_synthetic_esc(Some(40), 10, true, false, true));
+    assert!(!should_ignore_recent_synthetic_esc(Some(40), 10, false, false, false));
+}

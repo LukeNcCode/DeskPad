@@ -1,5 +1,19 @@
 use super::*;
 
+pub(super) fn should_ignore_recent_synthetic_esc(
+    opened_elapsed_ms: Option<u64>,
+    ms_since_synthetic_esc: u64,
+    is_opening_or_open: bool,
+    has_menu: bool,
+    is_searching: bool,
+) -> bool {
+    if !is_opening_or_open || has_menu || is_searching {
+        return false;
+    }
+    let just_opened = opened_elapsed_ms.map(|ms| ms < 320).unwrap_or(false);
+    just_opened && ms_since_synthetic_esc < 80
+}
+
 impl LaunchpadAppInner {
     pub(super) fn hit_test_menu(&self, x: f32, y: f32) -> Option<usize> {
         let menu = self.menu.as_ref()?;
@@ -811,7 +825,13 @@ impl LaunchpadAppInner {
                 self.ime_comp.clear();
                 self.rebuild_filter();
                 self.render_frame();
-            } else {
+            } else if !should_ignore_recent_synthetic_esc(
+                self.opened_at.map(|t| t.elapsed().as_millis() as u64),
+                system_status::ms_since_last_synthetic_start_menu_esc(),
+                matches!(self.state, VisibilityState::Opening | VisibilityState::Open),
+                false,
+                false,
+            ) {
                 self.start_close(false);
             }
             return;

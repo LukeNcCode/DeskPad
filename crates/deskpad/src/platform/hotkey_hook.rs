@@ -38,11 +38,13 @@ const ELEVATED_TAKEOVER_COOLDOWN_MS: u64 = 400;
 /// Grace window (ms) preserving elevated provenance across a transient shell/IME foreground bridge
 /// (`Shell_TrayWnd`, `XamlExplorerHostIslandWindow`, `IME`, etc.) between an elevated app and Start Menu.
 const ELEVATED_BRIDGE_GRACE_MS: u64 = 400;
-/// Bounded post-takeover watchdog on the normal-priority `deskpad-fg-hook` thread ensuring
+/// Bounded post-takeover watchdog on a dedicated `deskpad-start-wd` worker thread ensuring
 /// late-uncloaking Windows 11 Start Menu (`DWMWA_CLOAKED: 2 -> 0`) is reliably dismissed via
-/// `SendInput(VK_ESCAPE)` and never traps Launchpad behind `ZBID_IMMERSIVE_START`.
+/// `SendInput(VK_ESCAPE)` without blocking `deskpad-fg-hook` or racing `WM_DESKPAD_SHOW`'s
+/// `force_activate_window(overlay_hwnd)`.
 const ELEVATED_START_WATCHDOG_MS: u64 = 240;
 const ELEVATED_START_WATCHDOG_POLL_MS: u64 = 10;
+const ELEVATED_START_INITIAL_DISMISS_DELAY_MS: u64 = 60;
 const ELEVATED_START_RETRY_INTERVAL_MS: u64 = 45;
 const ELEVATED_START_SETTLE_TICKS: u8 = 3;
 const ELEVATED_START_MAX_DISMISS_ATTEMPTS: u8 = 3;
@@ -66,11 +68,41 @@ static LAST_WIN_LL_TRIGGER_MS: AtomicU64 = AtomicU64::new(0);
 /// Updated asynchronously from the main UI thread so `low_level_keyboard_proc` stays 100% pure-atomic
 /// (< 1µs, zero `OpenProcess`/shell queries) and NEVER triggers Windows' `LowLevelHooksTimeout` unhooking!
 static GAME_FULLSCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// True while the UI thread is executing `LaunchpadAppInner::open()` / `force_activate_window`.
+static LAUNCHPAD_UI_ACTIVATING: AtomicBool = AtomicBool::new(false);
+/// Incremented each time `LaunchpadAppInner::open()` finishes its foreground-activation attempt.
+static LAUNCHPAD_SHOW_COMPLETED_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Monotonic generation cancelling superseded elevated Start Menu watchdogs cleanly.
+static WATCHDOG_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// RAII guard marking an in-flight Launchpad `open()` / `force_activate_window()` call on the UI
+/// thread so the elevated Start Menu watchdog never races it with global `SendInput(VK_ESCAPE)`.
+pub struct LaunchpadShowGuard {
+    _private: (),
+}
+
+impl Drop for LaunchpadShowGuard {
+    fn drop(&mut self) {
+        LAUNCHPAD_SHOW_COMPLETED_SEQ.fetch_add(1, Ordering::Release);
+        LAUNCHPAD_UI_ACTIVATING.store(false, Ordering::Release);
+    }
+}
+
+pub fn begin_launchpad_show_guard() -> LaunchpadShowGuard {
+    LAUNCHPAD_UI_ACTIVATING.store(true, Ordering::Release);
+    LaunchpadShowGuard { _private: () }
+}
+
+fn is_ui_show_ready_for_dismiss(show_seq_before: u64) -> bool {
+    !LAUNCHPAD_UI_ACTIVATING.load(Ordering::Acquire)
+        && LAUNCHPAD_SHOW_COMPLETED_SEQ.load(Ordering::Acquire) != show_seq_before
+}
 
 #[derive(Debug, Default)]
 struct ElevatedStartTakeoverState {
     prev_fg_hwnd: isize,
     prev_fg_elevated: bool,
+    prev_was_shell_bridge: bool,
     last_elevated_fg_ms: u64,
     last_takeover_ms: u64,
 }
@@ -79,12 +111,14 @@ impl ElevatedStartTakeoverState {
     fn seed(&mut self, hwnd_raw: isize, is_elevated: bool, now_ms: u64) {
         self.prev_fg_hwnd = hwnd_raw;
         self.prev_fg_elevated = is_elevated;
+        self.prev_was_shell_bridge = false;
         self.last_elevated_fg_ms = if is_elevated { now_ms } else { 0 };
     }
 
     fn reset(&mut self) {
         self.prev_fg_hwnd = 0;
         self.prev_fg_elevated = false;
+        self.prev_was_shell_bridge = false;
         self.last_elevated_fg_ms = 0;
     }
 
@@ -104,9 +138,20 @@ impl ElevatedStartTakeoverState {
         last_ll_win_trigger_ms: u64,
     ) -> bool {
         let came_from_elevated = self.prev_fg_elevated;
+        let came_via_bridge = self.prev_was_shell_bridge;
+        let last_elev_ms = self.last_elevated_fg_ms;
         self.prev_fg_hwnd = hwnd_raw;
         self.prev_fg_elevated = false;
+        self.prev_was_shell_bridge = false;
         if !win_enabled || game_fullscreen || !came_from_elevated {
+            return false;
+        }
+        // Only enforce ELEVATED_BRIDGE_GRACE_MS when provenance survived via a transient shell
+        // bridge; staying directly on an elevated window >400ms must still recover Win key.
+        if came_via_bridge
+            && (last_elev_ms == 0
+                || now_ms.saturating_sub(last_elev_ms) >= ELEVATED_BRIDGE_GRACE_MS)
+        {
             return false;
         }
         if cursor_on_visible_taskbar || lbutton_down {
@@ -159,6 +204,7 @@ impl ElevatedStartTakeoverState {
         } else if is_elevated {
             self.prev_fg_hwnd = hwnd_raw;
             self.prev_fg_elevated = true;
+            self.prev_was_shell_bridge = false;
             self.last_elevated_fg_ms = now_ms;
             false
         } else if is_transient_shell_bridge
@@ -167,22 +213,27 @@ impl ElevatedStartTakeoverState {
             && now_ms.saturating_sub(self.last_elevated_fg_ms) < ELEVATED_BRIDGE_GRACE_MS
         {
             // Preserve elevated provenance across a fleeting Shell_TrayWnd / IME transition right
-            // before Windows 11 activates StartMenuExperienceHost.
+            // before Windows 11 activates StartMenuExperienceHost, without refreshing timestamp.
             self.prev_fg_hwnd = hwnd_raw;
+            self.prev_was_shell_bridge = true;
             false
         } else {
             self.prev_fg_hwnd = hwnd_raw;
             self.prev_fg_elevated = false;
+            self.prev_was_shell_bridge = false;
             false
         }
     }
 
-    /// Evaluates `EVENT_OBJECT_UNCLOAKED` for `StartMenuExperienceHost.exe` (`CoreWindow`) in case
-    /// Windows 11 uncloaks Start Menu before (or without) a fresh `EVENT_SYSTEM_FOREGROUND`.
+    /// Evaluates `EVENT_OBJECT_UNCLOAKED` for `StartMenuExperienceHost.exe` (`CoreWindow`).
+    /// Ignores background or still-cloaked uncloaks so preloading never consumes `prev_fg_elevated`
+    /// or pops Launchpad unexpectedly.
     #[allow(clippy::too_many_arguments)]
     fn on_start_menu_uncloaked(
         &mut self,
         hwnd_raw: isize,
+        is_foreground: bool,
+        is_cloaked: bool,
         win_enabled: bool,
         game_fullscreen: bool,
         cursor_on_visible_taskbar: bool,
@@ -190,6 +241,9 @@ impl ElevatedStartTakeoverState {
         now_ms: u64,
         last_ll_win_trigger_ms: u64,
     ) -> bool {
+        if !is_foreground || is_cloaked {
+            return false;
+        }
         self.try_consume_start_menu_takeover(
             hwnd_raw,
             win_enabled,
@@ -241,6 +295,7 @@ pub fn ms_since_last_spotlight_trigger() -> u64 {
 /// the very first `Win` or `Alt+Space` press after unlocking!).
 pub fn reset_state() {
     KEY_STATE.store(0, Ordering::SeqCst);
+    WATCHDOG_GEN.fetch_add(1, Ordering::SeqCst);
     if let Ok(mut st) = elevated_start_state().lock() {
         st.reset();
     }
@@ -643,17 +698,22 @@ unsafe fn reinstall_hook_on_thread(hook: &mut HHOOK) {
 /// 1. Opens Launchpad immediately while `StartMenuExperienceHost` (`elev=0`, AppContainer) holds
 ///    foreground focus so `force_activate_window` can steal focus directly (light-dismissing Start
 ///    Menu) instead of bouncing focus back to an elevated Admin window first.
-/// 2. Monitors `(is_fg, is_cloaked)` in bounded steps to catch Windows 11's late-uncloak race
-///    (`DWMWA_CLOAKED: 2 -> 0` arriving 10–60ms after `EVENT_SYSTEM_FOREGROUND`), dismissing any
-///    still-open foreground Start Menu via `SendInput(VK_ESCAPE)` (with bounded retry) and
-///    re-activating Launchpad once Start Menu finishes closing.
+/// 2. Waits until `initial_dismiss_delay_ms` has elapsed AND the UI thread has finished its
+///    `open()` / `force_activate_window()` handoff before sending `SendInput(VK_ESCAPE)`, preventing
+///    TOCTOU races that could leak `VK_ESCAPE` into Launchpad or an unrelated foreground window.
+/// 3. Monitors `(is_fg, is_cloaked)` in bounded steps to catch Windows 11's late-uncloak race
+///    (`DWMWA_CLOAKED: 2 -> 0`), dismissing any still-open foreground Start Menu with bounded retry
+///    and re-activating Launchpad once Start Menu finishes closing.
 #[allow(clippy::too_many_arguments)]
 fn run_elevated_start_takeover_watchdog(
     max_wait_ms: u64,
     poll_ms: u64,
+    initial_dismiss_delay_ms: u64,
     retry_interval_ms: u64,
     settle_ticks: u8,
     max_dismiss_attempts: u8,
+    send_initial_show: bool,
+    mut is_ui_show_ready: impl FnMut() -> bool,
     mut request_show_launchpad: impl FnMut(),
     mut poll_start_menu_state: impl FnMut() -> (bool, bool),
     mut dismiss_start_menu: impl FnMut() -> bool,
@@ -663,7 +723,9 @@ fn run_elevated_start_takeover_watchdog(
     if should_abort() {
         return false;
     }
-    request_show_launchpad();
+    if send_initial_show {
+        request_show_launchpad();
+    }
 
     let step = poll_ms.max(1);
     let mut elapsed = 0u64;
@@ -679,7 +741,10 @@ fn run_elevated_start_takeover_watchdog(
         let (is_fg, is_cloaked) = poll_start_menu_state();
         if is_fg && !is_cloaked {
             settled_ticks = 0;
-            let can_retry = dismiss_attempts < max_dismiss_attempts
+            let ready_for_watchdog_esc =
+                elapsed >= initial_dismiss_delay_ms && is_ui_show_ready();
+            let can_retry = ready_for_watchdog_esc
+                && dismiss_attempts < max_dismiss_attempts
                 && (dismiss_attempts == 0
                     || elapsed.saturating_sub(last_dismiss_ms) >= retry_interval_ms);
             if can_retry {
@@ -716,29 +781,93 @@ fn run_elevated_start_takeover_watchdog(
     }
 }
 
+struct StartWatchdogTask {
+    hwnd_raw: isize,
+    ipc_hwnd_raw: isize,
+    gen: u64,
+    show_seq_before: u64,
+}
+
+fn watchdog_sender() -> &'static mpsc::Sender<StartWatchdogTask> {
+    static SENDER: OnceLock<mpsc::Sender<StartWatchdogTask>> = OnceLock::new();
+    SENDER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<StartWatchdogTask>();
+        let _ = std::thread::Builder::new()
+            .name("deskpad-start-wd".to_string())
+            .spawn(move || {
+                while let Ok(task) = rx.recv() {
+                    if WATCHDOG_GEN.load(Ordering::Acquire) != task.gen {
+                        continue;
+                    }
+                    let hwnd = HWND(task.hwnd_raw as *mut _);
+                    let ipc_raw = task.ipc_hwnd_raw;
+                    let my_gen = task.gen;
+                    let show_seq_before = task.show_seq_before;
+                    let _ = run_elevated_start_takeover_watchdog(
+                        ELEVATED_START_WATCHDOG_MS,
+                        ELEVATED_START_WATCHDOG_POLL_MS,
+                        ELEVATED_START_INITIAL_DISMISS_DELAY_MS,
+                        ELEVATED_START_RETRY_INTERVAL_MS,
+                        ELEVATED_START_SETTLE_TICKS,
+                        ELEVATED_START_MAX_DISMISS_ATTEMPTS,
+                        false,
+                        || is_ui_show_ready_for_dismiss(show_seq_before),
+                        || {
+                            if WATCHDOG_GEN.load(Ordering::Acquire) == my_gen
+                                && WIN_KEY_ENABLED.load(Ordering::Relaxed)
+                                && !GAME_FULLSCREEN_ACTIVE.load(Ordering::Relaxed)
+                                && IPC_TARGET_HWND.load(Ordering::Relaxed) == ipc_raw
+                            {
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        HWND(ipc_raw as *mut _),
+                                        WM_DESKPAD_SHOW,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
+                                }
+                            }
+                        },
+                        || system_status::poll_start_menu_window_state(hwnd),
+                        || system_status::dismiss_start_menu_if_verified(hwnd),
+                        || {
+                            WATCHDOG_GEN.load(Ordering::Acquire) != my_gen
+                                || !WIN_KEY_ENABLED.load(Ordering::Relaxed)
+                                || GAME_FULLSCREEN_ACTIVE.load(Ordering::Relaxed)
+                                || IPC_TARGET_HWND.load(Ordering::Relaxed) != ipc_raw
+                        },
+                        |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
+                    );
+                }
+            });
+        tx
+    })
+}
+
 fn dismiss_elevated_start_menu_and_toggle(hwnd: HWND, ipc_hwnd_raw: isize) {
     if ipc_hwnd_raw == 0 {
         return;
     }
-    let _ = run_elevated_start_takeover_watchdog(
-        ELEVATED_START_WATCHDOG_MS,
-        ELEVATED_START_WATCHDOG_POLL_MS,
-        ELEVATED_START_RETRY_INTERVAL_MS,
-        ELEVATED_START_SETTLE_TICKS,
-        ELEVATED_START_MAX_DISMISS_ATTEMPTS,
-        || unsafe {
-            let _ = PostMessageW(
-                HWND(ipc_hwnd_raw as *mut _),
-                WM_DESKPAD_SHOW,
-                WPARAM(0),
-                LPARAM(0),
-            );
-        },
-        || system_status::poll_start_menu_window_state(hwnd),
-        || system_status::dismiss_start_menu_if_verified(hwnd),
-        || !WIN_KEY_ENABLED.load(Ordering::Relaxed) || GAME_FULLSCREEN_ACTIVE.load(Ordering::Relaxed),
-        |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
-    );
+    let show_seq_before = LAUNCHPAD_SHOW_COMPLETED_SEQ.load(Ordering::Acquire);
+    let posted = unsafe {
+        PostMessageW(
+            HWND(ipc_hwnd_raw as *mut _),
+            WM_DESKPAD_SHOW,
+            WPARAM(0),
+            LPARAM(0),
+        )
+        .is_ok()
+    };
+    if !posted {
+        return;
+    }
+    let gen = WATCHDOG_GEN.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    let _ = watchdog_sender().send(StartWatchdogTask {
+        hwnd_raw: hwnd.0 as isize,
+        ipc_hwnd_raw,
+        gen,
+        show_seq_before,
+    });
 }
 
 unsafe extern "system" fn foreground_win_event_proc(
@@ -759,7 +888,16 @@ unsafe extern "system" fn foreground_win_event_proc(
     }
 
     if event == EVENT_OBJECT_UNCLOAKED {
+        // Fast reject before GetClassNameW / OpenProcess: background preloading uncloaks must
+        // never wipe `prev_fg_elevated` or pop Launchpad unexpectedly.
+        if GetForegroundWindow() != hwnd {
+            return;
+        }
         if !system_status::is_start_menu_uncloak_candidate(hwnd) {
+            return;
+        }
+        let (is_fg, is_cloaked) = system_status::poll_start_menu_window_state(hwnd);
+        if !is_fg || is_cloaked {
             return;
         }
         let game_fs = GAME_FULLSCREEN_ACTIVE.load(Ordering::Relaxed);
@@ -772,6 +910,8 @@ unsafe extern "system" fn foreground_win_event_proc(
             .map(|mut st| {
                 st.on_start_menu_uncloaked(
                     hwnd.0 as isize,
+                    is_fg,
+                    is_cloaked,
                     win_enabled,
                     game_fs,
                     cursor_on_taskbar,
@@ -1344,7 +1484,7 @@ mod tests {
 
         // 3. Duplicate Start Menu foreground event & immediate paired uncloak MUST be debounced!
         assert!(!st.on_foreground_changed(200, false, true, false, true, false, false, false, 2250, 0));
-        assert!(!st.on_start_menu_uncloaked(200, true, false, false, false, 2260, 0));
+        assert!(!st.on_start_menu_uncloaked(200, true, false, true, false, false, false, 2260, 0));
         assert!(st.is_duplicate_hwnd(200));
         assert!(!st.on_foreground_changed(200, false, true, false, true, false, false, false, 2900, 0));
 
@@ -1367,9 +1507,11 @@ mod tests {
         assert!(!st.on_foreground_changed(350, false, false, true, true, false, false, false, 4600, 0));
         assert!(!st.on_foreground_changed(200, false, true, false, true, false, false, false, 4650, 0));
 
-        // 7. EVENT_OBJECT_UNCLOAKED arriving before EVENT_SYSTEM_FOREGROUND triggers once and debounces foreground!
+        // 7. Background or cloaked uncloak MUST NOT hijack or wipe prev_fg_elevated; foreground uncloak triggers once and debounces foreground!
         assert!(!st.on_foreground_changed(300, true, false, false, true, false, false, false, 5000, 0));
-        assert!(st.on_start_menu_uncloaked(200, true, false, false, false, 5050, 0));
+        assert!(!st.on_start_menu_uncloaked(200, false, false, true, false, false, false, 5010, 0));
+        assert!(!st.on_start_menu_uncloaked(200, true, true, true, false, false, false, 5020, 0));
+        assert!(st.on_start_menu_uncloaked(200, true, false, true, false, false, false, 5050, 0));
         assert!(!st.on_foreground_changed(200, false, true, false, true, false, false, false, 5065, 0));
 
         // 8. Explicit mouse click over a visible native taskbar -> MUST NOT hijack!
@@ -1397,6 +1539,46 @@ mod tests {
     }
 
     #[test]
+    fn bridge_window_grace_period_is_rechecked_when_consuming_start_menu() {
+        let mut st = ElevatedStartTakeoverState::default();
+
+        // 1. Staying directly on an elevated window longer than ELEVATED_BRIDGE_GRACE_MS must STILL take over.
+        assert!(!st.on_foreground_changed(300, true, false, false, true, false, false, false, 1000, 0));
+        assert!(
+            st.on_foreground_changed(200, false, true, false, true, false, false, false, 10_000, 0),
+            "ordinary elevated window held >400ms must still recover standalone Win key"
+        );
+
+        // 2. Entering a transient shell bridge within 400ms and lingering past 400ms must NOT hijack Start Menu!
+        assert!(!st.on_foreground_changed(300, true, false, false, true, false, false, false, 11_000, 0));
+        assert!(!st.on_foreground_changed(350, false, false, true, true, false, false, false, 11_100, 0));
+        assert!(
+            !st.on_foreground_changed(200, false, true, false, true, false, false, false, 11_600, 0),
+            "stale bridge provenance past ELEVATED_BRIDGE_GRACE_MS must not hijack Start Menu"
+        );
+
+        // 3. Bridge followed by Start Menu within grace window still takes over.
+        assert!(!st.on_foreground_changed(300, true, false, false, true, false, false, false, 12_000, 0));
+        assert!(!st.on_foreground_changed(350, false, false, true, true, false, false, false, 12_100, 0));
+        assert!(st.on_foreground_changed(200, false, true, false, true, false, false, false, 12_350, 0));
+
+        // 4. Chained bridges do NOT refresh last_elevated_fg_ms and expire strictly from elevated timestamp.
+        assert!(!st.on_foreground_changed(300, true, false, false, true, false, false, false, 13_000, 0));
+        assert!(!st.on_foreground_changed(350, false, false, true, true, false, false, false, 13_100, 0));
+        assert!(!st.on_foreground_changed(351, false, false, true, true, false, false, false, 13_250, 0));
+        assert!(!st.on_foreground_changed(200, false, true, false, true, false, false, false, 13_450, 0));
+
+        // 5. Returning from bridge directly back to an elevated window clears prev_was_shell_bridge.
+        assert!(!st.on_foreground_changed(300, true, false, false, true, false, false, false, 14_000, 0));
+        assert!(!st.on_foreground_changed(350, false, false, true, true, false, false, false, 14_100, 0));
+        assert!(!st.on_foreground_changed(300, true, false, false, true, false, false, false, 14_200, 0));
+        assert!(
+            st.on_foreground_changed(200, false, true, false, true, false, false, false, 20_000, 0),
+            "returning to elevated window must clear shell-bridge flag"
+        );
+    }
+
+    #[test]
     fn elevated_start_takeover_watchdog_handles_light_dismiss_late_uncloak_retry_and_abort() {
         // 1. Immediate light-dismiss: Launchpad steals focus before Start Menu even uncloaks -> 0 Esc sent!
         let mut shows = 0;
@@ -1405,9 +1587,12 @@ mod tests {
         assert!(run_elevated_start_takeover_watchdog(
             240,
             10,
+            60,
             45,
             3,
             3,
+            true,
+            || true,
             || shows += 1,
             || (false, true),
             || {
@@ -1421,8 +1606,40 @@ mod tests {
         assert_eq!(dismisses, 0);
         assert_eq!(sleeps, vec![10, 10]);
 
-        // 2. Late uncloak race: cloaked at t=0..10ms, uncloaks at t=20ms, first Esc absorbed,
-        //    retry Esc at t=70ms dismisses it -> re-activates Launchpad cleanly!
+        // 2. Delay + UI-handoff guard: even if Start Menu is already uncloaked at t=0, watchdog
+        //    must NOT fire Esc before initial_dismiss_delay_ms AND UI open() handoff completes!
+        let mut shows = 0;
+        let dismiss_times = std::cell::RefCell::new(Vec::new());
+        let elapsed_ms = std::cell::Cell::new(0u64);
+        assert!(run_elevated_start_takeover_watchdog(
+            240,
+            10,
+            60,
+            45,
+            3,
+            3,
+            false,
+            || elapsed_ms.get() >= 80,
+            || shows += 1,
+            || {
+                if dismiss_times.borrow().is_empty() {
+                    (true, false)
+                } else {
+                    (false, true)
+                }
+            },
+            || {
+                dismiss_times.borrow_mut().push(elapsed_ms.get());
+                true
+            },
+            || false,
+            |ms| elapsed_ms.set(elapsed_ms.get() + ms),
+        ));
+        assert_eq!(*dismiss_times.borrow(), vec![80]);
+        assert_eq!(shows, 1, "reactivation only, since initial show was already posted");
+
+        // 3. Late uncloak race: cloaked at t=0..10ms, uncloaks at t=20ms, first Esc at t=60ms absorbed,
+        //    retry Esc at t=110ms dismisses it -> re-activates Launchpad cleanly!
         let mut shows = 0;
         let mut dismisses = 0;
         let mut tick = 0usize;
@@ -1430,16 +1647,19 @@ mod tests {
         assert!(run_elevated_start_takeover_watchdog(
             240,
             10,
+            60,
             45,
             3,
             3,
+            true,
+            || true,
             || shows += 1,
             || {
                 tick += 1;
                 match tick {
-                    1..=2 => (true, true),   // foreground, still DWMWA_CLOAKED=2
-                    3..=8 => (true, false),  // uncloaked & active until 2nd Esc
-                    _ => (false, true),      // dismissed and cloaked again
+                    1..=2 => (true, true),    // foreground, still DWMWA_CLOAKED=2
+                    3..=12 => (true, false),  // uncloaked & active until 2nd Esc (t=110ms)
+                    _ => (false, true),       // dismissed and cloaked again
                 }
             },
             || {
@@ -1449,20 +1669,23 @@ mod tests {
             || false,
             |ms| sleeps.push(ms),
         ));
-        assert_eq!(dismisses, 2, "must dismiss once on uncloak and retry after interval");
+        assert_eq!(dismisses, 2, "must dismiss once after delay and retry after interval");
         assert_eq!(shows, 2, "must open initially and re-activate after Start Menu dismisses");
         assert!(sleeps.iter().sum::<u64>() < 240);
 
-        // 3. Aborted immediately when Win key disabled -> 0 shows, 0 dismisses, 0 sleeps
+        // 4. Aborted immediately when Win key disabled -> 0 shows, 0 dismisses, 0 sleeps
         let mut shows = 0;
         let mut dismisses = 0;
         let mut sleeps = Vec::new();
         assert!(!run_elevated_start_takeover_watchdog(
             240,
             10,
+            60,
             45,
             3,
             3,
+            true,
+            || true,
             || shows += 1,
             || (true, false),
             || {
@@ -1476,16 +1699,19 @@ mod tests {
         assert_eq!(dismisses, 0);
         assert!(sleeps.is_empty());
 
-        // 4. Persistent stubborn Start Menu -> strictly caps dismisses and total sleep time
+        // 5. Persistent stubborn Start Menu -> strictly caps dismisses and total sleep time
         let mut shows = 0;
         let mut dismisses = 0;
         let mut sleeps = Vec::new();
         assert!(!run_elevated_start_takeover_watchdog(
-            120,
+            200,
             10,
+            60,
             45,
             3,
             3,
+            true,
+            || true,
             || shows += 1,
             || (true, false),
             || {
@@ -1497,6 +1723,6 @@ mod tests {
         ));
         assert_eq!(dismisses, 3);
         assert_eq!(shows, 2);
-        assert_eq!(sleeps.iter().sum::<u64>(), 120);
+        assert_eq!(sleeps.iter().sum::<u64>(), 200);
     }
 }
