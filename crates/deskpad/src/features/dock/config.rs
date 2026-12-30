@@ -355,6 +355,36 @@ impl DockThemeMode {
             DockThemeMode::Light => DockThemeMode::Auto,
         }
     }
+
+    /// Cycles from the Dock right-click menu so the very first click ALWAYS produces an immediate
+    /// visual flip even when `Auto` is already resolved to dark (or light).
+    pub fn next_flipping(self, currently_dark: bool) -> Self {
+        match self {
+            DockThemeMode::Auto => {
+                if currently_dark {
+                    DockThemeMode::Light
+                } else {
+                    DockThemeMode::Dark
+                }
+            }
+            DockThemeMode::Dark => DockThemeMode::Light,
+            DockThemeMode::Light => DockThemeMode::Dark,
+        }
+    }
+
+    pub fn menu_trailing_label(self, currently_dark: bool) -> &'static str {
+        match self {
+            DockThemeMode::Auto => {
+                if currently_dark {
+                    "跟随外观 · 暗色"
+                } else {
+                    "跟随外观 · 晶透"
+                }
+            }
+            DockThemeMode::Light => "晶透原色",
+            DockThemeMode::Dark => "暗色玻璃",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2443,6 +2473,14 @@ mod tests {
         assert_eq!(DockThemeMode::Auto.next(), DockThemeMode::Dark);
         assert_eq!(DockThemeMode::Dark.next(), DockThemeMode::Light);
         assert_eq!(DockThemeMode::Light.next(), DockThemeMode::Auto);
+
+        // Quick-flip from right-click menu always flips immediately away from current visual state
+        assert_eq!(DockThemeMode::Auto.next_flipping(true), DockThemeMode::Light);
+        assert_eq!(DockThemeMode::Auto.next_flipping(false), DockThemeMode::Dark);
+        assert_eq!(DockThemeMode::Dark.next_flipping(true), DockThemeMode::Light);
+        assert_eq!(DockThemeMode::Light.next_flipping(false), DockThemeMode::Dark);
+        assert_eq!(DockThemeMode::Auto.menu_trailing_label(true), "跟随外观 · 暗色");
+        assert_eq!(DockThemeMode::Auto.menu_trailing_label(false), "跟随外观 · 晶透");
 
         for (mode, expected_json) in [
             (DockThemeMode::Auto, "\"auto\""),

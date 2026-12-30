@@ -1303,7 +1303,9 @@ impl LiquidGlassDockInner {
         items.push(MenuItem::action_with_trailing(
             225,
             "软件坞主题",
-            self.config.dock_theme_mode.label(),
+            self.config
+                .dock_theme_mode
+                .menu_trailing_label(self.dock_dark_theme),
         ));
         items.push(MenuItem::action_with_trailing(215, "偏好设置...", "›"));
         if from_top_bar {
@@ -1596,7 +1598,8 @@ impl LiquidGlassDockInner {
                         }
                     }
                     225 => {
-                        self.config.dock_theme_mode = self.config.dock_theme_mode.next();
+                        self.config.dock_theme_mode =
+                            self.config.dock_theme_mode.next_flipping(self.dock_dark_theme);
                         self.config.save();
                         self.sync_adaptive_theme();
                         if let Some(ref mut f) = self.flyout {
