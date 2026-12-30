@@ -8,8 +8,8 @@ use std::sync::Mutex;
 
 use windows::core::{GUID, HRESULT, IUnknown, Interface, PCWSTR, PWSTR, w};
 use windows::Win32::Foundation::{
-    BOOL, CloseHandle, ERROR_ACCESS_DENIED, ERROR_SUCCESS, GetLastError, HANDLE, HLOCAL, HWND,
-    LPARAM, LocalFree, MAX_PATH, POINT, RECT, WPARAM,
+    BOOL, CloseHandle, ERROR_ACCESS_DENIED, ERROR_SUCCESS, HANDLE, HLOCAL, HWND, LPARAM,
+    LocalFree, MAX_PATH, POINT, RECT, WPARAM,
 };
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
@@ -1418,12 +1418,12 @@ pub fn is_window_process_elevated(hwnd: HWND) -> bool {
         if pid == 0 {
             return false;
         }
-        let Ok(hproc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return GetLastError() == ERROR_ACCESS_DENIED;
+        let hproc = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(h) => h,
+            Err(err) => return err.code() == ERROR_ACCESS_DENIED.to_hresult(),
         };
         let mut htoken = HANDLE::default();
         let tok_res = OpenProcessToken(hproc, TOKEN_QUERY, &mut htoken);
-        let last_err = GetLastError();
         let _ = CloseHandle(hproc);
         match tok_res {
             Ok(()) => {
@@ -1440,8 +1440,22 @@ pub fn is_window_process_elevated(hwnd: HWND) -> bool {
                 let _ = CloseHandle(htoken);
                 ok && elev.TokenIsElevated != 0
             }
-            Err(_) => last_err == ERROR_ACCESS_DENIED,
+            Err(err) => err.code() == ERROR_ACCESS_DENIED.to_hresult(),
         }
+    }
+}
+
+fn is_window_cloaked(hwnd: HWND) -> bool {
+    unsafe {
+        let mut cloaked: u32 = 0;
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut c_void,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
     }
 }
 
@@ -1456,18 +1470,9 @@ pub fn is_start_menu_experience_host_window(hwnd: HWND) -> bool {
         if !IsWindowVisible(hwnd).as_bool() {
             return false;
         }
-        let mut cloaked: u32 = 0;
-        if DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED,
-            &mut cloaked as *mut u32 as *mut c_void,
-            std::mem::size_of::<u32>() as u32,
-        )
-        .is_ok()
-            && cloaked != 0
-        {
-            return false;
-        }
+    }
+    if is_window_cloaked(hwnd) {
+        return false;
     }
     let Some(exe_lower) = get_window_exe_path_lower(hwnd) else {
         return false;
@@ -1477,6 +1482,20 @@ pub fn is_start_menu_experience_host_window(hwnd: HWND) -> bool {
         .and_then(|s| s.to_str())
         .unwrap_or("");
     exe_file == "startmenuexperiencehost.exe"
+}
+
+/// Lightweight check used while waiting for an already-verified Start Menu handle to close
+/// (avoids querying `QueryFullProcessImageNameW` on every poll tick).
+pub fn is_start_menu_still_foreground_active(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
+    unsafe {
+        IsWindow(hwnd).as_bool()
+            && IsWindowVisible(hwnd).as_bool()
+            && !is_window_cloaked(hwnd)
+            && GetForegroundWindow() == hwnd
+    }
 }
 
 /// Returns `true` if the mouse cursor currently rests over a **visible** native Windows taskbar
@@ -1510,16 +1529,39 @@ pub fn is_cursor_over_visible_native_taskbar() -> bool {
 }
 
 /// Posts `VK_ESCAPE` to an explicit Start Menu / Search window handle to dismiss it immediately.
-pub fn dismiss_start_menu_hwnd(hwnd: HWND) {
+/// Returns `true` if both `WM_KEYDOWN` and `WM_KEYUP` were posted.
+pub fn dismiss_start_menu_hwnd(hwnd: HWND) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
     use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_KEYDOWN, WM_KEYUP};
     if hwnd.is_invalid() {
-        return;
+        return false;
     }
     unsafe {
-        let _ = PostMessageW(hwnd, WM_KEYDOWN, WPARAM(VK_ESCAPE.0 as usize), LPARAM(0x0001_0001));
-        let _ = PostMessageW(hwnd, WM_KEYUP, WPARAM(VK_ESCAPE.0 as usize), LPARAM(0xC001_0001));
+        let down_ok =
+            PostMessageW(hwnd, WM_KEYDOWN, WPARAM(VK_ESCAPE.0 as usize), LPARAM(0x0001_0001))
+                .is_ok();
+        let up_ok =
+            PostMessageW(hwnd, WM_KEYUP, WPARAM(VK_ESCAPE.0 as usize), LPARAM(0xC001_0001))
+                .is_ok();
+        down_ok && up_ok
     }
+}
+
+/// Re-validates that `hwnd` is still a live, visible, uncloaked `StartMenuExperienceHost.exe`
+/// window immediately before posting `VK_ESCAPE`, avoiding stale/reused `HWND` hazards.
+pub fn dismiss_start_menu_if_verified(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return false;
+        }
+    }
+    if !is_start_menu_experience_host_window(hwnd) {
+        return false;
+    }
+    dismiss_start_menu_hwnd(hwnd)
 }
 
 /// Dismisses an already-open Windows 11 Start Menu or Search popup (`SearchHost.exe` /

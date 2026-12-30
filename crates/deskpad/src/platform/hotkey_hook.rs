@@ -22,20 +22,21 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::core::ipc::{WM_DESKPAD_TOGGLE, WM_DESKPAD_TOGGLE_SPOTLIGHT};
-pub(crate) use crate::core::win32_util::DESKPAD_MASK_TAG;
+pub(crate) use crate::core::win32_util::{DESKPAD_MASK_TAG, VK_MENU_MASK};
 use crate::platform::system_status;
 
 const WM_HOOK_SYNC: u32 = WM_APP + 1;
 const WM_HOOK_REINSTALL: u32 = WM_APP + 2;
 const WM_HOOK_PROMOTE: u32 = WM_APP + 3;
 
-/// Official Windows-unassigned virtual key code used by PowerToys & AutoHotkey (#MenuMaskKey)
-/// to cleanly cancel the Windows Start Menu / foreground Alt Menu without sticking modifiers.
-const VK_MENU_MASK: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
 /// `KBDLLHOOKSTRUCT.flags` bit indicating the Alt context key is down for this event.
 const LLKHF_ALTDOWN: u32 = 0x20;
 /// Debounce window (ms) preventing duplicate elevated-window Start Menu takeovers.
 const ELEVATED_TAKEOVER_COOLDOWN_MS: u64 = 400;
+/// Bounded wait on the normal-priority `deskpad-fg-hook` thread for Start Menu dismissal before
+/// posting `WM_DESKPAD_TOGGLE` (prevents duplicate `VK_ESCAPE` and async focus bounce).
+const ELEVATED_START_DISMISS_WAIT_MS: u64 = 120;
+const ELEVATED_START_DISMISS_POLL_MS: u64 = 8;
 
 const STATE_WIN_DOWN: u8 = 0x01;
 const STATE_WIN_COMBO_USED: u8 = 0x02;
@@ -75,6 +76,11 @@ impl ElevatedStartTakeoverState {
         self.prev_fg_elevated = false;
     }
 
+    #[inline]
+    fn is_duplicate_hwnd(&self, hwnd_raw: isize) -> bool {
+        hwnd_raw != 0 && self.prev_fg_hwnd == hwnd_raw
+    }
+
     /// Evaluates a foreground window change to recover standalone `Win` presses that Windows UIPI
     /// hides from non-elevated `WH_KEYBOARD_LL` hooks while an Administrator window (e.g. Argus,
     /// Task Manager, Admin Terminal) holds keyboard focus.
@@ -91,6 +97,9 @@ impl ElevatedStartTakeoverState {
         now_ms: u64,
         last_ll_win_trigger_ms: u64,
     ) -> bool {
+        if self.is_duplicate_hwnd(hwnd_raw) {
+            return false;
+        }
         if is_start_menu {
             let came_from_elevated = self.prev_fg_elevated;
             self.prev_fg_hwnd = hwnd_raw;
@@ -267,17 +276,21 @@ fn transition_key_event(
     transition_key_event_with_mods(win_down, combo_used, msg, is_win, false, game_fullscreen)
 }
 
-/// Dedicated-thread `WH_KEYBOARD_LL` hook host:
-/// - Runs on its own ultra-lightweight message loop thread (`deskpad-hotkey-hook`) completely
-///   isolated from D2D/DXGI/COM/disk work on the main UI thread so `low_level_keyboard_proc`
-///   ALWAYS finishes in microseconds and NEVER triggers Windows' ~300ms `LowLevelHooksTimeout`!
+/// Dedicated-thread `WH_KEYBOARD_LL` hook host + isolated foreground WinEvent monitor:
+/// - `deskpad-hotkey-hook` (`THREAD_PRIORITY_HIGHEST`) owns ONLY `WH_KEYBOARD_LL` with pure
+///   atomic state transitions (< 1µs, zero DWM IPC / `OpenProcess` / token queries) so it can
+///   NEVER trigger Windows' ~300ms `LowLevelHooksTimeout`.
+/// - `deskpad-fg-hook` (normal priority) owns `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` to
+///   recover standalone `Win` presses from elevated foreground windows blocked by UIPI.
 /// - Binds standalone `Win` key release to DeskPad Launchpad while preserving 100% of `Win + Key` combos.
 /// - Intercepts pure `Alt + Space` for DeskPad Spotlight BEFORE foreground apps can swallow it.
 /// - Stays 100% silent inside fullscreen 3D games.
 pub struct WinKeyHook {
     thread_id: Arc<AtomicU32>,
+    fg_thread_id: Arc<AtomicU32>,
     stop_flag: Arc<AtomicBool>,
     join_handle: Option<JoinHandle<()>>,
+    fg_join_handle: Option<JoinHandle<()>>,
 }
 
 impl WinKeyHook {
@@ -291,65 +304,23 @@ impl WinKeyHook {
         let _ = mask_sender();
 
         let thread_id = Arc::new(AtomicU32::new(0));
+        let fg_thread_id = Arc::new(AtomicU32::new(0));
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let tid_worker = Arc::clone(&thread_id);
-        let stop_worker = Arc::clone(&stop_flag);
-        let (ready_tx, ready_rx) = mpsc::channel::<u32>();
-        let handle = std::thread::Builder::new()
-            .name("deskpad-hotkey-hook".to_string())
-            .spawn(move || {
-                unsafe {
-                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-                    // Force Win32 message queue creation BEFORE publishing our thread ID
-                    let mut dummy = MSG::default();
-                    let _ = PeekMessageW(&mut dummy, None, 0, 0, PM_NOREMOVE);
-                    let tid = GetCurrentThreadId();
-                    tid_worker.store(tid, Ordering::Release);
-                    let _ = ready_tx.send(tid);
-                    if stop_worker.load(Ordering::Acquire) {
-                        return;
-                    }
-
-                    let mut hook = HHOOK::default();
-                    let mut fg_hook = HWINEVENTHOOK::default();
-                    sync_hook_on_thread(&mut hook, &mut fg_hook);
-
-                    let mut msg = MSG::default();
-                    while !stop_worker.load(Ordering::Acquire)
-                        && GetMessageW(&mut msg, None, 0, 0).0 > 0
-                    {
-                        match msg.message {
-                            WM_HOOK_SYNC => sync_hook_on_thread(&mut hook, &mut fg_hook),
-                            WM_HOOK_REINSTALL => reinstall_hook_on_thread(&mut hook, &mut fg_hook),
-                            WM_HOOK_PROMOTE => promote_hook_on_thread(&mut hook),
-                            _ => {
-                                let _ = TranslateMessage(&msg);
-                                DispatchMessageW(&msg);
-                            }
-                        }
-                    }
-
-                    if !fg_hook.is_invalid() {
-                        let _ = UnhookWinEvent(fg_hook);
-                    }
-                    if !hook.is_invalid() {
-                        let _ = UnhookWindowsHookEx(hook);
-                    }
-                }
-            })
-            .ok();
-
-        let _ = ready_rx.recv_timeout(std::time::Duration::from_secs(2));
+        let join_handle = spawn_keyboard_hook_thread(Arc::clone(&thread_id), Arc::clone(&stop_flag));
+        let fg_join_handle =
+            spawn_fg_hook_thread(Arc::clone(&fg_thread_id), Arc::clone(&stop_flag));
 
         Self {
             thread_id,
+            fg_thread_id,
             stop_flag,
-            join_handle: handle,
+            join_handle,
+            fg_join_handle,
         }
     }
 
-    fn post_control(&self, msg: u32) {
-        let tid = self.thread_id.load(Ordering::Acquire);
+    fn post_control(tid_slot: &AtomicU32, msg: u32) {
+        let tid = tid_slot.load(Ordering::Acquire);
         if tid != 0 {
             unsafe {
                 let _ = PostThreadMessageW(tid, msg, WPARAM(0), LPARAM(0));
@@ -360,24 +331,27 @@ impl WinKeyHook {
     pub fn set_enabled(&mut self, enabled: bool) {
         WIN_KEY_ENABLED.store(enabled, Ordering::SeqCst);
         KEY_STATE.fetch_and(!(STATE_WIN_DOWN | STATE_WIN_COMBO_USED), Ordering::SeqCst);
-        self.post_control(WM_HOOK_SYNC);
+        Self::post_control(&self.thread_id, WM_HOOK_SYNC);
+        Self::post_control(&self.fg_thread_id, WM_HOOK_SYNC);
     }
 
     pub fn set_spotlight_enabled(&mut self, enabled: bool) {
         SPOTLIGHT_HOTKEY_ENABLED.store(enabled, Ordering::SeqCst);
         KEY_STATE.fetch_and(!STATE_SPOTLIGHT_SPACE_HELD, Ordering::SeqCst);
-        self.post_control(WM_HOOK_SYNC);
+        Self::post_control(&self.thread_id, WM_HOOK_SYNC);
     }
 
     fn needs_hook() -> bool {
         WIN_KEY_ENABLED.load(Ordering::SeqCst) || SPOTLIGHT_HOTKEY_ENABLED.load(Ordering::SeqCst)
     }
 
-    /// Resets transient key state and cleanly reinstalls `WH_KEYBOARD_LL` if currently enabled
-    /// (protects against Windows sleep / lock-screen / Secure Desktop hook detachment).
+    /// Resets transient key state and cleanly reinstalls `WH_KEYBOARD_LL` and the foreground
+    /// WinEvent hook if currently enabled (protects against sleep / lock-screen / Secure Desktop
+    /// hook detachment).
     pub fn reinstall_if_enabled(&mut self) {
         reset_state();
-        self.post_control(WM_HOOK_REINSTALL);
+        Self::post_control(&self.thread_id, WM_HOOK_REINSTALL);
+        Self::post_control(&self.fg_thread_id, WM_HOOK_REINSTALL);
     }
 
     /// Seamlessly promotes DeskPad's `WH_KEYBOARD_LL` hook back to the head (Position #1) of
@@ -393,8 +367,96 @@ impl WinKeyHook {
         if (st & (STATE_WIN_DOWN | STATE_SPOTLIGHT_SPACE_HELD)) != 0 {
             return;
         }
-        self.post_control(WM_HOOK_PROMOTE);
+        Self::post_control(&self.thread_id, WM_HOOK_PROMOTE);
     }
+}
+
+fn spawn_keyboard_hook_thread(
+    thread_id: Arc<AtomicU32>,
+    stop_flag: Arc<AtomicBool>,
+) -> Option<JoinHandle<()>> {
+    let (ready_tx, ready_rx) = mpsc::channel::<u32>();
+    let handle = std::thread::Builder::new()
+        .name("deskpad-hotkey-hook".to_string())
+        .spawn(move || unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+            // Force Win32 message queue creation BEFORE publishing our thread ID
+            let mut dummy = MSG::default();
+            let _ = PeekMessageW(&mut dummy, None, 0, 0, PM_NOREMOVE);
+            let tid = GetCurrentThreadId();
+            thread_id.store(tid, Ordering::Release);
+            let _ = ready_tx.send(tid);
+            if stop_flag.load(Ordering::Acquire) {
+                return;
+            }
+
+            let mut hook = HHOOK::default();
+            sync_hook_on_thread(&mut hook);
+
+            let mut msg = MSG::default();
+            while !stop_flag.load(Ordering::Acquire) && GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                match msg.message {
+                    WM_HOOK_SYNC => sync_hook_on_thread(&mut hook),
+                    WM_HOOK_REINSTALL => reinstall_hook_on_thread(&mut hook),
+                    WM_HOOK_PROMOTE => promote_hook_on_thread(&mut hook),
+                    _ => {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+            }
+
+            if !hook.is_invalid() {
+                let _ = UnhookWindowsHookEx(hook);
+            }
+        })
+        .ok();
+    let _ = ready_rx.recv_timeout(std::time::Duration::from_secs(2));
+    handle
+}
+
+fn spawn_fg_hook_thread(
+    thread_id: Arc<AtomicU32>,
+    stop_flag: Arc<AtomicBool>,
+) -> Option<JoinHandle<()>> {
+    let (ready_tx, ready_rx) = mpsc::channel::<u32>();
+    let handle = std::thread::Builder::new()
+        .name("deskpad-fg-hook".to_string())
+        .spawn(move || unsafe {
+            // Keep default normal priority: this thread performs DWM IPC, process-path, and
+            // token-elevation queries for EVENT_SYSTEM_FOREGROUND and must stay isolated from
+            // `deskpad-hotkey-hook`.
+            let mut dummy = MSG::default();
+            let _ = PeekMessageW(&mut dummy, None, 0, 0, PM_NOREMOVE);
+            let tid = GetCurrentThreadId();
+            thread_id.store(tid, Ordering::Release);
+            let _ = ready_tx.send(tid);
+            if stop_flag.load(Ordering::Acquire) {
+                return;
+            }
+
+            let mut fg_hook = HWINEVENTHOOK::default();
+            sync_fg_hook_on_thread(&mut fg_hook);
+
+            let mut msg = MSG::default();
+            while !stop_flag.load(Ordering::Acquire) && GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                match msg.message {
+                    WM_HOOK_SYNC => sync_fg_hook_on_thread(&mut fg_hook),
+                    WM_HOOK_REINSTALL => reinstall_fg_hook_on_thread(&mut fg_hook),
+                    _ => {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+            }
+
+            if !fg_hook.is_invalid() {
+                let _ = UnhookWinEvent(fg_hook);
+            }
+        })
+        .ok();
+    let _ = ready_rx.recv_timeout(std::time::Duration::from_secs(2));
+    handle
 }
 
 unsafe fn install_ll_keyboard_hook() -> windows::core::Result<HHOOK> {
@@ -426,10 +488,24 @@ unsafe fn sync_fg_hook_on_thread(fg_hook: &mut HWINEVENTHOOK) {
     } else if !want_win && !fg_hook.is_invalid() {
         let _ = UnhookWinEvent(*fg_hook);
         *fg_hook = HWINEVENTHOOK::default();
+        if let Ok(mut st) = elevated_start_state().lock() {
+            st.reset();
+        }
     }
 }
 
-unsafe fn sync_hook_on_thread(hook: &mut HHOOK, fg_hook: &mut HWINEVENTHOOK) {
+unsafe fn reinstall_fg_hook_on_thread(fg_hook: &mut HWINEVENTHOOK) {
+    if !fg_hook.is_invalid() {
+        let _ = UnhookWinEvent(*fg_hook);
+        *fg_hook = HWINEVENTHOOK::default();
+    }
+    if let Ok(mut st) = elevated_start_state().lock() {
+        st.reset();
+    }
+    sync_fg_hook_on_thread(fg_hook);
+}
+
+unsafe fn sync_hook_on_thread(hook: &mut HHOOK) {
     let want = WinKeyHook::needs_hook();
     if want && hook.is_invalid() {
         if let Ok(hh) = install_ll_keyboard_hook() {
@@ -439,24 +515,68 @@ unsafe fn sync_hook_on_thread(hook: &mut HHOOK, fg_hook: &mut HWINEVENTHOOK) {
         let _ = UnhookWindowsHookEx(*hook);
         *hook = HHOOK::default();
     }
-    sync_fg_hook_on_thread(fg_hook);
 }
 
-unsafe fn reinstall_hook_on_thread(hook: &mut HHOOK, fg_hook: &mut HWINEVENTHOOK) {
+unsafe fn reinstall_hook_on_thread(hook: &mut HHOOK) {
     if !hook.is_invalid() {
         let _ = UnhookWindowsHookEx(*hook);
         *hook = HHOOK::default();
-    }
-    if !fg_hook.is_invalid() {
-        let _ = UnhookWinEvent(*fg_hook);
-        *fg_hook = HWINEVENTHOOK::default();
     }
     if WinKeyHook::needs_hook() {
         if let Ok(hh) = install_ll_keyboard_hook() {
             *hook = hh;
         }
     }
-    sync_fg_hook_on_thread(fg_hook);
+}
+
+fn wait_for_start_menu_dismissal(
+    max_wait_ms: u64,
+    poll_ms: u64,
+    mut is_still_active: impl FnMut() -> bool,
+    mut should_abort: impl FnMut() -> bool,
+    mut sleep_fn: impl FnMut(u64),
+) -> bool {
+    let step = poll_ms.max(1);
+    let mut waited = 0u64;
+    while is_still_active() {
+        if should_abort() || waited >= max_wait_ms {
+            return false;
+        }
+        let nap = step.min(max_wait_ms - waited);
+        sleep_fn(nap);
+        waited = waited.saturating_add(nap);
+    }
+    true
+}
+
+fn dismiss_elevated_start_menu_and_toggle(hwnd: HWND, ipc_hwnd_raw: isize) {
+    if !system_status::dismiss_start_menu_if_verified(hwnd) {
+        return;
+    }
+    // Wait briefly on the normal-priority `deskpad-fg-hook` thread so Start Menu finishes hiding
+    // before `launchpad::open()` runs (avoids duplicate `VK_ESCAPE` and prevents Start Menu's
+    // async close from bouncing focus back to the elevated window during Launchpad's 120ms guard).
+    let _ = wait_for_start_menu_dismissal(
+        ELEVATED_START_DISMISS_WAIT_MS,
+        ELEVATED_START_DISMISS_POLL_MS,
+        || system_status::is_start_menu_still_foreground_active(hwnd),
+        || !WIN_KEY_ENABLED.load(Ordering::Relaxed) || GAME_FULLSCREEN_ACTIVE.load(Ordering::Relaxed),
+        |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
+    );
+    if !WIN_KEY_ENABLED.load(Ordering::Relaxed)
+        || GAME_FULLSCREEN_ACTIVE.load(Ordering::Relaxed)
+        || ipc_hwnd_raw == 0
+    {
+        return;
+    }
+    unsafe {
+        let _ = PostMessageW(
+            HWND(ipc_hwnd_raw as *mut _),
+            WM_DESKPAD_TOGGLE,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    }
 }
 
 unsafe extern "system" fn foreground_win_event_proc(
@@ -473,6 +593,14 @@ unsafe extern "system" fn foreground_win_event_proc(
     }
     let win_enabled = WIN_KEY_ENABLED.load(Ordering::Relaxed);
     if !win_enabled {
+        return;
+    }
+    let hwnd_raw = hwnd.0 as isize;
+    let is_duplicate = elevated_start_state()
+        .lock()
+        .map(|st| st.is_duplicate_hwnd(hwnd_raw))
+        .unwrap_or(false);
+    if is_duplicate {
         return;
     }
 
@@ -498,7 +626,7 @@ unsafe extern "system" fn foreground_win_event_proc(
         .lock()
         .map(|mut st| {
             st.on_foreground_changed(
-                hwnd.0 as isize,
+                hwnd_raw,
                 is_elevated,
                 is_start_menu,
                 win_enabled,
@@ -513,10 +641,7 @@ unsafe extern "system" fn foreground_win_event_proc(
 
     if should_takeover {
         let ipc_hwnd_raw = IPC_TARGET_HWND.load(Ordering::Relaxed);
-        let _ = mask_sender().send(MaskAction::DismissElevatedStartMenuAndToggle {
-            start_menu_hwnd_raw: hwnd.0 as isize,
-            ipc_hwnd_raw,
-        });
+        dismiss_elevated_start_menu_and_toggle(hwnd, ipc_hwnd_raw);
     }
 }
 
@@ -543,6 +668,28 @@ unsafe fn promote_hook_on_thread(hook: &mut HHOOK) {
     }
 }
 
+fn shutdown_message_thread(thread_id: &AtomicU32, handle: &mut Option<JoinHandle<()>>) {
+    // Handle both normal shutdown and slow-boot startup where `tid` wasn't ready yet.
+    let mut tid = thread_id.load(Ordering::Acquire);
+    if tid == 0 {
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            tid = thread_id.load(Ordering::Acquire);
+            if tid != 0 {
+                break;
+            }
+        }
+    }
+    if tid != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+    }
+    if let Some(h) = handle.take() {
+        let _ = h.join();
+    }
+}
+
 impl Drop for WinKeyHook {
     fn drop(&mut self) {
         WIN_KEY_ENABLED.store(false, Ordering::SeqCst);
@@ -550,26 +697,8 @@ impl Drop for WinKeyHook {
         IPC_TARGET_HWND.store(0, Ordering::SeqCst);
         reset_state();
         self.stop_flag.store(true, Ordering::Release);
-        // Handle both normal shutdown and slow-boot startup where `tid` wasn't ready in `new()`.
-        let mut tid = self.thread_id.load(Ordering::Acquire);
-        if tid == 0 {
-            for _ in 0..20 {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-                tid = self.thread_id.load(Ordering::Acquire);
-                if tid != 0 {
-                    break;
-                }
-            }
-        }
-        if tid != 0 {
-            unsafe {
-                let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
-            }
-        }
-        if let Some(h) = self.join_handle.take() {
-            // If tid was still published right after our poll, wait briefly or let stop_flag exit.
-            let _ = h.join();
-        }
+        shutdown_message_thread(&self.fg_thread_id, &mut self.fg_join_handle);
+        shutdown_message_thread(&self.thread_id, &mut self.join_handle);
     }
 }
 
@@ -581,12 +710,6 @@ enum MaskAction {
     CancelStartMenuAndToggle {
         win_vk: VIRTUAL_KEY,
         scan_code: u16,
-        ipc_hwnd_raw: isize,
-    },
-    /// Recovers a standalone `Win` press from an elevated foreground window (blocked by UIPI from
-    /// reaching `WH_KEYBOARD_LL`) by immediately dismissing Start Menu and opening Launchpad.
-    DismissElevatedStartMenuAndToggle {
-        start_menu_hwnd_raw: isize,
         ipc_hwnd_raw: isize,
     },
 }
@@ -610,26 +733,6 @@ fn mask_sender() -> &'static mpsc::Sender<MaskAction> {
                             ipc_hwnd_raw,
                         } => {
                             inject_start_menu_mask_and_release_win(win_vk, scan_code);
-                            if ipc_hwnd_raw != 0 {
-                                unsafe {
-                                    let _ = PostMessageW(
-                                        HWND(ipc_hwnd_raw as *mut _),
-                                        WM_DESKPAD_TOGGLE,
-                                        WPARAM(0),
-                                        LPARAM(0),
-                                    );
-                                }
-                            }
-                        }
-                        MaskAction::DismissElevatedStartMenuAndToggle {
-                            start_menu_hwnd_raw,
-                            ipc_hwnd_raw,
-                        } => {
-                            if start_menu_hwnd_raw != 0 {
-                                system_status::dismiss_start_menu_hwnd(HWND(
-                                    start_menu_hwnd_raw as *mut _,
-                                ));
-                            }
                             if ipc_hwnd_raw != 0 {
                                 unsafe {
                                     let _ = PostMessageW(
@@ -1035,11 +1138,15 @@ mod tests {
         assert!(!st.on_foreground_changed(300, true, false, true, false, false, false, 2000, 0));
         assert!(st.on_foreground_changed(200, false, true, true, false, false, false, 2200, 0));
 
-        // 3. Duplicate Start Menu foreground event within cooldown: MUST NOT double-toggle!
+        // 3. Duplicate Start Menu foreground event (even AFTER cooldown!) must be filtered by prev_fg_hwnd
         assert!(!st.on_foreground_changed(200, false, true, true, false, false, false, 2250, 0));
+        assert!(st.is_duplicate_hwnd(200));
+        assert!(!st.on_foreground_changed(200, false, true, true, false, false, false, 2900, 0));
 
         // 4. Focus returns to Argus (after closing Launchpad) -> next Win press MUST work again!
         assert!(!st.on_foreground_changed(300, true, false, true, false, false, false, 3000, 0));
+        assert!(!st.is_duplicate_hwnd(200));
+        assert!(st.is_duplicate_hwnd(300));
         assert!(st.on_foreground_changed(200, false, true, true, false, false, false, 3100, 0));
 
         // 5. Explicit mouse click over a visible native taskbar -> MUST NOT hijack!
@@ -1064,5 +1171,56 @@ mod tests {
         assert!(!st.on_foreground_changed(300, true, false, true, false, false, false, 9000, 0));
         assert!(!st.on_foreground_changed(400, false, false, true, false, false, false, 9100, 0));
         assert!(!st.on_foreground_changed(200, false, true, true, false, false, false, 9200, 0));
+    }
+
+    #[test]
+    fn wait_for_start_menu_dismissal_handles_immediate_poll_abort_and_timeout() {
+        // Already dismissed -> returns true without sleeping
+        let mut sleeps = Vec::new();
+        assert!(wait_for_start_menu_dismissal(
+            120,
+            8,
+            || false,
+            || false,
+            |ms| sleeps.push(ms),
+        ));
+        assert!(sleeps.is_empty());
+
+        // Dismisses on 3rd check -> stops polling early
+        let mut checks = 0;
+        let mut sleeps = Vec::new();
+        assert!(wait_for_start_menu_dismissal(
+            120,
+            8,
+            || {
+                checks += 1;
+                checks < 3
+            },
+            || false,
+            |ms| sleeps.push(ms),
+        ));
+        assert_eq!(sleeps, vec![8, 8]);
+
+        // Aborted (e.g. Win key disabled or shutdown) -> exits immediately returning false
+        let mut sleeps = Vec::new();
+        assert!(!wait_for_start_menu_dismissal(
+            120,
+            8,
+            || true,
+            || true,
+            |ms| sleeps.push(ms),
+        ));
+        assert!(sleeps.is_empty());
+
+        // Stays active past deadline -> bounds total sleep strictly to max_wait_ms
+        let mut sleeps = Vec::new();
+        assert!(!wait_for_start_menu_dismissal(
+            20,
+            8,
+            || true,
+            || false,
+            |ms| sleeps.push(ms),
+        ));
+        assert_eq!(sleeps, vec![8, 8, 4]);
     }
 }

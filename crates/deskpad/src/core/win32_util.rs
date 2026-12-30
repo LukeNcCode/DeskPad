@@ -21,11 +21,11 @@ use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, SendInput, SetActiveWindow, VK_LMENU, VK_MENU, VK_RMENU,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+    KEYEVENTF_KEYUP, SendInput, SetActiveWindow, VIRTUAL_KEY, VK_LMENU, VK_MENU, VK_RMENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, DestroyWindow, GetForegroundWindow,
+    AllowSetForegroundWindow, BringWindowToTop, DestroyWindow, GetForegroundWindow,
     GetWindowLongPtrW, GetWindowThreadProcessId, GWLP_USERDATA, IsHungAppWindow,
     SetForegroundWindow, SetWindowLongPtrW,
 };
@@ -34,6 +34,9 @@ const CF_UNICODETEXT_U32: u32 = 13;
 /// Magic `dwExtraInfo` tag on DeskPad's synthetic mask/unlock keystrokes so `WH_KEYBOARD_LL`
 /// ignores its own injected events without risking feedback loops.
 pub const DESKPAD_MASK_TAG: usize = 0x4450_574B; // "DPWK"
+/// Official Windows-unassigned virtual key code used by PowerToys & AutoHotkey (#MenuMaskKey)
+/// to cleanly cancel the Windows Start Menu / foreground Alt Menu without sticking modifiers.
+pub const VK_MENU_MASK: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
 
 /// RAII wrapper for a newly created `HWND` that destroys the window if initialization fails early.
 pub struct OwnedHwnd(HWND);
@@ -334,12 +337,56 @@ pub fn read_clipboard_text_safe(max_chars: usize) -> Option<String> {
     }
 }
 
+#[inline]
+fn make_tagged_key_input(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                dwFlags: flags,
+                dwExtraInfo: DESKPAD_MASK_TAG,
+                ..Default::default()
+            },
+        },
+    }
+}
+
+/// Builds the masked synthetic key sequence used when Windows Foreground Lock refuses
+/// `SetForegroundWindow`:
+/// - When neither Alt key is held, wraps `VK_MENU` with `VK_MENU_MASK (0xE8)` down/up so the
+///   foreground app's menu bar / Ribbon KeyTips are never activated.
+/// - When only Right Alt is held, wraps `VK_LMENU` with `VK_MENU_MASK`.
+/// - When Left Alt is already held, avoids injecting `VK_RMENU` (which maps to `Ctrl+Alt` on
+///   international AltGr layouts) and avoids releasing the user's held `VK_LMENU`; emits only a
+///   harmless `VK_MENU_MASK` pulse tagged with `DESKPAD_MASK_TAG`.
+fn build_foreground_unlock_inputs(lalt_down: bool, ralt_down: bool) -> ([INPUT; 4], usize) {
+    let empty = make_tagged_key_input(VK_MENU_MASK, KEYBD_EVENT_FLAGS::default());
+    let mut inputs = [empty; 4];
+    if !lalt_down {
+        let alt_vk = if ralt_down { VK_LMENU } else { VK_MENU };
+        inputs[0] = make_tagged_key_input(alt_vk, KEYBD_EVENT_FLAGS::default());
+        inputs[1] = make_tagged_key_input(VK_MENU_MASK, KEYBD_EVENT_FLAGS::default());
+        inputs[2] = make_tagged_key_input(VK_MENU_MASK, KEYEVENTF_KEYUP);
+        inputs[3] = make_tagged_key_input(alt_vk, KEYEVENTF_KEYUP);
+        (inputs, 4)
+    } else {
+        inputs[0] = make_tagged_key_input(VK_MENU_MASK, KEYBD_EVENT_FLAGS::default());
+        inputs[1] = make_tagged_key_input(VK_MENU_MASK, KEYEVENTF_KEYUP);
+        (inputs, 2)
+    }
+}
+
 /// Reliably activates a window across thread input queues (for Spotlight / Launchpad / Flyout),
 /// including when foreground focus sits in an AppContainer (`StartMenuExperienceHost.exe`) or
 /// elevated (High IL) process where `AttachThreadInput` may be rejected by Windows UIPI.
 pub fn force_activate_window(hwnd: HWND) {
     unsafe {
-        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let mut target_pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut target_pid));
+        if target_pid != 0 {
+            let _ = AllowSetForegroundWindow(target_pid);
+        }
         let fg = GetForegroundWindow();
         let fg_tid = if !fg.is_invalid() && fg != hwnd && !IsHungAppWindow(fg).as_bool() {
             GetWindowThreadProcessId(fg, None)
@@ -358,50 +405,16 @@ pub fn force_activate_window(hwnd: HWND) {
         }
 
         // Fallback when Windows Foreground Lock refuses `SetForegroundWindow` (e.g. AppContainer
-        // Start Menu or elevated foreground window): tap an unheld Alt key tagged with
-        // `DESKPAD_MASK_TAG` so our hook ignores it, unlocking foreground transfer cleanly.
+        // Start Menu or elevated foreground window): inject a `VK_MENU_MASK`-protected unlock
+        // sequence tagged with `DESKPAD_MASK_TAG` so our hook ignores it and menus never activate.
         if GetForegroundWindow() != hwnd {
             let lalt_down = (GetAsyncKeyState(VK_LMENU.0 as i32) as u16 & 0x8000) != 0;
             let ralt_down = (GetAsyncKeyState(VK_RMENU.0 as i32) as u16 & 0x8000) != 0;
-            let unlock_key = if !lalt_down && !ralt_down {
-                Some((VK_MENU, Default::default()))
-            } else if !ralt_down {
-                Some((VK_RMENU, KEYEVENTF_EXTENDEDKEY))
-            } else if !lalt_down {
-                Some((VK_LMENU, Default::default()))
-            } else {
-                None
-            };
-            if let Some((vk, ext)) = unlock_key {
-                let inputs = [
-                    INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: vk,
-                                dwFlags: ext,
-                                dwExtraInfo: DESKPAD_MASK_TAG,
-                                ..Default::default()
-                            },
-                        },
-                    },
-                    INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: vk,
-                                dwFlags: ext | KEYEVENTF_KEYUP,
-                                dwExtraInfo: DESKPAD_MASK_TAG,
-                                ..Default::default()
-                            },
-                        },
-                    },
-                ];
-                let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-                let _ = SetForegroundWindow(hwnd);
-                let _ = BringWindowToTop(hwnd);
-                let _ = SetActiveWindow(hwnd);
-            }
+            let (inputs, count) = build_foreground_unlock_inputs(lalt_down, ralt_down);
+            let _ = SendInput(&inputs[..count], std::mem::size_of::<INPUT>() as i32);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetActiveWindow(hwnd);
         }
     }
 }
@@ -778,5 +791,62 @@ mod tests {
             has_reparse_point_under(&tmp, Path::new(r"C:\Windows\System32\cmd.exe")),
             "Path outside base MUST fail closed (true)"
         );
+    }
+
+    #[test]
+    fn foreground_unlock_inputs_wrap_alt_with_menu_mask_and_avoid_ralt() {
+        let unpack = |inputs: &[INPUT]| -> Vec<(VIRTUAL_KEY, bool, usize)> {
+            inputs
+                .iter()
+                .map(|inp| {
+                    let ki = unsafe { inp.Anonymous.ki };
+                    (
+                        ki.wVk,
+                        (ki.dwFlags & KEYEVENTF_KEYUP) != KEYBD_EVENT_FLAGS::default(),
+                        ki.dwExtraInfo,
+                    )
+                })
+                .collect()
+        };
+
+        let (seq, len) = build_foreground_unlock_inputs(false, false);
+        assert_eq!(len, 4);
+        assert_eq!(
+            unpack(&seq[..len]),
+            vec![
+                (VK_MENU, false, DESKPAD_MASK_TAG),
+                (VK_MENU_MASK, false, DESKPAD_MASK_TAG),
+                (VK_MENU_MASK, true, DESKPAD_MASK_TAG),
+                (VK_MENU, true, DESKPAD_MASK_TAG),
+            ]
+        );
+
+        let (seq, len) = build_foreground_unlock_inputs(false, true);
+        assert_eq!(len, 4);
+        assert_eq!(
+            unpack(&seq[..len]),
+            vec![
+                (VK_LMENU, false, DESKPAD_MASK_TAG),
+                (VK_MENU_MASK, false, DESKPAD_MASK_TAG),
+                (VK_MENU_MASK, true, DESKPAD_MASK_TAG),
+                (VK_LMENU, true, DESKPAD_MASK_TAG),
+            ]
+        );
+
+        for ralt_down in [false, true] {
+            let (seq, len) = build_foreground_unlock_inputs(true, ralt_down);
+            assert_eq!(len, 2);
+            assert_eq!(
+                unpack(&seq[..len]),
+                vec![
+                    (VK_MENU_MASK, false, DESKPAD_MASK_TAG),
+                    (VK_MENU_MASK, true, DESKPAD_MASK_TAG),
+                ]
+            );
+            assert!(
+                seq[..len].iter().all(|inp| unsafe { inp.Anonymous.ki.wVk } != VK_RMENU),
+                "must never inject VK_RMENU when AltGr layouts may interpret it as Ctrl+Alt"
+            );
+        }
     }
 }
