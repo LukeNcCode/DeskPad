@@ -1492,6 +1492,34 @@ fn is_transient_shell_bridge_class(cls: &str) -> bool {
         )
 }
 
+const MAX_CORE_WINDOW_SCAN: usize = 128;
+
+/// Verifies that a lowercased Win32 image path resides directly under `<drive>:\windows\systemapps\`
+/// (with optional `\\?\` extended-length prefix) and matches `expected_file`.
+#[inline]
+fn is_system_apps_shell_exe(exe_lower: &str, expected_file: &str) -> bool {
+    let stripped = exe_lower.strip_prefix("\\\\?\\").unwrap_or(exe_lower);
+    let bytes = stripped.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
+        return false;
+    }
+    if !stripped[2..].starts_with("\\windows\\systemapps\\") {
+        return false;
+    }
+    let exe_file = std::path::Path::new(stripped)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    exe_file == expected_file
+}
+
+fn is_search_host_exe_path(hwnd: HWND) -> bool {
+    let Some(exe_lower) = get_window_exe_path_lower(hwnd) else {
+        return false;
+    };
+    is_system_apps_shell_exe(&exe_lower, "searchhost.exe")
+}
+
 /// Returns `true` if `hwnd` is Windows 11's `SearchHost.exe` XAML `CoreWindow`.
 /// On Windows 11 (22H2–24H2+), pressing standalone `Win` routes `EVENT_SYSTEM_FOREGROUND` to
 /// `SearchHost.exe` ~35ms before `StartMenuExperienceHost.exe` uncloaks, and keeps
@@ -1511,27 +1539,31 @@ pub fn is_search_host_window(hwnd: HWND) -> bool {
     if cls != "Windows.UI.Core.CoreWindow" {
         return false;
     }
-    let Some(exe_lower) = get_window_exe_path_lower(hwnd) else {
-        return false;
-    };
-    let exe_file = std::path::Path::new(&exe_lower)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
-    exe_file == "searchhost.exe"
+    is_search_host_exe_path(hwnd)
 }
 
 /// Returns `true` for transient Windows shell / IME / SearchHost bridge windows that may
 /// momentarily hold foreground focus between an elevated window and `StartMenuExperienceHost.exe`
 /// when pressing `Win`. Never matches desktop windows (`WorkerW`/`Progman`) or normal user apps.
 pub fn is_transient_shell_bridge_window(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
     let Some(cls) = get_window_class_name(hwnd) else {
         return false;
     };
     if is_transient_shell_bridge_class(&cls) {
         return true;
     }
-    cls == "Windows.UI.Core.CoreWindow" && is_search_host_window(hwnd)
+    if cls != "Windows.UI.Core.CoreWindow" {
+        return false;
+    }
+    unsafe {
+        if !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+            return false;
+        }
+    }
+    is_search_host_exe_path(hwnd)
 }
 
 /// Returns `true` if `hwnd` is either Windows 11's Start Menu (`StartMenuExperienceHost.exe`)
@@ -1552,7 +1584,10 @@ pub fn find_uncloaked_start_menu_window() -> Option<HWND> {
             PCWSTR::null(),
         )
         .unwrap_or_default();
-        while !cur.is_invalid() {
+        for _ in 0..MAX_CORE_WINDOW_SCAN {
+            if cur.is_invalid() {
+                break;
+            }
             if IsWindowVisible(cur).as_bool()
                 && !is_window_cloaked(cur)
                 && is_start_menu_experience_host_window(cur)
@@ -2612,5 +2647,41 @@ mod tests {
         assert!(!is_transient_shell_bridge_class("WorkerW"));
         assert!(!is_transient_shell_bridge_class("Progman"));
         assert!(!is_transient_shell_bridge_class("Chrome_WidgetWin_1"));
+    }
+
+    #[test]
+    fn system_apps_shell_exe_requires_windows_systemapps_prefix() {
+        assert!(is_system_apps_shell_exe(
+            r"c:\windows\systemapps\microsoftwindows.client.cbs_cw5n1h2txyewy\searchhost.exe",
+            "searchhost.exe"
+        ));
+        assert!(is_system_apps_shell_exe(
+            r"d:\windows\systemapps\microsoftwindows.client.cbs_cw5n1h2txyewy\searchhost.exe",
+            "searchhost.exe"
+        ));
+        assert!(is_system_apps_shell_exe(
+            r"\\?\c:\windows\systemapps\microsoftwindows.client.cbs_cw5n1h2txyewy\searchhost.exe",
+            "searchhost.exe"
+        ));
+        assert!(!is_system_apps_shell_exe(
+            r"c:\users\evil\searchhost.exe",
+            "searchhost.exe"
+        ));
+        assert!(!is_system_apps_shell_exe(
+            r"c:\users\evil\windows\systemapps\pkg\searchhost.exe",
+            "searchhost.exe"
+        ));
+        assert!(!is_system_apps_shell_exe(
+            r"c:\windows\systemapps_evil\pkg\searchhost.exe",
+            "searchhost.exe"
+        ));
+        assert!(!is_system_apps_shell_exe(
+            r"\\server\share\windows\systemapps\pkg\searchhost.exe",
+            "searchhost.exe"
+        ));
+        assert!(!is_system_apps_shell_exe(
+            r"c:\windows\systemapps\microsoftwindows.client.cbs_cw5n1h2txyewy\other.exe",
+            "searchhost.exe"
+        ));
     }
 }

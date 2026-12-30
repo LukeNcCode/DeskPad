@@ -593,3 +593,66 @@ fn recent_synthetic_start_menu_esc_is_ignored_only_right_after_open() {
     assert!(!should_ignore_recent_synthetic_esc(Some(40), 10, true, false, true));
     assert!(!should_ignore_recent_synthetic_esc(Some(40), 10, false, false, false));
 }
+
+#[test]
+fn wm_activate_deactivate_action_bounds_retries_cooldown_and_search_safety() {
+    // 1. Opening + Start/Search FG + fresh attempts + cooldown elapsed -> dismiss and reactivate.
+    assert_eq!(
+        classify_deactivate_action(150, true, false, false, true, false, 0, u64::MAX, u64::MAX),
+        DeactivateAction::DismissStartMenuAndReactivate
+    );
+
+    // 2. Cooldown active (local or shared synthetic Esc from open()/watchdog) -> reactivate only, no concurrent Esc.
+    assert_eq!(
+        classify_deactivate_action(150, true, false, false, true, true, 1, 20, u64::MAX),
+        DeactivateAction::ReactivateOnly
+    );
+    assert_eq!(
+        classify_deactivate_action(150, true, false, false, true, true, 0, u64::MAX, 25),
+        DeactivateAction::ReactivateOnly
+    );
+
+    // 3. Max retries exhausted -> stops retrying Esc; falls back to ReactivateOnly only inside 120ms Opening bounce.
+    assert_eq!(
+        classify_deactivate_action(200, true, false, false, true, true, START_MENU_DEACTIVATE_MAX_DISMISSES, 100, 100),
+        DeactivateAction::Close
+    );
+    assert_eq!(
+        classify_deactivate_action(80, true, false, false, true, true, START_MENU_DEACTIVATE_MAX_DISMISSES, 100, 100),
+        DeactivateAction::ReactivateOnly
+    );
+
+    // 4. Open state (220..320ms): only elevated takeover recovers Start/Search focus; normal Win/Dock open closes cleanly.
+    assert_eq!(
+        classify_deactivate_action(250, false, true, false, true, true, 0, u64::MAX, 100),
+        DeactivateAction::DismissStartMenuAndReactivate
+    );
+    assert_eq!(
+        classify_deactivate_action(250, false, true, false, true, false, 0, u64::MAX, 100),
+        DeactivateAction::Close
+    );
+
+    // 5. Active search query never triggers synthetic Esc (prevents clearing input or fighting intentional Win+S).
+    assert_eq!(
+        classify_deactivate_action(250, false, true, true, true, true, 0, u64::MAX, u64::MAX),
+        DeactivateAction::Close
+    );
+    assert_eq!(
+        classify_deactivate_action(80, true, false, true, true, true, 0, u64::MAX, u64::MAX),
+        DeactivateAction::ReactivateOnly
+    );
+
+    // 6. Past 320ms guard or non-Start/Search FG behaves like standard deactivate handling.
+    assert_eq!(
+        classify_deactivate_action(320, false, true, false, true, true, 0, u64::MAX, u64::MAX),
+        DeactivateAction::Close
+    );
+    assert_eq!(
+        classify_deactivate_action(80, true, false, false, false, false, 0, u64::MAX, u64::MAX),
+        DeactivateAction::ReactivateOnly
+    );
+    assert_eq!(
+        classify_deactivate_action(120, true, false, false, false, false, 0, u64::MAX, u64::MAX),
+        DeactivateAction::Close
+    );
+}

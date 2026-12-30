@@ -65,6 +65,10 @@ static LAST_SPOTLIGHT_LL_TRIGGER_MS: AtomicU64 = AtomicU64::new(0);
 /// Monotonic `GetTickCount64()` timestamp of the last standalone `Win` triggered by `WH_KEYBOARD_LL`
 /// so the elevated-window `EVENT_SYSTEM_FOREGROUND` fallback never double-toggles.
 static LAST_WIN_LL_TRIGGER_MS: AtomicU64 = AtomicU64::new(0);
+/// Monotonic `GetTickCount64()` timestamp of the last elevated-window Start Menu takeover show
+/// request so Launchpad's `WM_ACTIVATE(WA_INACTIVE)` guard only recovers late `Open`-phase
+/// Start/Search steals when an elevated takeover is actually in flight.
+static LAST_ELEVATED_START_TAKEOVER_MS: AtomicU64 = AtomicU64::new(0);
 /// Updated asynchronously from the main UI thread so `low_level_keyboard_proc` stays 100% pure-atomic
 /// (< 1µs, zero `OpenProcess`/shell queries) and NEVER triggers Windows' `LowLevelHooksTimeout` unhooking!
 static GAME_FULLSCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -98,9 +102,24 @@ fn is_ui_show_ready_for_dismiss(show_seq_before: u64) -> bool {
         && LAUNCHPAD_SHOW_COMPLETED_SEQ.load(Ordering::Acquire) != show_seq_before
 }
 
+/// Resolves the effective foreground handle for an out-of-context `EVENT_SYSTEM_FOREGROUND`
+/// delivery. Only overrides `event_hwnd` with `live_fg_hwnd` when:
+/// - `event_hwnd` is a transient shell bridge (e.g., closing Alt+Tab `XamlExplorerHostIslandWindow`
+///   delivered 3ms after an elevated app already gained live focus), OR
+/// - `live_fg_hwnd == prev_fg_hwnd` (stale intermediate bounce after focus already returned).
+/// Non-bridge intermediate windows (e.g., `E -> N -> StartMenu`) are preserved so
+/// `prev_fg_elevated` is properly cleared instead of being swallowed by `live_fg_hwnd`.
 #[inline]
-fn resolve_effective_foreground_hwnd(event_hwnd: isize, live_fg_hwnd: isize) -> isize {
-    if live_fg_hwnd != 0 && live_fg_hwnd != event_hwnd {
+fn resolve_effective_foreground_hwnd(
+    event_hwnd: isize,
+    live_fg_hwnd: isize,
+    prev_fg_hwnd: isize,
+    event_is_transient_shell_bridge: bool,
+) -> isize {
+    if live_fg_hwnd != 0
+        && live_fg_hwnd != event_hwnd
+        && (event_is_transient_shell_bridge || live_fg_hwnd == prev_fg_hwnd)
+    {
         live_fg_hwnd
     } else {
         event_hwnd
@@ -314,11 +333,22 @@ pub fn ms_since_last_spotlight_trigger() -> u64 {
     unsafe { GetTickCount64().saturating_sub(last) }
 }
 
+/// Milliseconds elapsed since the elevated-window Win-key fallback last posted a Start Menu
+/// takeover show request (`u64::MAX` if never or after `reset_state()`).
+pub fn ms_since_last_elevated_start_takeover() -> u64 {
+    let last = LAST_ELEVATED_START_TAKEOVER_MS.load(Ordering::Acquire);
+    if last == 0 {
+        return u64::MAX;
+    }
+    unsafe { GetTickCount64().saturating_sub(last) }
+}
+
 /// Resets cached Win-key & Spotlight key flags atomically (called immediately on lock/unlock/wake
 /// so a `Win+L` lock whose `WM_KEYUP` was swallowed by the Winlogon Secure Desktop can never poison
 /// the very first `Win` or `Alt+Space` press after unlocking!).
 pub fn reset_state() {
     KEY_STATE.store(0, Ordering::SeqCst);
+    LAST_ELEVATED_START_TAKEOVER_MS.store(0, Ordering::Release);
     WATCHDOG_GEN.fetch_add(1, Ordering::SeqCst);
     if let Ok(mut st) = elevated_start_state().lock() {
         st.reset();
@@ -885,6 +915,8 @@ fn dismiss_elevated_start_menu_and_toggle(hwnd: HWND, ipc_hwnd_raw: isize) {
     if !posted {
         return;
     }
+    let now_ms = unsafe { GetTickCount64().max(1) };
+    LAST_ELEVATED_START_TAKEOVER_MS.store(now_ms, Ordering::Release);
     let gen = WATCHDOG_GEN.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
     let _ = watchdog_sender().send(StartWatchdogTask {
         hwnd_raw: hwnd.0 as isize,
@@ -964,29 +996,46 @@ unsafe extern "system" fn foreground_win_event_proc(
     }
 
     // Filter stale out-of-order EVENT_SYSTEM_FOREGROUND deliveries (e.g., Alt+Tab's closing
-    // `XamlExplorerHostIslandWindow` firing 3ms AFTER an elevated app already took live focus!).
+    // `XamlExplorerHostIslandWindow` firing 3ms AFTER an elevated app already took live focus!)
+    // without swallowing non-bridge intermediate apps (`E -> N -> StartMenu`).
+    let event_raw = hwnd.0 as isize;
     let live_fg = GetForegroundWindow();
-    let effective_raw = resolve_effective_foreground_hwnd(hwnd.0 as isize, live_fg.0 as isize);
-    let effective_hwnd = HWND(effective_raw as *mut _);
-    let is_duplicate = elevated_start_state()
+    let live_raw = live_fg.0 as isize;
+    let prev_fg_hwnd = elevated_start_state()
         .lock()
-        .map(|st| st.is_duplicate_hwnd(effective_raw))
-        .unwrap_or(false);
-    if is_duplicate {
+        .map(|st| st.prev_fg_hwnd)
+        .unwrap_or(0);
+    let (event_is_bridge, checked_event_not_bridge) =
+        if live_raw != 0 && live_raw != event_raw && live_raw != prev_fg_hwnd {
+            let bridge = system_status::is_transient_shell_bridge_window(hwnd);
+            (bridge, !bridge)
+        } else {
+            (false, false)
+        };
+    let effective_raw =
+        resolve_effective_foreground_hwnd(event_raw, live_raw, prev_fg_hwnd, event_is_bridge);
+    if effective_raw != 0 && effective_raw == prev_fg_hwnd {
         return;
     }
+    let effective_hwnd = HWND(effective_raw as *mut _);
+    let effective_is_known_not_bridge = checked_event_not_bridge && effective_raw == event_raw;
 
     let mut takeover_target_hwnd = effective_hwnd;
     let mut is_start_menu = system_status::is_start_menu_experience_host_window(effective_hwnd);
     let (is_elevated, is_transient_shell_bridge) = if is_start_menu {
         (false, false)
-    } else if system_status::is_search_host_window(effective_hwnd) {
+    } else if !effective_is_known_not_bridge && system_status::is_search_host_window(effective_hwnd)
+    {
         // Reverse-order race guard: if `StartMenuExperienceHost.exe` ALREADY uncloaked 1ms before
         // `EVENT_SYSTEM_FOREGROUND(SearchHost.exe)` arrived, take over immediately targeting that
         // Start Menu window. Otherwise treat `SearchHost.exe` as a transient shell bridge so the
         // paired `EVENT_OBJECT_UNCLOAKED(StartMenuExperienceHost)` ~35ms later triggers takeover
         // (while standalone `Win+S` Search, which keeps Start Menu cloaked, is never hijacked!).
         if let Some(uncloaked_start) = system_status::find_uncloaked_start_menu_window() {
+            let mapped_raw = uncloaked_start.0 as isize;
+            if mapped_raw != 0 && mapped_raw == prev_fg_hwnd {
+                return;
+            }
             is_start_menu = true;
             takeover_target_hwnd = uncloaked_start;
             (false, false)
@@ -994,7 +1043,11 @@ unsafe extern "system" fn foreground_win_event_proc(
             (false, true)
         }
     } else {
-        let bridge = system_status::is_transient_shell_bridge_window(effective_hwnd);
+        let bridge = if effective_is_known_not_bridge {
+            false
+        } else {
+            system_status::is_transient_shell_bridge_window(effective_hwnd)
+        };
         let elev = if bridge {
             false
         } else {
@@ -1638,10 +1691,15 @@ mod tests {
         );
 
         // 7. Stale out-of-order Alt+Tab EVENT_SYSTEM_FOREGROUND (XamlExplorerHostIslandWindow arriving
-        //    3ms AFTER HiBit is already live foreground) resolves back to live HiBit HWND!
-        assert_eq!(resolve_effective_foreground_hwnd(0x809D8, 0xD01B8), 0xD01B8);
-        assert_eq!(resolve_effective_foreground_hwnd(0xD01B8, 0xD01B8), 0xD01B8);
-        assert_eq!(resolve_effective_foreground_hwnd(0xD01B8, 0), 0xD01B8);
+        //    3ms AFTER HiBit is already live foreground) resolves back to live HiBit HWND, while
+        //    non-bridge intermediate events (E -> N -> StartMenu) are preserved so `prev_fg_elevated`
+        //    is properly cleared!
+        assert_eq!(resolve_effective_foreground_hwnd(0x809D8, 0xD01B8, 0x1000, true), 0xD01B8);
+        assert_eq!(resolve_effective_foreground_hwnd(0x2000, 0x3000, 0x3000, false), 0x3000);
+        assert_eq!(resolve_effective_foreground_hwnd(0x4000, 0x5000, 0x3000, false), 0x4000);
+        assert_eq!(resolve_effective_foreground_hwnd(0x5000, 0x6000, 0x3000, false), 0x5000);
+        assert_eq!(resolve_effective_foreground_hwnd(0xD01B8, 0xD01B8, 0x1000, false), 0xD01B8);
+        assert_eq!(resolve_effective_foreground_hwnd(0xD01B8, 0, 0x1000, false), 0xD01B8);
     }
 
     #[test]
