@@ -617,6 +617,14 @@ impl LiquidGlassDockInner {
     }
 
     pub(super) fn refresh_tray_icons(&mut self) {
+        if self.tray_sync_pending {
+            self.tray_sync_pending = false;
+            if !self.dock_hwnd.is_invalid() {
+                unsafe {
+                    let _ = KillTimer(self.dock_hwnd, DOCK_TRAY_SYNC_DEBOUNCE_TIMER);
+                }
+            }
+        }
         let icons = self
             .tray_proxy
             .as_ref()

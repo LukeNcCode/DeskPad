@@ -820,7 +820,8 @@ impl TrayProxyInner {
         let _guard = CopyDataGuard(&self.in_copy_data);
 
         let mut handled_rect_reply: Option<LRESULT> = None;
-        let mut parsed_nim: Option<u32> = None;
+        let mut parsed_pkt: Option<ParsedTrayPacket> = None;
+        let mut raw_bytes_copy: Option<Vec<u8>> = None;
 
         unsafe {
             let cds_ptr = lparam.0 as *const COPYDATASTRUCT;
@@ -834,8 +835,10 @@ impl TrayProxyInner {
                     match cds.dwData {
                         1 => {
                             if let Some(pkt) = parse_shell_tray_data(bytes) {
-                                parsed_nim = Some(pkt.nim);
-                                self.apply_tray_packet(pkt);
+                                if pkt.nim == NIM_ADD {
+                                    raw_bytes_copy = Some(bytes.to_vec());
+                                }
+                                parsed_pkt = Some(pkt);
                             }
                         }
                         3 => {
@@ -853,10 +856,25 @@ impl TrayProxyInner {
                 return reply;
             }
 
+            // Synchronously capture `HICON` pixels BEFORE forwarding / returning `WM_COPYDATA`
+            // (the sender may call `DestroyIcon` immediately after `Shell_NotifyIconW` returns!).
+            let pre_extracted = parsed_pkt.as_ref().and_then(|pkt| {
+                if (pkt.flags & NIF_ICON) != 0 && !pkt.hicon.is_invalid() {
+                    icon_loader::pixels_from_hicon(pkt.hicon)
+                } else {
+                    None
+                }
+            });
+            let already_tracked = parsed_pkt
+                .as_ref()
+                .map(|pkt| self.has_tracked_icon(pkt.target_hwnd, pkt.uid, pkt.guid))
+                .unwrap_or(false);
+
             // Always forward transparently to verified real Explorer Shell_TrayWnd so native state stays synced!
+            let explorer_tray = self.resolve_explorer_tray();
             let mut fwd_res = 0usize;
             let mut fwd_sent = false;
-            if let Some(tray) = self.resolve_explorer_tray() {
+            if let Some(tray) = explorer_tray {
                 fwd_sent = SendMessageTimeoutW(
                     tray,
                     WM_COPYDATA,
@@ -867,6 +885,39 @@ impl TrayProxyInner {
                     Some(&mut fwd_res),
                 )
                 .0 != 0;
+            }
+
+            let parsed_nim = parsed_pkt.as_ref().map(|p| p.nim);
+
+            // If an app DeskPad isn't tracking yet replayed `NIM_ADD` (e.g. Wallpaper Engine / Qt /
+            // Electron retrying after `TaskbarCreated` once our 2s broadcast window elapsed) and real
+            // Explorer returned 0 only because Explorer ALREADY has that icon registered, probe real
+            // Explorer with `NIM_MODIFY`. If Explorer accepts `NIM_MODIFY`, adopt the icon cleanly
+            // and return 1 (TRUE) to break the app's retry loop!
+            if fwd_res == 0 && fwd_sent && parsed_nim == Some(NIM_ADD) && !already_tracked {
+                if let (Some(tray), Some(ref raw)) = (explorer_tray, raw_bytes_copy.as_ref()) {
+                    if let Some(mut patched) = patch_shell_tray_nim(raw, NIM_MODIFY) {
+                        let mod_cds = COPYDATASTRUCT {
+                            dwData: 1,
+                            cbData: patched.len() as u32,
+                            lpData: patched.as_mut_ptr() as *mut _,
+                        };
+                        let mut mod_res = 0usize;
+                        let mod_sent = SendMessageTimeoutW(
+                            tray,
+                            WM_COPYDATA,
+                            wparam,
+                            LPARAM(&mod_cds as *const COPYDATASTRUCT as isize),
+                            SMTO_ABORTIFHUNG,
+                            80,
+                            Some(&mut mod_res),
+                        )
+                        .0 != 0;
+                        if mod_sent && mod_res != 0 {
+                            fwd_res = mod_res;
+                        }
+                    }
+                }
             }
 
             // During DeskPad's own discovery `TaskbarCreated` broadcast, real Explorer never crashed
@@ -881,8 +932,37 @@ impl TrayProxyInner {
                 fwd_res = 1;
             }
 
+            // CRITICAL ANTI-JITTER INVARIANT:
+            // NEVER commit a `NIM_ADD` packet into `TrayStore` (nor post `WM_TRAY_ICONS_CHANGED`)
+            // when we are returning `0 (FALSE)` to the caller! Apps like Wallpaper Engine retry
+            // failed `NIM_ADD` calls every 1.0s and immediately tear down the failed attempt ~30ms
+            // later — committing a rejected `NIM_ADD` caused the Tray Flyout to violently bounce
+            // 4 -> 5 -> 4 icons every single second!
+            if let Some(pkt) = parsed_pkt {
+                if should_commit_tray_packet(pkt.nim, fwd_res) {
+                    self.apply_tray_packet_with_pixels(pkt, pre_extracted);
+                }
+            }
+
             LRESULT(fwd_res as isize)
         }
+    }
+
+    fn has_tracked_icon(&self, target_hwnd: HWND, uid: u32, guid: Option<GUID>) -> bool {
+        let Ok(st) = self.store.lock() else {
+            return false;
+        };
+        let key = TrayIconId {
+            hwnd_raw: target_hwnd.0 as isize,
+            uid,
+        };
+        if st.items.contains_key(&key) {
+            return true;
+        }
+        if let Some(g) = guid {
+            return st.items.values().any(|it| it.guid == Some(g));
+        }
+        false
     }
 
     fn try_answer_icon_rect(&self, bytes: &[u8]) -> Option<LRESULT> {
@@ -910,7 +990,21 @@ impl TrayProxyInner {
         Some(encode_icon_rect_reply(q.msg_type, rc))
     }
 
+    #[cfg(test)]
     fn apply_tray_packet(&self, pkt: ParsedTrayPacket) {
+        let extracted_pixels = if (pkt.flags & NIF_ICON) != 0 && !pkt.hicon.is_invalid() {
+            icon_loader::pixels_from_hicon(pkt.hicon)
+        } else {
+            None
+        };
+        self.apply_tray_packet_with_pixels(pkt, extracted_pixels);
+    }
+
+    fn apply_tray_packet_with_pixels(
+        &self,
+        pkt: ParsedTrayPacket,
+        extracted_pixels: Option<IconPixels>,
+    ) {
         // MSDN allows `NIF_GUID` operations (`NIM_DELETE` / `NIM_MODIFY` / `NIM_SETVERSION`) to
         // identify an existing icon purely by `guidItem` even if `hWnd` is NULL.
         if pkt.target_hwnd.is_invalid() && pkt.guid.is_none() {
@@ -936,15 +1030,9 @@ impl TrayProxyInner {
             return;
         }
 
-        // Synchronously extract HICON pixels BEFORE WM_COPYDATA returns (sender may DestroyIcon right after!).
-        // Also explicitly detect `NIF_ICON` with `hIcon == NULL`, which classic WeChat/QQ/Qt apps
+        // Explicitly detect `NIF_ICON` with `hIcon == NULL`, which classic WeChat/QQ/Qt apps
         // send on the "off" half of a tray blink cycle!
         let is_null_icon_blink = (pkt.flags & NIF_ICON) != 0 && pkt.hicon.is_invalid();
-        let extracted_pixels = if (pkt.flags & NIF_ICON) != 0 && !pkt.hicon.is_invalid() {
-            icon_loader::pixels_from_hicon(pkt.hicon)
-        } else {
-            None
-        };
 
         let mut changed = false;
         let mut fired_alert = false;
@@ -1384,6 +1472,25 @@ unsafe extern "system" fn child_def_wnd_proc(
 #[inline]
 fn is_forwardable_shell_msg(msg: u32) -> bool {
     msg == WM_COMMAND || (msg >= WM_USER && msg < WM_APP)
+}
+
+/// Returns `true` when `TrayProxy` should commit a parsed `SHELLTRAYDATA` packet into its local
+/// `TrayStore`. A rejected `NIM_ADD` (`final_res == 0`) must NEVER be added locally because the
+/// caller was told icon creation failed and will immediately tear down / retry it on a 1s loop.
+#[inline]
+fn should_commit_tray_packet(nim: u32, final_res: usize) -> bool {
+    nim != NIM_ADD || final_res != 0
+}
+
+/// Returns a copy of a valid `SHELLTRAYDATA` buffer with its `dwMessage` (`bytes[4..8]`) patched
+/// to `new_nim` (used to probe real Explorer with `NIM_MODIFY` when a `NIM_ADD` replay returned 0).
+fn patch_shell_tray_nim(bytes: &[u8], new_nim: u32) -> Option<Vec<u8>> {
+    if bytes.len() < 12 || read_u32_le(bytes, 0)? != SHELLTRAYDATA_SIGNATURE {
+        return None;
+    }
+    let mut patched = bytes.to_vec();
+    patched[4..8].copy_from_slice(&new_nim.to_le_bytes());
+    Some(patched)
 }
 
 unsafe extern "system" fn proxy_wnd_proc(
@@ -1992,5 +2099,46 @@ mod tests {
             assert!(tbl.SetProgressValue(proxy.proxy_hwnd, 42, 100).is_ok());
             assert!(tbl.SetProgressState(proxy.proxy_hwnd, TBPF_NOPROGRESS).is_ok());
         }
+    }
+
+    #[test]
+    fn rejects_failed_nim_add_without_jitter_and_patches_nim_modify_probe() {
+        // 1. A rejected `NIM_ADD` (`final_res == 0`, e.g. Wallpaper Engine's 1s `icon create err`
+        //    retry loop) must NEVER be committed into `TrayStore`, while accepted `NIM_ADD` and
+        //    normal `NIM_MODIFY` / `NIM_DELETE` packets proceed normally.
+        assert!(!should_commit_tray_packet(NIM_ADD, 0));
+        assert!(should_commit_tray_packet(NIM_ADD, 1));
+        assert!(should_commit_tray_packet(NIM_MODIFY, 0));
+        assert!(should_commit_tray_packet(NIM_MODIFY, 1));
+        assert!(should_commit_tray_packet(NIM_DELETE, 0));
+        assert!(should_commit_tray_packet(NIM_SETVERSION, 0));
+
+        // 2. `patch_shell_tray_nim` rewrites only `dwMessage` (`bytes[4..8]`) so DeskPad can
+        //    safely probe real Explorer with `NIM_MODIFY` when an untracked app replays `NIM_ADD`.
+        let mut buf = vec![0u8; 964];
+        buf[0..4].copy_from_slice(&SHELLTRAYDATA_SIGNATURE.to_le_bytes());
+        buf[4..8].copy_from_slice(&NIM_ADD.to_le_bytes());
+        buf[8..12].copy_from_slice(&956u32.to_le_bytes());
+        buf[12..16].copy_from_slice(&0x0003_0016u32.to_le_bytes());
+        buf[16..20].copy_from_slice(&1000u32.to_le_bytes());
+        buf[20..24].copy_from_slice(&(NIF_MESSAGE | NIF_ICON | NIF_TIP).to_le_bytes());
+        buf[24..28].copy_from_slice(&0x8002u32.to_le_bytes());
+        let tip: Vec<u16> = "Wallpaper Engine".encode_utf16().collect();
+        for (i, w) in tip.iter().enumerate() {
+            buf[32 + i * 2..32 + i * 2 + 2].copy_from_slice(&w.to_le_bytes());
+        }
+
+        let patched = patch_shell_tray_nim(&buf, NIM_MODIFY).expect("valid buffer must patch");
+        let parsed = parse_shell_tray_data(&patched).expect("patched buffer must re-parse cleanly");
+        assert_eq!(parsed.nim, NIM_MODIFY);
+        assert_eq!(parsed.target_hwnd.0 as usize, 0x0003_0016);
+        assert_eq!(parsed.uid, 1000);
+        assert_eq!(parsed.callback_msg, 0x8002);
+        assert_eq!(parsed.tooltip.as_deref(), Some("Wallpaper Engine"));
+        // Original buffer remains untouched
+        assert_eq!(read_u32_le(&buf, 4), Some(NIM_ADD));
+        // Invalid signature or short buffer returns None
+        assert!(patch_shell_tray_nim(&[0u8; 8], NIM_MODIFY).is_none());
+        assert!(patch_shell_tray_nim(&[0u8; 32], NIM_MODIFY).is_none());
     }
 }
