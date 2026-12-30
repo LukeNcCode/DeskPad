@@ -271,14 +271,14 @@ impl MappedNtfsIndex {
                 None,
             )
             .ok()?;
+            if file_handle.is_invalid() {
+                return None;
+            }
             let mut bhfi = BY_HANDLE_FILE_INFORMATION::default();
             if GetFileInformationByHandle(file_handle, &mut bhfi).is_err()
                 || (bhfi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
             {
                 let _ = CloseHandle(file_handle);
-                return None;
-            }
-            if file_handle.is_invalid() {
                 return None;
             }
             // Query exact size on the opened handle (eliminates metadata -> CreateFileW TOCTOU!)

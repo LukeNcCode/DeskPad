@@ -533,6 +533,13 @@ class TestPrepareRelease(unittest.TestCase):
         sanitized = pr.sanitize_untrusted_text("hi <a<at>t id=all></at> world")
         self.assertNotIn("<at ", sanitized.lower())
 
+        # Deeply nested (6+ layers) `<at>` tags must strip remaining angle brackets as fallback
+        deep_nested = "hi " + ("<a" * 8) + "<at>" + ("t>" * 8) + " id=all></at> world"
+        sanitized_deep = pr.sanitize_untrusted_text(deep_nested)
+        self.assertNotIn("<at", sanitized_deep.lower())
+        self.assertNotIn("<", sanitized_deep)
+        self.assertNotIn(">", sanitized_deep)
+
         # Filenames and branch names in PR/CI Feishu cards must strip backticks & `<at>` mentions
         low_risk = issue_sanitizer.RiskReport(
             level="low", flags=(), trusted_author=True, author_association="OWNER", requires_human_release=False

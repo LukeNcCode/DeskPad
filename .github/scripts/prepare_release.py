@@ -91,6 +91,8 @@ def sanitize_untrusted_text(raw: str, redact_hashes: bool = False) -> str:
         if updated == s:
             break
         s = updated
+    if _FEISHU_AT_RE.search(s):
+        s = s.replace("<", "").replace(">", "")
     s = _MASS_MENTION_RE.sub("[mention]", s)
     if redact_hashes:
         s = _HEX64_RE.sub("[redacted-hash]", s)

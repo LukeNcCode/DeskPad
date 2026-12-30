@@ -1042,6 +1042,7 @@ impl LiquidGlassDockInner {
                         if !bits.is_null() {
                             std::ptr::write_bytes(bits as *mut u8, 0, (w as usize) * (h as usize) * 4);
                         }
+                        let mut drawn_ok = false;
                         if dc_rt.BindDC(mem_dc, &client).is_ok() {
                             let scale = self.dpi / 96.0;
                             dc_rt.SetDpi(self.dpi, self.dpi);
@@ -1183,9 +1184,13 @@ impl LiquidGlassDockInner {
                             }
                             if dc_rt.EndDraw(None, None).is_err() {
                                 need_recreate_dc_target = true;
+                            } else {
+                                drawn_ok = true;
                             }
                         }
-                        let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+                        if drawn_ok && !need_recreate_dc_target {
+                            let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+                        }
                         SelectObject(mem_dc, old);
                         let _ = DeleteObject(hbmp);
                     }

@@ -1118,8 +1118,23 @@ fn would_downgrade_existing_wlan_profile(existing_xml: &str, new_xml: &str) -> b
     new_is_open && existing_is_secured
 }
 
+struct ZeroizeU16SliceGuard<'a>(&'a mut [u16]);
+
+impl Drop for ZeroizeU16SliceGuard<'_> {
+    fn drop(&mut self) {
+        for unit in self.0.iter_mut() {
+            unsafe {
+                std::ptr::write_volatile(unit, 0);
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 fn set_and_connect_wlan_profile_sync(profile_name: &str, xml: &str) -> bool {
     let mut xml_w: Vec<u16> = xml.encode_utf16().chain(std::iter::once(0)).collect();
+    // Scrub plaintext Wi-Fi passphrase XML from heap memory on ALL exit paths (including early return).
+    let xml_guard = ZeroizeU16SliceGuard(&mut xml_w);
     let prof_w: Vec<u16> = profile_name
         .encode_utf16()
         .chain(std::iter::once(0))
@@ -1170,7 +1185,7 @@ fn set_and_connect_wlan_profile_sync(profile_name: &str, xml: &str) -> bool {
                             handle,
                             &iface_guid,
                             0,
-                            PCWSTR(xml_w.as_ptr()),
+                            PCWSTR(xml_guard.0.as_ptr()),
                             PCWSTR::null(),
                             true,
                             None,
@@ -1181,7 +1196,7 @@ fn set_and_connect_wlan_profile_sync(profile_name: &str, xml: &str) -> bool {
                                 handle,
                                 &iface_guid,
                                 WLAN_PROFILE_USER,
-                                PCWSTR(xml_w.as_ptr()),
+                                PCWSTR(xml_guard.0.as_ptr()),
                                 PCWSTR::null(),
                                 true,
                                 None,
@@ -1206,11 +1221,6 @@ fn set_and_connect_wlan_profile_sync(profile_name: &str, xml: &str) -> bool {
             WlanFreeMemory(iface_list_ptr as *const c_void);
         }
         let _ = WlanCloseHandle(handle, None);
-        // Scrub plaintext Wi-Fi passphrase XML from heap memory immediately after WlanSetProfile.
-        for unit in xml_w.iter_mut() {
-            std::ptr::write_volatile(unit, 0);
-        }
-        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
         ok
     }
 }
@@ -1593,5 +1603,16 @@ mod tests {
             Some(0xBC17B82FA100)
         );
         assert_eq!(parse_bt_mac_from_str("这是一个完全没有MAC地址的中文字符串🔥🔥🔥"), None);
+    }
+
+    #[test]
+    fn zeroize_u16_guard_clears_buffer_on_early_return() {
+        let mut secret: Vec<u16> = "s3cr3t-wifi-passphrase".encode_utf16().collect();
+        let simulate_early_return = |buf: &mut [u16]| -> bool {
+            let _guard = ZeroizeU16SliceGuard(buf);
+            false
+        };
+        assert!(!simulate_early_return(&mut secret));
+        assert!(secret.iter().all(|&unit| unit == 0));
     }
 }
