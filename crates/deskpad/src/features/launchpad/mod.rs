@@ -1820,7 +1820,12 @@ unsafe extern "system" fn ipc_wnd_proc(
                     return LRESULT(0);
                 }
                 WM_DESKPAD_REFRESH => {
-                    let moved = app_vault::auto_collect_new_user_shortcuts();
+                    // Never auto-collect while an explicit collect/restore operation is in flight!
+                    let moved = if app.vault_op_in_flight.load(Ordering::Acquire) {
+                        false
+                    } else {
+                        app_vault::auto_collect_new_user_shortcuts()
+                    };
                     if moved {
                         if let Some(ref mut dock) = app.dock {
                             dock.on_vault_changed();

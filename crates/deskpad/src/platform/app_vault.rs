@@ -1,12 +1,18 @@
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, RECT,
+};
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM, MOVEFILE_COPY_ALLOWED, MOVEFILE_REPLACE_EXISTING,
     MOVEFILE_WRITE_THROUGH, MOVE_FILE_FLAGS, MoveFileExW,
@@ -29,6 +35,11 @@ pub struct VaultState {
     /// into DeskPad's Launchpad vault so Desktop stays clean like macOS.
     #[serde(default = "default_true")]
     pub auto_collect_new: bool,
+    /// True when a restore operation completed only partially (e.g. a locked file remained in Vault).
+    /// Suppresses `auto_collect_new_user_shortcuts()` even across restarts so already-restored icons
+    /// are NEVER re-collected back into the Vault while waiting for a retry.
+    #[serde(default)]
+    pub restore_pending: bool,
     #[serde(skip)]
     pub load_failed_io: bool,
 }
@@ -42,8 +53,93 @@ impl Default for VaultState {
         Self {
             collected: false,
             auto_collect_new: true,
+            restore_pending: false,
             load_failed_io: false,
         }
+    }
+}
+
+struct VaultOpController {
+    mutex: Mutex<()>,
+    active: AtomicBool,
+    suppress_until_ms: AtomicU64,
+}
+
+impl VaultOpController {
+    const fn new() -> Self {
+        Self {
+            mutex: Mutex::new(()),
+            active: AtomicBool::new(false),
+            suppress_until_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn extend_suppression(&self, duration_ms: u64) {
+        let target = monotonic_ms().saturating_add(duration_ms);
+        let _ = self.suppress_until_ms.fetch_max(target, Ordering::SeqCst);
+    }
+
+    fn is_suppressed(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+            || monotonic_ms() < self.suppress_until_ms.load(Ordering::Acquire)
+    }
+
+    fn enter(&self, suppress_after_ms: u64) -> VaultOpGuard<'_> {
+        let lock = self
+            .mutex
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.active.store(true, Ordering::SeqCst);
+        VaultOpGuard {
+            _lock: lock,
+            controller: self,
+            suppress_after_ms,
+        }
+    }
+
+    fn try_lock(&self) -> Option<MutexGuard<'_, ()>> {
+        self.mutex.try_lock().ok()
+    }
+}
+
+/// Process-wide serializer & suppression state preventing directory-watcher `auto_collect_new`
+/// from racing with in-flight `restore_desktop_apps()` / `collect_desktop_apps()` operations.
+static GLOBAL_VAULT_OP: VaultOpController = VaultOpController::new();
+static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+fn monotonic_ms() -> u64 {
+    MONO_EPOCH
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis()
+        .min(u64::MAX as u128) as u64
+}
+
+/// Returns `true` while an explicit collect/restore is executing or during the post-operation
+/// directory-watcher cooldown window, preventing `WM_DESKPAD_REFRESH` from re-collecting icons
+/// that were just restored to the Desktop.
+pub fn is_auto_collect_suppressed() -> bool {
+    GLOBAL_VAULT_OP.is_suppressed()
+}
+
+struct VaultOpGuard<'a> {
+    _lock: MutexGuard<'a, ()>,
+    controller: &'a VaultOpController,
+    suppress_after_ms: u64,
+}
+
+impl<'a> VaultOpGuard<'a> {
+    fn enter(suppress_after_ms: u64) -> VaultOpGuard<'static> {
+        GLOBAL_VAULT_OP.enter(suppress_after_ms)
+    }
+}
+
+impl Drop for VaultOpGuard<'_> {
+    fn drop(&mut self) {
+        if self.suppress_after_ms > 0 {
+            self.controller.extend_suppression(self.suppress_after_ms);
+        }
+        self.controller.active.store(false, Ordering::SeqCst);
     }
 }
 
@@ -229,51 +325,131 @@ fn is_public_desktop_dir(dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Pure layout-persistence logic when transitioning from Original Desktop -> Clean Desktop,
+/// or when collecting newly added shortcuts while already in Clean Desktop.
+/// Returns `Some(clean_layout_to_apply)` when DeskPad should reposition icons into this display's
+/// saved Clean Desktop layout, or `None` when icons should stay in place (either because we were
+/// already in Clean mode or because this display profile has no saved Clean layout yet).
+fn apply_collect_layout_transition(
+    prev_state: &VaultState,
+    profile_key: &str,
+    work_rects: &[RECT],
+    live_before: Option<&DesktopLayout>,
+    moved_keys: &[String],
+    orig: &mut DesktopLayout,
+    clean: &mut DesktopLayout,
+) -> Option<DesktopLayout> {
+    if !prev_state.collected {
+        // Switching Original Desktop -> Clean Desktop:
+        // Save full Original Desktop positions strictly under THIS display profile.
+        if let Some(live) = live_before {
+            orig.merge_profile_from(profile_key, live, work_rects);
+        }
+        let resolved_clean = clean.resolve_for_profile(profile_key, work_rects);
+        if let Some(ref resolved) = resolved_clean {
+            if !clean.has_profile(profile_key) {
+                clean.replace_profile(profile_key, resolved.items.clone());
+            }
+        }
+        resolved_clean
+    } else if !prev_state.restore_pending {
+        // Already in Clean Desktop ("收纳新增应用到启动台"):
+        // 1. Record ONLY the newly collected shortcuts into Original Desktop (preserving Original's
+        //    existing folder/system icon positions!).
+        // 2. Refresh Clean Desktop's saved positions from `live_before` minus `moved_keys` so any
+        //    folders rearranged in Clean mode are preserved instead of snapping back to stale coords!
+        if let Some(live) = live_before {
+            if !moved_keys.is_empty() {
+                orig.merge_profile_only_keys(profile_key, live, moved_keys, work_rects);
+            }
+            let moved_set: HashSet<String> =
+                moved_keys.iter().map(|s| s.to_lowercase()).collect();
+            let remaining_clean = live
+                .items
+                .iter()
+                .filter(|(k, _)| !moved_set.contains(k.as_str()))
+                .map(|(k, v)| (k.clone(), *v))
+                .collect();
+            clean.replace_profile(profile_key, remaining_clean);
+        }
+        None
+    } else {
+        // Retrying collect after a partial restore: NEVER overwrite Clean Desktop snapshot with
+        // half-restored icons; restore the clean snapshot for this display profile if available.
+        clean.resolve_for_profile(profile_key, work_rects)
+    }
+}
+
 /// Switches to Clean/Organized Desktop:
-/// 1. Saves current Original Desktop full coordinates into Snapshot #1 (`original_layout.json`).
+/// 1. Saves current Original Desktop full coordinates into Snapshot #1 (`original_layout.json`)
+///    isolated by the active display topology (`profile_key`).
 /// 2. Collects ONLY app shortcuts into Vault (leaving all real documents/folders untouched in place!).
-/// 3. Restores Snapshot #2 (`clean_layout.json`) so folders/documents/system icons glide into their
-///    independent Clean Desktop arrangement!
+/// 3. Restores Snapshot #2 (`clean_layout.json`) for THIS display profile so folders/documents/system
+///    icons glide into their independent Clean Desktop arrangement!
 pub fn collect_desktop_apps() -> VaultState {
+    let _vault_guard = VaultOpGuard::enter(800);
     ensure_vault_dirs();
     desktop_icons::set_desktop_icons_visible(true);
 
     let prev_state = VaultState::load();
+    let profile_key = layout_store::current_display_profile_key();
+    let work_rects = layout_store::active_monitor_work_rects();
 
-    // 1. If currently on Original Desktop, snapshot EVERY icon's position into original_layout.json
-    if !prev_state.collected {
-        if let Some(live_layout) = layout_store::capture_desktop_layout() {
-            let mut orig = load_original_layout();
-            orig.merge_from(&live_layout);
-            orig.save(&original_layout_path());
-        }
-    }
+    // 1. Capture live coordinates BEFORE moving any files
+    let live_before = layout_store::capture_desktop_layout();
 
     // 2. Move ONLY app shortcuts from User Desktop -> Vault\user\
+    let mut moved_keys = Vec::new();
     if let Some(user_desktop) = desktop_icons::get_user_desktop_path() {
-        let _ = move_matching_entries(&user_desktop, &vault_user_dir(), true, false);
+        moved_keys.extend(move_matching_entries(
+            &user_desktop,
+            &vault_user_dir(),
+            true,
+            false,
+        ));
     }
 
     // 3. Move ONLY app shortcuts from Public Desktop -> Vault\public\ (elevated helper if needed)
     if let Some(public_desktop) = shortcuts::get_public_desktop_path() {
-        move_public_shortcuts_with_elevation(&public_desktop, &vault_public_dir());
+        moved_keys.extend(move_public_shortcuts_with_elevation(
+            &public_desktop,
+            &vault_public_dir(),
+        ));
     }
+
+    let orig_path = original_layout_path();
+    let clean_path = clean_layout_path();
+    let mut orig = load_original_layout();
+    let mut clean = DesktopLayout::load(&clean_path);
+    let clean_to_apply = apply_collect_layout_transition(
+        &prev_state,
+        &profile_key,
+        &work_rects,
+        live_before.as_ref(),
+        &moved_keys,
+        &mut orig,
+        &mut clean,
+    );
+    orig.save(&orig_path);
+    clean.save(&clean_path);
 
     let mut state = VaultState::load();
     state.collected = true;
+    state.restore_pending = false;
     state.save();
 
-    // 4. Switch desktop icons to Snapshot #2 (`clean_layout.json`), or initialize it on first switch!
-    let clean_path = clean_layout_path();
-    let clean_layout = DesktopLayout::load(&clean_path);
-    if !clean_layout.items.is_empty() {
-        layout_store::restore_full_layout(&clean_layout, &[]);
+    // 4. Switch desktop icons to Snapshot #2 (`clean_layout.json`) for THIS display profile,
+    //    or initialize this display profile's Clean snapshot on first switch!
+    if let Some(clean_for_display) = clean_to_apply {
+        layout_store::restore_full_layout_after_collect(&clean_for_display, &moved_keys);
+    } else if !prev_state.collected {
+        layout_store::wait_for_collect_removal(&moved_keys);
+        if let Some(initial_clean) = layout_store::capture_desktop_layout() {
+            clean.replace_profile(&profile_key, initial_clean.items);
+            clean.save(&clean_path);
+        }
     } else {
         layout_store::refresh_desktop_view();
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        if let Some(initial_clean) = layout_store::capture_desktop_layout() {
-            initial_clean.save(&clean_path);
-        }
     }
 
     state
@@ -284,8 +460,18 @@ pub fn collect_desktop_apps() -> VaultState {
 /// `DeskPadAutoStart`), ALSO silently collects new `Public\Desktop` shortcuts into `Vault\public\`
 /// with ZERO UAC prompts so upgrading installers never leave duplicate icons behind!
 pub fn auto_collect_new_user_shortcuts() -> bool {
+    // Never race with an active collect/restore operation or its trailing watcher notifications!
+    if is_auto_collect_suppressed() {
+        return false;
+    }
+    let Some(_lock) = GLOBAL_VAULT_OP.try_lock() else {
+        return false;
+    };
+    if is_auto_collect_suppressed() {
+        return false;
+    }
     let state = VaultState::load();
-    if !state.collected || !state.auto_collect_new {
+    if !state.collected || !state.auto_collect_new || state.restore_pending {
         return false;
     }
     let user_desktop = desktop_icons::get_user_desktop_path();
@@ -303,6 +489,8 @@ pub fn auto_collect_new_user_shortcuts() -> bool {
         return false;
     }
 
+    let profile_key = layout_store::current_display_profile_key();
+    let work_rects = layout_store::active_monitor_work_rects();
     let live_before = layout_store::capture_desktop_layout();
     let mut moved = Vec::new();
     if has_user {
@@ -319,7 +507,7 @@ pub fn auto_collect_new_user_shortcuts() -> bool {
     if !moved.is_empty() {
         if let Some(live) = live_before {
             let mut orig = load_original_layout();
-            orig.merge_only_keys(&live, &moved);
+            orig.merge_profile_only_keys(&profile_key, &live, &moved, &work_rects);
             orig.save(&original_layout_path());
         }
         layout_store::refresh_desktop_view();
@@ -329,20 +517,30 @@ pub fn auto_collect_new_user_shortcuts() -> bool {
 }
 
 /// Switches back to Original Desktop:
-/// 1. Saves current Clean Desktop arrangement (folders/documents/system icons) into Snapshot #2 (`clean_layout.json`).
+/// 1. Saves current Clean Desktop arrangement (folders/documents/system icons) into Snapshot #2
+///    (`clean_layout.json`) strictly under the active display profile (never wiping other screens!).
 /// 2. Restores all collected app shortcuts from Vault back onto User + Public Desktop.
-/// 3. Restores FULL Snapshot #1 (`original_layout.json`) — repositioning BOTH restored app shortcuts
-///    AND all real folders/documents/system icons back to their exact Original Desktop coordinates!
+/// 3. Restores FULL Snapshot #1 (`original_layout.json`) for THIS display profile — repositioning
+///    BOTH restored app shortcuts AND all real folders/documents/system icons back to their exact
+///    Original Desktop coordinates without smashing layouts across different screen resolutions!
 pub fn restore_desktop_apps() -> VaultState {
+    // Hold process-wide vault lock & suppress directory-watcher auto-collect for 2.5s after completion
+    // so restored shortcuts are NEVER sucked right back into the Vault mid-restore!
+    let _vault_guard = VaultOpGuard::enter(2500);
     ensure_vault_dirs();
     desktop_icons::set_desktop_icons_visible(true);
 
     let prev_state = VaultState::load();
+    let profile_key = layout_store::current_display_profile_key();
+    let work_rects = layout_store::active_monitor_work_rects();
 
-    // 1. Save Clean Desktop snapshot BEFORE switching back to Original Desktop!
-    if prev_state.collected {
+    // 1. Save Clean Desktop snapshot for THIS display profile BEFORE switching back to Original Desktop!
+    if prev_state.collected && !prev_state.restore_pending {
         if let Some(live_clean) = layout_store::capture_desktop_layout() {
-            live_clean.save(&clean_layout_path());
+            let clean_path = clean_layout_path();
+            let mut clean = DesktopLayout::load(&clean_path);
+            clean.replace_profile(&profile_key, live_clean.items);
+            clean.save(&clean_path);
         }
     }
 
@@ -379,21 +577,35 @@ pub fn restore_desktop_apps() -> VaultState {
     let mut state = VaultState::load();
     if !remaining_user && !remaining_pub {
         state.collected = false;
+        state.restore_pending = false;
     } else {
         state.collected = true;
+        state.restore_pending = true;
         crate::core::logger::log_warn(
             "vault",
             &format!(
-                "partial restore: remaining items still in vault (user={}, public={}); keeping collected=true for retry",
+                "partial restore: remaining items still in vault (user={}, public={}); keeping collected=true & restore_pending=true for retry",
                 remaining_user, remaining_pub
             ),
         );
     }
     state.save();
 
-    // 3. Apply FULL Original Desktop snapshot (restored shortcuts + folders + documents + system icons!)
-    let original_layout = load_original_layout();
-    layout_store::restore_full_layout(&original_layout, &restored_keys);
+    // 3. Apply FULL Original Desktop snapshot for THIS display profile (restored shortcuts + folders + documents + system icons!)
+    let orig_path = original_layout_path();
+    let mut original_layout = load_original_layout();
+    if let Some(orig_for_display) = original_layout.resolve_for_profile(&profile_key, &work_rects) {
+        if !original_layout.has_profile(&profile_key) {
+            original_layout.replace_profile(&profile_key, orig_for_display.items.clone());
+            original_layout.save(&orig_path);
+        }
+        layout_store::restore_full_layout(&orig_for_display, &restored_keys);
+    } else {
+        // Brand-new display topology (e.g. first restore on 1920x1080 external monitor while legacy
+        // original_layout was captured on 2560x1600 laptop): let Explorer arrange natively instead
+        // of smashing incompatible coordinates; next collect will save this display's own profile!
+        layout_store::refresh_desktop_view();
+    }
     state
 }
 
@@ -405,6 +617,8 @@ fn restore_vault_dirs_for_test(
     public_desktop: &Path,
     state_file: &Path,
 ) -> VaultState {
+    let controller = VaultOpController::new();
+    let _vault_guard = controller.enter(2500);
     let _ = move_matching_entries(vault_user, user_desktop, false, false);
     let _ = move_matching_entries(vault_public, public_desktop, false, false);
     let mut state: VaultState = match persistence::load_json_with_backup(state_file) {
@@ -414,6 +628,7 @@ fn restore_vault_dirs_for_test(
     let still_has_items =
         has_any_entries_or_unreadable(vault_user) || has_any_entries_or_unreadable(vault_public);
     state.collected = still_has_items;
+    state.restore_pending = still_has_items;
     let _ = persistence::atomic_write_json(state_file, &state, true);
     state
 }
@@ -643,45 +858,145 @@ fn move_matching_entries(
     moved
 }
 
-fn move_public_shortcuts_with_elevation(src_dir: &Path, dst_dir: &Path) {
-    if !has_collectable_shortcuts(src_dir) {
-        return;
+fn list_collectable_filenames(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir)
+        .ok()
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| is_collectable_app_shortcut(&e.path()))
+                .filter_map(|e| e.file_name().into_string().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn list_restorable_filenames(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir)
+        .ok()
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| {
+                    let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+                    name != "desktop.ini" && name != "thumbs.db" && !e.path().is_dir()
+                })
+                .filter_map(|e| e.file_name().into_string().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn list_all_filenames_lower(dir: &Path) -> HashSet<String> {
+    fs::read_dir(dir)
+        .ok()
+        .map(|rd| {
+            rd.flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .map(|s| s.to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Reconciles which source filenames actually left `src_dir` after an elevated collect helper
+/// exited 0, preventing locked/unmoved shortcuts from being stripped out of `clean_layout` or
+/// erroneously recorded into `orig`.
+fn reconcile_removed_source_names(
+    already_moved: Vec<String>,
+    src_before_elevation: &[String],
+    src_dir: &Path,
+) -> Vec<String> {
+    let mut result = already_moved;
+    for name in src_before_elevation {
+        if !src_dir.join(name).exists()
+            && !result.iter().any(|existing| existing.eq_ignore_ascii_case(name))
+        {
+            result.push(name.clone());
+        }
     }
-    let _ = move_matching_entries(src_dir, dst_dir, true, true);
-    if !has_collectable_shortcuts(src_dir) {
-        return;
+    result
+}
+
+/// Reconciles which destination filenames actually landed in `dst_dir` after an elevated restore
+/// helper exited 0 (accounting for locked items remaining in `src_dir` and conflict renames such
+/// as `Foo (2).lnk`).
+fn reconcile_restored_dest_names(
+    mut already_moved: Vec<String>,
+    src_before_elevation: &[String],
+    dst_before_elevation: &HashSet<String>,
+    src_dir: &Path,
+    dst_dir: &Path,
+) -> Vec<String> {
+    already_moved.retain(|n| dst_dir.join(n).exists());
+    if let Ok(rd) = fs::read_dir(dst_dir) {
+        for e in rd.flatten() {
+            if let Ok(name) = e.file_name().into_string() {
+                let lower = name.to_ascii_lowercase();
+                if !dst_before_elevation.contains(&lower)
+                    && !already_moved
+                        .iter()
+                        .any(|existing| existing.eq_ignore_ascii_case(&name))
+                {
+                    already_moved.push(name);
+                }
+            }
+        }
     }
-    let _ = run_elevated_self_args(&format!(
+    for name in src_before_elevation {
+        if !src_dir.join(name).exists()
+            && dst_dir.join(name).exists()
+            && !already_moved
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(name))
+        {
+            already_moved.push(name.clone());
+        }
+    }
+    already_moved
+}
+
+fn move_public_shortcuts_with_elevation(src_dir: &Path, dst_dir: &Path) -> Vec<String> {
+    if !has_collectable_shortcuts(src_dir) {
+        return Vec::new();
+    }
+    let mut moved = move_matching_entries(src_dir, dst_dir, true, true);
+    if !has_collectable_shortcuts(src_dir) {
+        return moved;
+    }
+    let remaining_before = list_collectable_filenames(src_dir);
+    if run_elevated_self_args(&format!(
         "--move-shortcuts {} {}",
         shortcuts::quote_windows_arg(&src_dir.to_string_lossy()),
         shortcuts::quote_windows_arg(&dst_dir.to_string_lossy()),
-    ));
+    )) {
+        moved.retain(|n| dst_dir.join(n).exists());
+        return reconcile_removed_source_names(moved, &remaining_before, src_dir);
+    }
+    moved.retain(|n| dst_dir.join(n).exists());
+    moved
 }
 
 fn restore_public_with_elevation(src_dir: &Path, dst_dir: &Path) -> Vec<String> {
     if !has_any_entries(src_dir) {
         return Vec::new();
     }
-    let expected: Vec<String> = fs::read_dir(src_dir)
-        .ok()
-        .map(|rd| {
-            rd.flatten()
-                .filter(|e| !e.path().is_dir())
-                .filter_map(|e| e.file_name().into_string().ok())
-                .collect()
-        })
-        .unwrap_or_default();
-
     let mut moved = move_matching_entries(src_dir, dst_dir, false, true);
     if !has_any_entries(src_dir) {
         return moved;
     }
+    let remaining_before = list_restorable_filenames(src_dir);
+    let dst_before = list_all_filenames_lower(dst_dir);
     if run_elevated_self_args(&format!(
         "--move-dir {} {}",
         shortcuts::quote_windows_arg(&src_dir.to_string_lossy()),
         shortcuts::quote_windows_arg(&dst_dir.to_string_lossy()),
     )) {
-        return expected;
+        return reconcile_restored_dest_names(
+            moved,
+            &remaining_before,
+            &dst_before,
+            src_dir,
+            dst_dir,
+        );
     }
     moved.retain(|n| dst_dir.join(n).exists());
     moved
@@ -1160,33 +1475,52 @@ fn move_single_file_with_mode(
         MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH
     };
 
+    // Bounded backoff retries for transient Explorer/AV/monitor-refresh sharing locks (err 32/33),
+    // while failing immediately on ERROR_ACCESS_DENIED (5) so Public Desktop UAC fallback stays instant.
+    const TRANSIENT_RETRY_MS: [u64; 4] = [25, 60, 120, 220];
+
+    let finish_moved = || {
+        if dst_is_public {
+            reset_inherited_dacl(&dst);
+        }
+        if prefer_src_on_duplicate {
+            remove_vault_same_app_duplicates(&dst, dst_dir);
+        } else {
+            remove_same_app_duplicates_in_dir(&dst, dst_dir);
+        }
+        Ok(final_name.clone())
+    };
+
     unsafe {
-        if MoveFileExW(PCWSTR(src_w.as_ptr()), PCWSTR(dst_w.as_ptr()), primary_flags).is_ok() {
-            if dst_is_public {
-                reset_inherited_dacl(&dst);
+        let mut last_err = 0u32;
+        for attempt in 0..=TRANSIENT_RETRY_MS.len() {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(TRANSIENT_RETRY_MS[attempt - 1]));
+                if !src.exists() && dst.exists() && !win32_util::is_reparse_point(&dst) {
+                    return finish_moved();
+                }
             }
-            if prefer_src_on_duplicate {
-                remove_vault_same_app_duplicates(&dst, dst_dir);
-            } else {
-                remove_same_app_duplicates_in_dir(&dst, dst_dir);
+            if MoveFileExW(PCWSTR(src_w.as_ptr()), PCWSTR(dst_w.as_ptr()), primary_flags).is_ok() {
+                return finish_moved();
             }
-            return Ok(final_name);
+            let err = windows::Win32::Foundation::GetLastError().0;
+            last_err = err;
+            if err == ERROR_ACCESS_DENIED.0 {
+                return Err(err);
+            }
+            if err == ERROR_SHARING_VIOLATION.0 || err == ERROR_LOCK_VIOLATION.0 {
+                continue;
+            }
+            if MoveFileExW(PCWSTR(src_w.as_ptr()), PCWSTR(dst_w.as_ptr()), fallback_flags).is_ok() {
+                return finish_moved();
+            }
+            let fb_err = windows::Win32::Foundation::GetLastError().0;
+            last_err = fb_err;
+            if fb_err != ERROR_SHARING_VIOLATION.0 && fb_err != ERROR_LOCK_VIOLATION.0 {
+                return Err(fb_err);
+            }
         }
-        let err = windows::Win32::Foundation::GetLastError().0;
-        if err != ERROR_ACCESS_DENIED.0
-            && MoveFileExW(PCWSTR(src_w.as_ptr()), PCWSTR(dst_w.as_ptr()), fallback_flags).is_ok()
-        {
-            if dst_is_public {
-                reset_inherited_dacl(&dst);
-            }
-            if prefer_src_on_duplicate {
-                remove_vault_same_app_duplicates(&dst, dst_dir);
-            } else {
-                remove_same_app_duplicates_in_dir(&dst, dst_dir);
-            }
-            return Ok(final_name);
-        }
-        Err(err)
+        Err(last_err)
     }
 }
 
@@ -1459,6 +1793,7 @@ mod tests {
         let initial = VaultState {
             collected: true,
             auto_collect_new: false,
+            restore_pending: false,
             load_failed_io: false,
         };
         persistence::atomic_write_json(&state_file, &initial, true).unwrap();
@@ -1480,15 +1815,273 @@ mod tests {
         assert!(d_user.join("site_a.url").exists(), "unlocked file should be restored");
         assert!(url_b.exists(), "locked file stays in vault");
         assert!(
-            after_partial.collected,
-            "collected MUST stay true when files remain in vault after partial restore!"
+            after_partial.collected && after_partial.restore_pending,
+            "collected & restore_pending MUST stay true when files remain in vault after partial restore!"
         );
 
         drop(lock);
         let after_retry = restore_vault_dirs_for_test(&v_user, &v_pub, &d_user, &d_pub, &state_file);
         assert!(d_user.join("site_b.url").exists(), "remaining file restored on retry");
         assert!(!url_b.exists());
-        assert!(!after_retry.collected, "collected becomes false once vault is completely empty");
+        assert!(!after_retry.collected && !after_retry.restore_pending, "collected & restore_pending clear once vault is empty");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn auto_collect_is_suppressed_during_active_restore_and_transient_sharing_lock_recovers() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "deskpad_vault_race_retry_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let src_dir = base.join("vault");
+        let dst_dir = base.join("desktop");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+
+        // 1. Holding VaultOpGuard MUST suppress `is_suppressed()` AND keep suppressing during cooldown
+        //    (uses an isolated VaultOpController so parallel tests never interfere via global state)
+        let controller = VaultOpController::new();
+        assert!(!controller.is_suppressed());
+        {
+            let _guard = controller.enter(300);
+            assert!(
+                controller.is_suppressed(),
+                "auto_collect MUST be suppressed while VaultOpGuard is active"
+            );
+            assert!(
+                controller.try_lock().is_none(),
+                "auto_collect non-blocking try_lock MUST yield while restore/collect holds vault mutex"
+            );
+        }
+        assert!(
+            controller.is_suppressed(),
+            "post-restore cooldown MUST keep suppressing delayed WM_DESKPAD_REFRESH watcher bursts"
+        );
+
+        // 2. Transient ERROR_SHARING_VIOLATION (32) held for 65ms MUST succeed cleanly via backoff retry!
+        let locked_file = src_dir.join("ExternalApp.url");
+        fs::write(&locked_file, "[InternetShortcut]\r\nURL=https://deskpad.example/\r\n").unwrap();
+        let holder = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&locked_file)
+            .unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(65));
+            drop(holder);
+        });
+
+        let moved = move_single_file_with_mode(&locked_file, &dst_dir, false);
+        releaser.join().unwrap();
+        assert_eq!(
+            moved,
+            Ok("ExternalApp.url".to_string()),
+            "transient sharing violation (err=32) must recover automatically on retry"
+        );
+        assert!(dst_dir.join("ExternalApp.url").exists());
+        assert!(!locked_file.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dual_desktop_and_multi_display_layouts_stay_strictly_isolated() {
+        use crate::core::layout_store::IconPos;
+
+        let laptop_work = [RECT { left: 0, top: 45, right: 2560, bottom: 1555 }];
+        let ext_work = [RECT { left: 0, top: 30, right: 1920, bottom: 1050 }];
+        let laptop_key = "0,0,2560x1600@144";
+        let ext_key = "0,0,1920x1080@96";
+
+        let mut orig = DesktopLayout::default();
+        let mut clean = DesktopLayout::default();
+
+        // 1. On Laptop (2560x1600): user arranges Original Desktop, then switches Original -> Clean
+        let mut laptop_orig_live = DesktopLayout::default();
+        laptop_orig_live.items.insert("微机原理".into(), IconPos { x: 1528, y: 803 });
+        laptop_orig_live.items.insert("git bash.lnk".into(), IconPos { x: 33, y: 1433 });
+        let prev_orig = VaultState {
+            collected: false,
+            auto_collect_new: true,
+            restore_pending: false,
+            load_failed_io: false,
+        };
+        let to_apply = apply_collect_layout_transition(
+            &prev_orig,
+            laptop_key,
+            &laptop_work,
+            Some(&laptop_orig_live),
+            &["git bash.lnk".into()],
+            &mut orig,
+            &mut clean,
+        );
+        assert!(to_apply.is_none(), "no prior clean snapshot exists yet for laptop");
+        // Simulate initial Clean Desktop arrangement on Laptop (folder moved to top-right!)
+        let mut laptop_clean_items = std::collections::HashMap::new();
+        laptop_clean_items.insert("微机原理".into(), IconPos { x: 2400, y: 100 });
+        clean.replace_profile(laptop_key, laptop_clean_items);
+
+        // 2. While in Clean mode on Laptop, user rearranges `微机原理` to (2200, 200) and installs `NewApp.lnk`,
+        //    then clicks "收纳新增应用到启动台" (`collected == true && !restore_pending`):
+        let mut laptop_clean_with_new = DesktopLayout::default();
+        laptop_clean_with_new.items.insert("微机原理".into(), IconPos { x: 2200, y: 200 });
+        laptop_clean_with_new.items.insert("newapp.lnk".into(), IconPos { x: 33, y: 47 });
+        let prev_clean = VaultState {
+            collected: true,
+            auto_collect_new: true,
+            restore_pending: false,
+            load_failed_io: false,
+        };
+        let snap_back = apply_collect_layout_transition(
+            &prev_clean,
+            laptop_key,
+            &laptop_work,
+            Some(&laptop_clean_with_new),
+            &["NewApp.lnk".into()],
+            &mut orig,
+            &mut clean,
+        );
+        assert!(
+            snap_back.is_none(),
+            "collecting new shortcuts while in Clean mode must NOT snap folders back to stale clean layout"
+        );
+        // Original Desktop gets ONLY `newapp.lnk`, while its `微机原理` stays isolated at (1528, 803)!
+        let laptop_orig_after = orig.resolve_for_profile(laptop_key, &laptop_work).unwrap();
+        assert_eq!(laptop_orig_after.items.get("微机原理"), Some(&IconPos { x: 1528, y: 803 }));
+        assert_eq!(laptop_orig_after.items.get("newapp.lnk"), Some(&IconPos { x: 33, y: 47 }));
+        // Clean Desktop keeps updated `微机原理` at (2200, 200) and does NOT contain `newapp.lnk`!
+        let laptop_clean_after = clean.resolve_for_profile(laptop_key, &laptop_work).unwrap();
+        assert_eq!(laptop_clean_after.items.get("微机原理"), Some(&IconPos { x: 2200, y: 200 }));
+        assert!(!laptop_clean_after.items.contains_key("newapp.lnk"));
+
+        // 3. Now user switches to External 1080p Monitor (`1920x1080@96`):
+        //    External monitor MUST NOT inherit Laptop's 2560x1600 Original or Clean layouts!
+        assert!(orig.resolve_for_profile(ext_key, &ext_work).is_none());
+        assert!(clean.resolve_for_profile(ext_key, &ext_work).is_none());
+
+        //    Saving External monitor's Original and Clean layouts keeps Laptop's layouts 100% untouched!
+        let mut ext_orig_live = DesktopLayout::default();
+        ext_orig_live.items.insert("微机原理".into(), IconPos { x: 400, y: 300 });
+        ext_orig_live.items.insert("git bash.lnk".into(), IconPos { x: 22, y: 882 });
+        let _ = apply_collect_layout_transition(
+            &prev_orig,
+            ext_key,
+            &ext_work,
+            Some(&ext_orig_live),
+            &["git bash.lnk".into()],
+            &mut orig,
+            &mut clean,
+        );
+        let mut ext_clean_items = std::collections::HashMap::new();
+        ext_clean_items.insert("微机原理".into(), IconPos { x: 1542, y: 797 });
+        clean.replace_profile(ext_key, ext_clean_items);
+
+        // Verify ALL FOUR quadrants (Laptop Original, Laptop Clean, External Original, External Clean) are 100% independent!
+        assert_eq!(
+            orig.resolve_for_profile(laptop_key, &laptop_work).unwrap().items.get("微机原理"),
+            Some(&IconPos { x: 1528, y: 803 })
+        );
+        assert_eq!(
+            clean.resolve_for_profile(laptop_key, &laptop_work).unwrap().items.get("微机原理"),
+            Some(&IconPos { x: 2200, y: 200 })
+        );
+        assert_eq!(
+            orig.resolve_for_profile(ext_key, &ext_work).unwrap().items.get("微机原理"),
+            Some(&IconPos { x: 400, y: 300 })
+        );
+        assert_eq!(
+            clean.resolve_for_profile(ext_key, &ext_work).unwrap().items.get("微机原理"),
+            Some(&IconPos { x: 1542, y: 797 })
+        );
+
+        // 4. Retrying collect while `restore_pending == true` MUST NOT overwrite Clean Desktop with half-restored icons!
+        let prev_partial = VaultState {
+            collected: true,
+            auto_collect_new: true,
+            restore_pending: true,
+            load_failed_io: false,
+        };
+        let mut half_restored_live = DesktopLayout::default();
+        half_restored_live.items.insert("微机原理".into(), IconPos { x: 228, y: 460 });
+        let restored_clean = apply_collect_layout_transition(
+            &prev_partial,
+            ext_key,
+            &ext_work,
+            Some(&half_restored_live),
+            &[],
+            &mut orig,
+            &mut clean,
+        );
+        assert_eq!(
+            restored_clean.unwrap().items.get("微机原理"),
+            Some(&IconPos { x: 1542, y: 797 }),
+            "partial-restore collect must restore saved Clean Desktop instead of overwriting it"
+        );
+        assert_eq!(
+            clean.resolve_for_profile(ext_key, &ext_work).unwrap().items.get("微机原理"),
+            Some(&IconPos { x: 1542, y: 797 })
+        );
+    }
+
+    #[test]
+    fn reconcile_after_elevation_excludes_locked_files_and_tracks_renames() {
+        let base = std::env::temp_dir().join(format!(
+            "deskpad_vault_reconcile_elevated_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let src_dir = base.join("public_desktop");
+        let dst_dir = base.join("vault_public");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+
+        // Collect reconciliation: `Locked.lnk` stayed in src_dir; `Moved.lnk` & `Foo.lnk` left
+        // (with `Foo.lnk` conflict-renamed to `Foo (2).lnk` in dst_dir).
+        fs::write(src_dir.join("Locked.lnk"), "locked").unwrap();
+        fs::write(dst_dir.join("Moved.lnk"), "moved").unwrap();
+        fs::write(dst_dir.join("Foo (2).lnk"), "renamed").unwrap();
+        let src_before = vec![
+            "Locked.lnk".to_string(),
+            "Moved.lnk".to_string(),
+            "Foo.lnk".to_string(),
+        ];
+        let collected = reconcile_removed_source_names(Vec::new(), &src_before, &src_dir);
+        assert_eq!(collected, vec!["Moved.lnk".to_string(), "Foo.lnk".to_string()]);
+
+        // Restore reconciliation: `dst_before` already had `Existing.lnk` and `Foo.lnk`;
+        // elevated restore moved `Existing.lnk` (in-place) and `Foo.lnk` -> `Foo (2).lnk`, while
+        // `StillLocked.lnk` remained in `vault_src`.
+        let vault_src = base.join("vault_src");
+        let desk_dst = base.join("desk_dst");
+        fs::create_dir_all(&vault_src).unwrap();
+        fs::create_dir_all(&desk_dst).unwrap();
+        fs::write(vault_src.join("StillLocked.lnk"), "locked").unwrap();
+        fs::write(desk_dst.join("Existing.lnk"), "replaced").unwrap();
+        fs::write(desk_dst.join("Foo.lnk"), "other").unwrap();
+        fs::write(desk_dst.join("Foo (2).lnk"), "restored").unwrap();
+        let restore_src_before = vec![
+            "StillLocked.lnk".to_string(),
+            "Existing.lnk".to_string(),
+            "Foo.lnk".to_string(),
+        ];
+        let mut dst_before = HashSet::new();
+        dst_before.insert("existing.lnk".to_string());
+        dst_before.insert("foo.lnk".to_string());
+        let restored = reconcile_restored_dest_names(
+            Vec::new(),
+            &restore_src_before,
+            &dst_before,
+            &vault_src,
+            &desk_dst,
+        );
+        assert!(restored.iter().any(|n| n == "Foo (2).lnk"));
+        assert!(restored.iter().any(|n| n == "Existing.lnk"));
+        assert!(!restored.iter().any(|n| n == "StillLocked.lnk"));
 
         let _ = fs::remove_dir_all(&base);
     }

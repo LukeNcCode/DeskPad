@@ -319,10 +319,21 @@ mod tests {
         );
 
         let layout = layout_store::capture_desktop_layout();
-        assert!(layout.is_some(), "Failed to capture IFolderView layout");
+        assert!(layout.is_some(), "Failed to capture desktop icon layout");
+        let layout = layout.unwrap();
+        let profile_key = layout_store::current_display_profile_key();
+        assert!(!profile_key.is_empty());
+        let mut keys: Vec<String> = layout
+            .items
+            .iter()
+            .map(|(k, p)| format!("{}@({},{})", k, p.x, p.y))
+            .collect();
+        keys.sort();
         println!(
-            "Captured {} desktop icon coordinates",
-            layout.unwrap().items.len()
+            "Captured {} desktop icon coordinates [profile={}]: {}",
+            layout.items.len(),
+            profile_key,
+            keys.join(" | ")
         );
 
         let mut items = shortcuts::scan_launchpad_catalog(&[], &[]);
