@@ -30,7 +30,6 @@ use windows::Win32::Graphics::Gdi::{
     ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::Ime::{
@@ -38,25 +37,22 @@ use windows::Win32::UI::Input::Ime::{
     ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, SendInput, SetFocus, VIRTUAL_KEY, VK_BACK, VK_CONTROL,
-    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LBUTTON, VK_LEFT, VK_LMENU, VK_MBUTTON,
-    VK_MENU, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_RMENU, VK_TAB, VK_UP, VK_V,
+    GetAsyncKeyState, GetKeyState, SetFocus, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN,
+    VK_END, VK_ESCAPE, VK_HOME, VK_LBUTTON, VK_LEFT, VK_MBUTTON, VK_RBUTTON, VK_RETURN, VK_RIGHT,
+    VK_TAB, VK_UP, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowRect,
-    GetWindowThreadProcessId, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, IsHungAppWindow,
-    KillTimer, LoadCursorW, PostMessageW, RegisterClassW, SC_KEYMENU, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY,
-    WM_DWMCOMPOSITIONCHANGED, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR,
-    WM_SYSCOMMAND, WM_TIMER, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP, WindowFromPoint,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClassNameW, GetCursorPos, GetWindowRect,
+    HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, KillTimer, LoadCursorW, PostMessageW,
+    RegisterClassW, SC_KEYMENU, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
+    SW_SHOW, SetCursor, SetTimer, SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP,
+    WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DWMCOMPOSITIONCHANGED, WM_IME_COMPOSITION,
+    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
 };
 
-use crate::platform::hotkey_hook;
+use crate::core::win32_util;
 
 use crate::graphics::icon_loader::{self, IconPixels};
 use crate::graphics::liquid_glass::{LiquidGlassRenderer, SharedGpuContext};
@@ -396,16 +392,6 @@ impl SpotlightBarInner {
     /// while focus sits in Chromium/Electron/VS Code/Qt/UWP/elevated apps.
     fn force_activate(&self) {
         unsafe {
-            let _ = AllowSetForegroundWindow(ASFW_ANY);
-            let cur_tid = GetCurrentThreadId();
-            let fg = GetForegroundWindow();
-            let fg_tid = if !fg.is_invalid() && fg != self.hwnd && !IsHungAppWindow(fg).as_bool() {
-                GetWindowThreadProcessId(fg, None)
-            } else {
-                0
-            };
-            let attached =
-                fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
             let _ = SetWindowPos(
                 self.hwnd,
                 HWND_TOPMOST,
@@ -415,59 +401,8 @@ impl SpotlightBarInner {
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
             );
-            let _ = BringWindowToTop(self.hwnd);
-            let _ = SetForegroundWindow(self.hwnd);
+            win32_util::force_activate_window(self.hwnd);
             let _ = SetFocus(self.hwnd);
-            if attached {
-                let _ = AttachThreadInput(cur_tid, fg_tid, false);
-            }
-
-            // Fallback if Windows Foreground Lock refused SetForegroundWindow (e.g. AttachThreadInput
-            // denied by UIPI / sandboxed foreground process): tap an unheld Alt key tagged with
-            // DESKPAD_MASK_TAG so our hook ignores it, unlocking foreground transfer cleanly.
-            if GetForegroundWindow() != self.hwnd {
-                let lalt_down = (GetAsyncKeyState(VK_LMENU.0 as i32) as u16 & 0x8000) != 0;
-                let ralt_down = (GetAsyncKeyState(VK_RMENU.0 as i32) as u16 & 0x8000) != 0;
-                let unlock_key = if !lalt_down && !ralt_down {
-                    Some((VK_MENU, Default::default()))
-                } else if !ralt_down {
-                    Some((VK_RMENU, KEYEVENTF_EXTENDEDKEY))
-                } else if !lalt_down {
-                    Some((VK_LMENU, Default::default()))
-                } else {
-                    None
-                };
-                if let Some((vk, ext)) = unlock_key {
-                    let inputs = [
-                        INPUT {
-                            r#type: INPUT_KEYBOARD,
-                            Anonymous: INPUT_0 {
-                                ki: KEYBDINPUT {
-                                    wVk: vk,
-                                    dwFlags: ext,
-                                    dwExtraInfo: hotkey_hook::DESKPAD_MASK_TAG,
-                                    ..Default::default()
-                                },
-                            },
-                        },
-                        INPUT {
-                            r#type: INPUT_KEYBOARD,
-                            Anonymous: INPUT_0 {
-                                ki: KEYBDINPUT {
-                                    wVk: vk,
-                                    dwFlags: ext | KEYEVENTF_KEYUP,
-                                    dwExtraInfo: hotkey_hook::DESKPAD_MASK_TAG,
-                                    ..Default::default()
-                                },
-                            },
-                        },
-                    ];
-                    let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-                    let _ = BringWindowToTop(self.hwnd);
-                    let _ = SetForegroundWindow(self.hwnd);
-                    let _ = SetFocus(self.hwnd);
-                }
-            }
         }
     }
 
