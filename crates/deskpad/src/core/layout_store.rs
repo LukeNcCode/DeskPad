@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use windows::core::{w, Interface, VARIANT};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, InvalidateRect, ScreenToClient, HDC, HMONITOR,
+    ClientToScreen, EnumDisplayMonitors, GetMonitorInfoW, InvalidateRect, HDC, HMONITOR,
     MONITORINFO,
 };
 use windows::Win32::System::Com::{
@@ -387,11 +387,11 @@ fn read_desktop_icon_size_96() -> i32 {
     }
 }
 
-/// Converts a `SysListView32` `IAccessible::accLocation` client-space bounding rect into the exact
-/// `LVM_GETITEMPOSITION` / `IFolderView::GetItemPosition` icon-origin coordinate.
+/// Converts a `SysListView32` `IAccessible::accLocation` virtual-screen bounding rect into the
+/// icon-origin coordinate in virtual-screen space (matching `MONITORINFO::rcWork`).
 pub fn acc_bounds_to_icon_pos(
-    client_left: i32,
-    client_top: i32,
+    screen_left: i32,
+    screen_top: i32,
     bounds_width: i32,
     icon_size_px: i32,
     dpi: u32,
@@ -399,18 +399,41 @@ pub fn acc_bounds_to_icon_pos(
     let x_off = ((bounds_width - icon_size_px) / 2).clamp(0, (bounds_width / 2).max(0));
     let y_off = ((2 * dpi.max(96) as i32) + 48) / 96;
     IconPos {
-        x: client_left + x_off,
-        y: client_top + y_off,
+        x: screen_left + x_off,
+        y: screen_top + y_off,
     }
 }
 
-/// Packs signed `(x, y)` desktop icon coordinates into `LVM_SETITEMPOSITION`'s `LPARAM`, supporting
-/// negative coordinates on secondary monitors located left/above the primary monitor.
+/// Converts a virtual-screen icon coordinate (matching `MONITORINFO::rcWork`) into
+/// `SysListView32` client coordinates given the ListView client origin `(0, 0)` in screen space
+/// (e.g. `(-1920, 0)` when a 1920px secondary monitor is positioned left of primary).
+pub fn screen_to_listview_client_pos(screen_pos: IconPos, client_origin: IconPos) -> IconPos {
+    IconPos {
+        x: screen_pos.x.saturating_sub(client_origin.x),
+        y: screen_pos.y.saturating_sub(client_origin.y),
+    }
+}
+
+/// Packs signed `(x, y)` `SysListView32` **client** coordinates into `LVM_SETITEMPOSITION`'s
+/// `LPARAM`. Virtual-screen coordinates must be converted via `screen_to_listview_client_pos()`
+/// first; signed 16-bit packing remains safe if a client offset is negative (e.g. clipped icon).
 pub fn pack_lvm_position_lparam(x: i32, y: i32) -> LPARAM {
     let cx = x.clamp(i16::MIN as i32, i16::MAX as i32) as i16 as u16;
     let cy = y.clamp(i16::MIN as i32, i16::MAX as i32) as i16 as u16;
     let packed = ((cy as u32) << 16) | (cx as u32);
     LPARAM(packed as usize as isize)
+}
+
+/// Distinguishes a genuinely empty desktop (`count == 0`) from an Explorer MSAA read failure
+/// (`count > 0 && entries.is_empty()`), preventing callers from overwriting saved layouts with `{}`.
+fn finalize_listview_entries(
+    count: usize,
+    entries: Vec<(usize, String, IconPos)>,
+) -> Option<Vec<(usize, String, IconPos)>> {
+    if count > 0 && entries.is_empty() {
+        return None;
+    }
+    Some(entries)
 }
 
 fn desktop_listview_item_count(lv: HWND) -> Option<usize> {
@@ -450,6 +473,9 @@ fn desktop_listview_entries() -> Option<(HWND, Vec<(usize, String, IconPos)>)> {
         return Some((lv, Vec::new()));
     }
     let acc = desktop_listview_accessible(lv)?;
+    // Desktop `SysListView32` hosts a single shared icon image list; keep window DPI so cell
+    // offsets stay self-consistent across read/write passes (note: mixed-DPI secondary monitors
+    // may still vary by a few pixels relative to `IFolderView` snapshots).
     let dpi = unsafe { GetDpiForWindow(lv).max(96) };
     let icon_size_px = ((read_desktop_icon_size_96() * dpi as i32) + 48) / 96;
 
@@ -471,12 +497,13 @@ fn desktop_listview_entries() -> Option<(HWND, Vec<(usize, String, IconPos)>)> {
             {
                 continue;
             }
-            let mut pt = POINT { x: left, y: top };
-            let _ = ScreenToClient(lv, &mut pt);
-            let pos = acc_bounds_to_icon_pos(pt.x, pt.y, width, icon_size_px, dpi);
+            // `IAccessible::accLocation` returns virtual-screen coordinates matching `mi.rcWork`
+            // (primary top-left is (0, 0); left/top secondary monitors are negative).
+            let pos = acc_bounds_to_icon_pos(left, top, width, icon_size_px, dpi);
             out.push((idx, name.to_lowercase(), pos));
         }
     }
+    let out = finalize_listview_entries(count, out)?;
     Some((lv, out))
 }
 
@@ -634,12 +661,15 @@ pub fn wait_for_collect_removal(removed_filenames: &[String]) {
     }
 }
 
-fn count_present_keys(targets: &HashSet<String>) -> Option<usize> {
+fn count_present_keys(
+    targets: &HashSet<String>,
+    cached_display_map: &mut Option<HashMap<String, Vec<String>>>,
+) -> Option<usize> {
     if let Some((_, view, folder)) = get_desktop_views() {
         return Some(count_matching(&view, &folder, targets));
     }
     let (_, entries) = desktop_listview_entries()?;
-    let display_map = build_desktop_display_to_parsing_map();
+    let display_map = cached_display_map.get_or_insert_with(build_desktop_display_to_parsing_map);
     let mut matched_keys: HashSet<String> = HashSet::new();
     for (_, display_lower, _) in entries {
         if let Some(candidates) = display_map.get(&display_lower) {
@@ -659,9 +689,10 @@ fn wait_until_present(targets: &HashSet<String>) {
     let deadline = Instant::now() + Duration::from_millis(1600);
     let mut last_matched = 0usize;
     let mut stable_ticks = 0u32;
+    let mut cached_display_map: Option<HashMap<String, Vec<String>>> = None;
 
     while Instant::now() < deadline {
-        if let Some(matched) = count_present_keys(targets) {
+        if let Some(matched) = count_present_keys(targets, &mut cached_display_map) {
             if matched >= targets.len() {
                 break;
             }
@@ -683,9 +714,10 @@ fn wait_until_absent(targets: &HashSet<String>) {
     let deadline = Instant::now() + Duration::from_millis(1200);
     let mut last_remaining = usize::MAX;
     let mut stable_ticks = 0u32;
+    let mut cached_display_map: Option<HashMap<String, Vec<String>>> = None;
 
     while Instant::now() < deadline {
-        if let Some(remaining) = count_present_keys(targets) {
+        if let Some(remaining) = count_present_keys(targets, &mut cached_display_map) {
             if remaining == 0 {
                 break;
             }
@@ -924,13 +956,23 @@ fn apply_positions_via_listview(
         collides as u8
     });
 
+    let mut lv_origin = POINT { x: 0, y: 0 };
+    if !unsafe { ClientToScreen(lv, &mut lv_origin) }.as_bool() {
+        return;
+    }
+    let client_origin = IconPos {
+        x: lv_origin.x,
+        y: lv_origin.y,
+    };
+
     unsafe {
         for (idx, _, target) in &moves {
+            let client_target = screen_to_listview_client_pos(*target, client_origin);
             let _ = SendMessageTimeoutW(
                 lv,
                 LVM_SETITEMPOSITION,
                 WPARAM(*idx),
-                pack_lvm_position_lparam(target.x, target.y),
+                pack_lvm_position_lparam(client_target.x, client_target.y),
                 SMTO_ABORTIFHUNG,
                 500,
                 None,
@@ -1108,11 +1150,83 @@ mod tests {
         // 150% DPI, 48px icons, 115px cell width: left=0 -> x=33, top=44 -> y=47
         assert_eq!(acc_bounds_to_icon_pos(0, 44, 115, 48, 144), IconPos { x: 33, y: 47 });
 
-        // Negative left-monitor X (-400, 200) packs and sign-extends cleanly as i16 pairs
+        // Negative client offset (e.g. clipped icon) packs and sign-extends cleanly as i16 pairs
         let lp = pack_lvm_position_lparam(-400, 200);
         let raw = lp.0 as usize as u32;
         let x = (raw & 0xFFFF) as u16 as i16 as i32;
         let y = ((raw >> 16) & 0xFFFF) as u16 as i16 as i32;
         assert_eq!((x, y), (-400, 200));
+    }
+
+    #[test]
+    fn negative_origin_secondary_monitors_keep_screen_coords_consistent_with_listview_client() {
+        let dual_left = [
+            RECT { left: -1920, top: 0, right: 0, bottom: 1040 },
+            RECT { left: 0, top: 0, right: 1920, bottom: 1040 },
+        ];
+        // When a 1920px secondary monitor sits LEFT of primary, `SysListView32` client (0,0) is
+        // at virtual-screen (-1920, 0).
+        let left_origin = IconPos { x: -1920, y: 0 };
+        let primary_icon = IconPos { x: 33, y: 47 };
+        let left_icon = IconPos { x: -400, y: 200 };
+
+        let mut layout = HashMap::new();
+        layout.insert("primary.lnk".into(), primary_icon);
+        layout.insert("left.lnk".into(), left_icon);
+        assert!(layout_fits_monitor_work_rects(&layout, &dual_left));
+        assert_eq!(clamp_icon_pos_to_monitors(primary_icon, &dual_left), primary_icon);
+        assert_eq!(clamp_icon_pos_to_monitors(left_icon, &dual_left), left_icon);
+
+        // Sending to `LVM_SETITEMPOSITION` translates virtual-screen -> ListView client coords.
+        let primary_client = screen_to_listview_client_pos(primary_icon, left_origin);
+        let left_client = screen_to_listview_client_pos(left_icon, left_origin);
+        assert_eq!(primary_client, IconPos { x: 1953, y: 47 });
+        assert_eq!(left_client, IconPos { x: 1520, y: 200 });
+        // Contrast: storing raw ListView client coord (1953, 47) would wrongly fail fit & clamp!
+        let mut wrong_client_layout = HashMap::new();
+        wrong_client_layout.insert("primary.lnk".into(), primary_client);
+        assert!(!layout_fits_monitor_work_rects(&wrong_client_layout, &dual_left));
+        assert_eq!(
+            clamp_icon_pos_to_monitors(primary_client, &dual_left),
+            IconPos { x: 1856, y: 47 }
+        );
+
+        // Pack & unpack translated client coords
+        let lp = pack_lvm_position_lparam(primary_client.x, primary_client.y);
+        let raw = lp.0 as usize as u32;
+        assert_eq!((raw & 0xFFFF) as u16 as i16 as i32, 1953);
+        assert_eq!(((raw >> 16) & 0xFFFF) as u16 as i16 as i32, 47);
+
+        // Secondary monitor ABOVE primary: client (0, 0) is at virtual-screen (0, -1080).
+        let dual_top = [
+            RECT { left: 0, top: -1080, right: 1920, bottom: -40 },
+            RECT { left: 0, top: 0, right: 1920, bottom: 1040 },
+        ];
+        let top_origin = IconPos { x: 0, y: -1080 };
+        let top_icon = IconPos { x: 33, y: -900 };
+        let mut top_layout = HashMap::new();
+        top_layout.insert("primary.lnk".into(), primary_icon);
+        top_layout.insert("top.lnk".into(), top_icon);
+        assert!(layout_fits_monitor_work_rects(&top_layout, &dual_top));
+        assert_eq!(
+            screen_to_listview_client_pos(primary_icon, top_origin),
+            IconPos { x: 33, y: 1127 }
+        );
+        assert_eq!(
+            screen_to_listview_client_pos(top_icon, top_origin),
+            IconPos { x: 33, y: 180 }
+        );
+    }
+
+    #[test]
+    fn finalize_listview_entries_rejects_total_msaa_failure_when_items_exist() {
+        assert_eq!(finalize_listview_entries(0, Vec::new()), Some(Vec::new()));
+        assert_eq!(
+            finalize_listview_entries(5, Vec::new()),
+            None,
+            "count > 0 with empty MSAA output must return None instead of overwriting layout with empty map"
+        );
+        let sample = vec![(0usize, "this pc".to_string(), IconPos { x: 22, y: 32 })];
+        assert_eq!(finalize_listview_entries(1, sample.clone()), Some(sample));
     }
 }

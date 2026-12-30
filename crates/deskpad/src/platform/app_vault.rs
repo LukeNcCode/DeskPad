@@ -59,11 +59,52 @@ impl Default for VaultState {
     }
 }
 
+struct VaultOpController {
+    mutex: Mutex<()>,
+    active: AtomicBool,
+    suppress_until_ms: AtomicU64,
+}
+
+impl VaultOpController {
+    const fn new() -> Self {
+        Self {
+            mutex: Mutex::new(()),
+            active: AtomicBool::new(false),
+            suppress_until_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn extend_suppression(&self, duration_ms: u64) {
+        let target = monotonic_ms().saturating_add(duration_ms);
+        let _ = self.suppress_until_ms.fetch_max(target, Ordering::SeqCst);
+    }
+
+    fn is_suppressed(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+            || monotonic_ms() < self.suppress_until_ms.load(Ordering::Acquire)
+    }
+
+    fn enter(&self, suppress_after_ms: u64) -> VaultOpGuard<'_> {
+        let lock = self
+            .mutex
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.active.store(true, Ordering::SeqCst);
+        VaultOpGuard {
+            _lock: lock,
+            controller: self,
+            suppress_after_ms,
+        }
+    }
+
+    fn try_lock(&self) -> Option<MutexGuard<'_, ()>> {
+        self.mutex.try_lock().ok()
+    }
+}
+
 /// Process-wide serializer & suppression state preventing directory-watcher `auto_collect_new`
 /// from racing with in-flight `restore_desktop_apps()` / `collect_desktop_apps()` operations.
-static VAULT_OP_MUTEX: Mutex<()> = Mutex::new(());
-static VAULT_OP_ACTIVE: AtomicBool = AtomicBool::new(false);
-static AUTO_COLLECT_SUPPRESS_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_VAULT_OP: VaultOpController = VaultOpController::new();
 static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
 
 fn monotonic_ms() -> u64 {
@@ -74,43 +115,31 @@ fn monotonic_ms() -> u64 {
         .min(u64::MAX as u128) as u64
 }
 
-fn extend_auto_collect_suppression(duration_ms: u64) {
-    let target = monotonic_ms().saturating_add(duration_ms);
-    let _ = AUTO_COLLECT_SUPPRESS_UNTIL_MS.fetch_max(target, Ordering::SeqCst);
-}
-
 /// Returns `true` while an explicit collect/restore is executing or during the post-operation
 /// directory-watcher cooldown window, preventing `WM_DESKPAD_REFRESH` from re-collecting icons
 /// that were just restored to the Desktop.
 pub fn is_auto_collect_suppressed() -> bool {
-    VAULT_OP_ACTIVE.load(Ordering::Acquire)
-        || monotonic_ms() < AUTO_COLLECT_SUPPRESS_UNTIL_MS.load(Ordering::Acquire)
+    GLOBAL_VAULT_OP.is_suppressed()
 }
 
-struct VaultOpGuard {
-    _lock: MutexGuard<'static, ()>,
+struct VaultOpGuard<'a> {
+    _lock: MutexGuard<'a, ()>,
+    controller: &'a VaultOpController,
     suppress_after_ms: u64,
 }
 
-impl VaultOpGuard {
-    fn enter(suppress_after_ms: u64) -> Self {
-        let lock = VAULT_OP_MUTEX
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        VAULT_OP_ACTIVE.store(true, Ordering::SeqCst);
-        Self {
-            _lock: lock,
-            suppress_after_ms,
-        }
+impl<'a> VaultOpGuard<'a> {
+    fn enter(suppress_after_ms: u64) -> VaultOpGuard<'static> {
+        GLOBAL_VAULT_OP.enter(suppress_after_ms)
     }
 }
 
-impl Drop for VaultOpGuard {
+impl Drop for VaultOpGuard<'_> {
     fn drop(&mut self) {
         if self.suppress_after_ms > 0 {
-            extend_auto_collect_suppression(self.suppress_after_ms);
+            self.controller.extend_suppression(self.suppress_after_ms);
         }
-        VAULT_OP_ACTIVE.store(false, Ordering::SeqCst);
+        self.controller.active.store(false, Ordering::SeqCst);
     }
 }
 
@@ -435,7 +464,7 @@ pub fn auto_collect_new_user_shortcuts() -> bool {
     if is_auto_collect_suppressed() {
         return false;
     }
-    let Ok(_lock) = VAULT_OP_MUTEX.try_lock() else {
+    let Some(_lock) = GLOBAL_VAULT_OP.try_lock() else {
         return false;
     };
     if is_auto_collect_suppressed() {
@@ -588,7 +617,8 @@ fn restore_vault_dirs_for_test(
     public_desktop: &Path,
     state_file: &Path,
 ) -> VaultState {
-    let _vault_guard = VaultOpGuard::enter(2500);
+    let controller = VaultOpController::new();
+    let _vault_guard = controller.enter(2500);
     let _ = move_matching_entries(vault_user, user_desktop, false, false);
     let _ = move_matching_entries(vault_public, public_desktop, false, false);
     let mut state: VaultState = match persistence::load_json_with_backup(state_file) {
@@ -828,11 +858,8 @@ fn move_matching_entries(
     moved
 }
 
-fn move_public_shortcuts_with_elevation(src_dir: &Path, dst_dir: &Path) -> Vec<String> {
-    if !has_collectable_shortcuts(src_dir) {
-        return Vec::new();
-    }
-    let expected: Vec<String> = fs::read_dir(src_dir)
+fn list_collectable_filenames(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir)
         .ok()
         .map(|rd| {
             rd.flatten()
@@ -840,18 +867,109 @@ fn move_public_shortcuts_with_elevation(src_dir: &Path, dst_dir: &Path) -> Vec<S
                 .filter_map(|e| e.file_name().into_string().ok())
                 .collect()
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
 
+fn list_restorable_filenames(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir)
+        .ok()
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| {
+                    let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+                    name != "desktop.ini" && name != "thumbs.db" && !e.path().is_dir()
+                })
+                .filter_map(|e| e.file_name().into_string().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn list_all_filenames_lower(dir: &Path) -> HashSet<String> {
+    fs::read_dir(dir)
+        .ok()
+        .map(|rd| {
+            rd.flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .map(|s| s.to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Reconciles which source filenames actually left `src_dir` after an elevated collect helper
+/// exited 0, preventing locked/unmoved shortcuts from being stripped out of `clean_layout` or
+/// erroneously recorded into `orig`.
+fn reconcile_removed_source_names(
+    already_moved: Vec<String>,
+    src_before_elevation: &[String],
+    src_dir: &Path,
+) -> Vec<String> {
+    let mut result = already_moved;
+    for name in src_before_elevation {
+        if !src_dir.join(name).exists()
+            && !result.iter().any(|existing| existing.eq_ignore_ascii_case(name))
+        {
+            result.push(name.clone());
+        }
+    }
+    result
+}
+
+/// Reconciles which destination filenames actually landed in `dst_dir` after an elevated restore
+/// helper exited 0 (accounting for locked items remaining in `src_dir` and conflict renames such
+/// as `Foo (2).lnk`).
+fn reconcile_restored_dest_names(
+    mut already_moved: Vec<String>,
+    src_before_elevation: &[String],
+    dst_before_elevation: &HashSet<String>,
+    src_dir: &Path,
+    dst_dir: &Path,
+) -> Vec<String> {
+    already_moved.retain(|n| dst_dir.join(n).exists());
+    if let Ok(rd) = fs::read_dir(dst_dir) {
+        for e in rd.flatten() {
+            if let Ok(name) = e.file_name().into_string() {
+                let lower = name.to_ascii_lowercase();
+                if !dst_before_elevation.contains(&lower)
+                    && !already_moved
+                        .iter()
+                        .any(|existing| existing.eq_ignore_ascii_case(&name))
+                {
+                    already_moved.push(name);
+                }
+            }
+        }
+    }
+    for name in src_before_elevation {
+        if !src_dir.join(name).exists()
+            && dst_dir.join(name).exists()
+            && !already_moved
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(name))
+        {
+            already_moved.push(name.clone());
+        }
+    }
+    already_moved
+}
+
+fn move_public_shortcuts_with_elevation(src_dir: &Path, dst_dir: &Path) -> Vec<String> {
+    if !has_collectable_shortcuts(src_dir) {
+        return Vec::new();
+    }
     let mut moved = move_matching_entries(src_dir, dst_dir, true, true);
     if !has_collectable_shortcuts(src_dir) {
         return moved;
     }
+    let remaining_before = list_collectable_filenames(src_dir);
     if run_elevated_self_args(&format!(
         "--move-shortcuts {} {}",
         shortcuts::quote_windows_arg(&src_dir.to_string_lossy()),
         shortcuts::quote_windows_arg(&dst_dir.to_string_lossy()),
     )) {
-        return expected;
+        moved.retain(|n| dst_dir.join(n).exists());
+        return reconcile_removed_source_names(moved, &remaining_before, src_dir);
     }
     moved.retain(|n| dst_dir.join(n).exists());
     moved
@@ -861,26 +979,24 @@ fn restore_public_with_elevation(src_dir: &Path, dst_dir: &Path) -> Vec<String> 
     if !has_any_entries(src_dir) {
         return Vec::new();
     }
-    let expected: Vec<String> = fs::read_dir(src_dir)
-        .ok()
-        .map(|rd| {
-            rd.flatten()
-                .filter(|e| !e.path().is_dir())
-                .filter_map(|e| e.file_name().into_string().ok())
-                .collect()
-        })
-        .unwrap_or_default();
-
     let mut moved = move_matching_entries(src_dir, dst_dir, false, true);
     if !has_any_entries(src_dir) {
         return moved;
     }
+    let remaining_before = list_restorable_filenames(src_dir);
+    let dst_before = list_all_filenames_lower(dst_dir);
     if run_elevated_self_args(&format!(
         "--move-dir {} {}",
         shortcuts::quote_windows_arg(&src_dir.to_string_lossy()),
         shortcuts::quote_windows_arg(&dst_dir.to_string_lossy()),
     )) {
-        return expected;
+        return reconcile_restored_dest_names(
+            moved,
+            &remaining_before,
+            &dst_before,
+            src_dir,
+            dst_dir,
+        );
     }
     moved.retain(|n| dst_dir.join(n).exists());
     moved
@@ -1363,25 +1479,29 @@ fn move_single_file_with_mode(
     // while failing immediately on ERROR_ACCESS_DENIED (5) so Public Desktop UAC fallback stays instant.
     const TRANSIENT_RETRY_MS: [u64; 4] = [25, 60, 120, 220];
 
+    let finish_moved = || {
+        if dst_is_public {
+            reset_inherited_dacl(&dst);
+        }
+        if prefer_src_on_duplicate {
+            remove_vault_same_app_duplicates(&dst, dst_dir);
+        } else {
+            remove_same_app_duplicates_in_dir(&dst, dst_dir);
+        }
+        Ok(final_name.clone())
+    };
+
     unsafe {
         let mut last_err = 0u32;
         for attempt in 0..=TRANSIENT_RETRY_MS.len() {
             if attempt > 0 {
                 std::thread::sleep(Duration::from_millis(TRANSIENT_RETRY_MS[attempt - 1]));
-                if !src.exists() && dst.exists() {
-                    return Ok(final_name);
+                if !src.exists() && dst.exists() && !win32_util::is_reparse_point(&dst) {
+                    return finish_moved();
                 }
             }
             if MoveFileExW(PCWSTR(src_w.as_ptr()), PCWSTR(dst_w.as_ptr()), primary_flags).is_ok() {
-                if dst_is_public {
-                    reset_inherited_dacl(&dst);
-                }
-                if prefer_src_on_duplicate {
-                    remove_vault_same_app_duplicates(&dst, dst_dir);
-                } else {
-                    remove_same_app_duplicates_in_dir(&dst, dst_dir);
-                }
-                return Ok(final_name);
+                return finish_moved();
             }
             let err = windows::Win32::Foundation::GetLastError().0;
             last_err = err;
@@ -1392,15 +1512,7 @@ fn move_single_file_with_mode(
                 continue;
             }
             if MoveFileExW(PCWSTR(src_w.as_ptr()), PCWSTR(dst_w.as_ptr()), fallback_flags).is_ok() {
-                if dst_is_public {
-                    reset_inherited_dacl(&dst);
-                }
-                if prefer_src_on_duplicate {
-                    remove_vault_same_app_duplicates(&dst, dst_dir);
-                } else {
-                    remove_same_app_duplicates_in_dir(&dst, dst_dir);
-                }
-                return Ok(final_name);
+                return finish_moved();
             }
             let fb_err = windows::Win32::Foundation::GetLastError().0;
             last_err = fb_err;
@@ -1730,26 +1842,25 @@ mod tests {
         fs::create_dir_all(&src_dir).unwrap();
         fs::create_dir_all(&dst_dir).unwrap();
 
-        // 1. Holding VaultOpGuard MUST suppress `is_auto_collect_suppressed()` AND keep suppressing during cooldown
-        AUTO_COLLECT_SUPPRESS_UNTIL_MS.store(0, Ordering::SeqCst);
-        assert!(!is_auto_collect_suppressed());
+        // 1. Holding VaultOpGuard MUST suppress `is_suppressed()` AND keep suppressing during cooldown
+        //    (uses an isolated VaultOpController so parallel tests never interfere via global state)
+        let controller = VaultOpController::new();
+        assert!(!controller.is_suppressed());
         {
-            let _guard = VaultOpGuard::enter(300);
+            let _guard = controller.enter(300);
             assert!(
-                is_auto_collect_suppressed(),
+                controller.is_suppressed(),
                 "auto_collect MUST be suppressed while VaultOpGuard is active"
             );
             assert!(
-                VAULT_OP_MUTEX.try_lock().is_err(),
-                "auto_collect non-blocking try_lock MUST yield while restore/collect holds VAULT_OP_MUTEX"
+                controller.try_lock().is_none(),
+                "auto_collect non-blocking try_lock MUST yield while restore/collect holds vault mutex"
             );
         }
         assert!(
-            is_auto_collect_suppressed(),
+            controller.is_suppressed(),
             "post-restore cooldown MUST keep suppressing delayed WM_DESKPAD_REFRESH watcher bursts"
         );
-        // Reset global suppression window cleanly so sibling tests aren't affected
-        AUTO_COLLECT_SUPPRESS_UNTIL_MS.store(0, Ordering::SeqCst);
 
         // 2. Transient ERROR_SHARING_VIOLATION (32) held for 65ms MUST succeed cleanly via backoff retry!
         let locked_file = src_dir.join("ExternalApp.url");
@@ -1915,5 +2026,63 @@ mod tests {
             clean.resolve_for_profile(ext_key, &ext_work).unwrap().items.get("微机原理"),
             Some(&IconPos { x: 1542, y: 797 })
         );
+    }
+
+    #[test]
+    fn reconcile_after_elevation_excludes_locked_files_and_tracks_renames() {
+        let base = std::env::temp_dir().join(format!(
+            "deskpad_vault_reconcile_elevated_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let src_dir = base.join("public_desktop");
+        let dst_dir = base.join("vault_public");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+
+        // Collect reconciliation: `Locked.lnk` stayed in src_dir; `Moved.lnk` & `Foo.lnk` left
+        // (with `Foo.lnk` conflict-renamed to `Foo (2).lnk` in dst_dir).
+        fs::write(src_dir.join("Locked.lnk"), "locked").unwrap();
+        fs::write(dst_dir.join("Moved.lnk"), "moved").unwrap();
+        fs::write(dst_dir.join("Foo (2).lnk"), "renamed").unwrap();
+        let src_before = vec![
+            "Locked.lnk".to_string(),
+            "Moved.lnk".to_string(),
+            "Foo.lnk".to_string(),
+        ];
+        let collected = reconcile_removed_source_names(Vec::new(), &src_before, &src_dir);
+        assert_eq!(collected, vec!["Moved.lnk".to_string(), "Foo.lnk".to_string()]);
+
+        // Restore reconciliation: `dst_before` already had `Existing.lnk` and `Foo.lnk`;
+        // elevated restore moved `Existing.lnk` (in-place) and `Foo.lnk` -> `Foo (2).lnk`, while
+        // `StillLocked.lnk` remained in `vault_src`.
+        let vault_src = base.join("vault_src");
+        let desk_dst = base.join("desk_dst");
+        fs::create_dir_all(&vault_src).unwrap();
+        fs::create_dir_all(&desk_dst).unwrap();
+        fs::write(vault_src.join("StillLocked.lnk"), "locked").unwrap();
+        fs::write(desk_dst.join("Existing.lnk"), "replaced").unwrap();
+        fs::write(desk_dst.join("Foo.lnk"), "other").unwrap();
+        fs::write(desk_dst.join("Foo (2).lnk"), "restored").unwrap();
+        let restore_src_before = vec![
+            "StillLocked.lnk".to_string(),
+            "Existing.lnk".to_string(),
+            "Foo.lnk".to_string(),
+        ];
+        let mut dst_before = HashSet::new();
+        dst_before.insert("existing.lnk".to_string());
+        dst_before.insert("foo.lnk".to_string());
+        let restored = reconcile_restored_dest_names(
+            Vec::new(),
+            &restore_src_before,
+            &dst_before,
+            &vault_src,
+            &desk_dst,
+        );
+        assert!(restored.iter().any(|n| n == "Foo (2).lnk"));
+        assert!(restored.iter().any(|n| n == "Existing.lnk"));
+        assert!(!restored.iter().any(|n| n == "StillLocked.lnk"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

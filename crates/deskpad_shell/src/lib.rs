@@ -256,6 +256,27 @@ fn desktop_menu_action() -> ShellAction {
     }
 }
 
+fn parse_json_bool_flag(content: &str, key: &str) -> bool {
+    let needle = format!("\"{key}\"");
+    let mut search = content;
+    while let Some(pos) = search.find(&needle) {
+        let after_key = &search[pos + needle.len()..];
+        let trimmed = after_key.trim_start();
+        if let Some(after_colon) = trimmed.strip_prefix(':') {
+            let val = after_colon.trim_start();
+            if let Some(rest) = val.strip_prefix("true") {
+                if rest.is_empty()
+                    || rest.starts_with(|c: char| c.is_ascii_whitespace() || c == ',' || c == '}')
+                {
+                    return true;
+                }
+            }
+        }
+        search = after_key;
+    }
+    false
+}
+
 fn read_vault_flags() -> (bool, bool) {
     let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") else {
         return (false, false);
@@ -264,10 +285,8 @@ fn read_vault_flags() -> (bool, bool) {
         .join("DeskPad")
         .join("vault_state.json");
     if let Ok(content) = std::fs::read_to_string(state_file) {
-        let collected =
-            content.contains("\"collected\": true") || content.contains("\"collected\":true");
-        let restore_pending = content.contains("\"restore_pending\": true")
-            || content.contains("\"restore_pending\":true");
+        let collected = parse_json_bool_flag(&content, "collected");
+        let restore_pending = parse_json_bool_flag(&content, "restore_pending");
         return (collected, restore_pending);
     }
     (false, false)
@@ -659,5 +678,22 @@ mod tests {
             assert_eq!(DllCanUnloadNow(), S_OK);
             CoUninitialize();
         }
+    }
+
+    #[test]
+    fn parses_vault_flags_with_arbitrary_whitespace_and_exact_key_boundaries() {
+        assert!(parse_json_bool_flag(r#"{"collected":true}"#, "collected"));
+        assert!(parse_json_bool_flag(
+            r#"{ "collected" :  true , "restore_pending"  :   true }"#,
+            "restore_pending"
+        ));
+        assert!(!parse_json_bool_flag(
+            r#"{"collected":false,"not_collected":true}"#,
+            "collected"
+        ));
+        assert!(!parse_json_bool_flag(
+            r#"{"restore_pending":true_value}"#,
+            "restore_pending"
+        ));
     }
 }
